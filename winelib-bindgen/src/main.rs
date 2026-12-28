@@ -1,16 +1,22 @@
-use std::{env, path::Path};
+use std::env;
 use winelib_bindgen::Target;
 
-const USAGE: &str = "usage: winelib-bindgen [--target x86_64|i386] <api-list> <output-directory>";
+const USAGE: &str = "usage: winelib-bindgen [--target x86_64|i386] --out FILE FUNCTION...";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    let (target, symbols, output) = match args.as_slice() {
-        [symbols, output] if symbols != "--target" => (Target::default(), symbols, output),
-        [flag, target, symbols, output] if flag == "--target" => {
-            (target.to_str().ok_or(USAGE)?.parse()?, symbols, output)
-        }
-        _ => return Err(USAGE.into()),
+    let mut args = env::args_os().skip(1).peekable();
+    let target = if args.next_if(|arg| arg == "--target").is_some() {
+        args.next().ok_or(USAGE)?.to_str().ok_or(USAGE)?.parse()?
+    } else {
+        Target::default()
     };
-    winelib_bindgen::generate_for_target(Path::new(symbols), Path::new(output), target)
+    args.next_if(|arg| arg == "--out").ok_or(USAGE)?;
+    let output = args.next().ok_or(USAGE)?;
+    let mut bindings = winelib_bindgen::builder();
+    args.peek().ok_or(USAGE)?;
+    for name in args {
+        bindings.filter(name.to_str().ok_or(USAGE)?);
+    }
+    bindings.target(target).output(output).write();
+    Ok(())
 }

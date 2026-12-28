@@ -5,21 +5,25 @@ use std::{fs, process::Command};
 fn filters_before_lowering_and_checks_the_selected_target() {
     let dir = std::env::temp_dir().join(format!("winelib-targets-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    let list = dir.join("apis.txt");
+    let output = dir.join("bindings.rs");
     let generate = |target: Option<&str>, apis: &str| {
-        fs::write(&list, apis).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_winelib-bindgen"));
         if let Some(target) = target {
             cmd.args(["--target", target]);
         }
-        let result = cmd.arg(&list).arg(&dir).output().unwrap();
+        let result = cmd
+            .arg("--out")
+            .arg(&output)
+            .args(apis.split_whitespace())
+            .output()
+            .unwrap();
         if result.status.success() {
-            Ok(fs::read_to_string(dir.join("winelib.rs")).unwrap())
+            Ok(fs::read_to_string(&output).unwrap())
         } else {
             Err(String::from_utf8(result.stderr).unwrap())
         }
     };
-    let apis = "GetWindowLongPtrW\nSetWindowLongPtrW\nEnumSystemLocalesW\nWSAStartup";
+    let apis = "GetWindowLongPtrW SetWindowLongPtrW EnumSystemLocalesW WSAStartup";
     let x64 = generate(None, apis).unwrap();
     assert!(x64.contains("__winelib_user32$GetWindowLongPtrW"));
     assert!(x64.contains("__winelib_user32$SetWindowLongPtrW"));

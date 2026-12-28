@@ -47,11 +47,11 @@ The [Cargo subcommand](cargo-winelib/src/main.rs) reads Cargo metadata, calls th
 For standalone generation:
 
 ```sh
-cargo run --locked -p winelib-bindgen -- hello-wine/apis.txt target/example-bindings
-cargo run --locked -p winelib-bindgen -- --target i386 hello-wine/apis.txt target/example-bindings-i386
+cargo run --locked -p winelib-bindgen -- --out target/example.rs GetCurrentThreadId GetSystemTime
+cargo run --locked -p winelib-bindgen -- --target i386 --out target/example-i386.rs GetCurrentThreadId GetSystemTime
 ```
 
-The generator uses Microsoft's `windows-bindgen` and its bundled metadata. The output directory contains the original `raw.rs`, adapted `winelib.rs` and a diagnostic list of libraries in `imports.txt`. **Do not pass that list to the final linker.** The adapter filters declarations by the application architecture and pointer width before validating imports. It rewrites Windows `extern "system"` imports and function pointer types, including callbacks, to `extern "win64"` on x86-64 or `extern "stdcall"` on i386. The DLL names come from the metadata. On i386 the `Get`/`Set` variants of `WindowLongPtr` and `ClassLongPtr` (A/W) use their WinMD aliases, e.g. `GetWindowLongPtrW` links to `GetWindowLongW`. Other renamed imports, ordinals, variadic functions and unfamiliar import forms are rejected rather than guessed.
+The generator uses Microsoft's `windows-bindgen` and its bundled metadata. Alongside `bindings.rs` it writes the original `bindings.raw.rs` and a diagnostic list of libraries in `bindings.imports.txt` (using the selected output stem). **Do not pass that list to the final linker.** The adapter filters declarations by the application architecture and pointer width before validating imports. It rewrites Windows `extern "system"` imports and function pointer types, including callbacks, to `extern "win64"` on x86-64 or `extern "stdcall"` on i386. The DLL names come from the metadata. On i386 the `Get`/`Set` variants of `WindowLongPtr` and `ClassLongPtr` (A/W) use their WinMD aliases, e.g. `GetWindowLongPtrW` links to `GetWindowLongW`. Other renamed imports, ordinals, variadic functions and unfamiliar import forms are rejected rather than guessed.
 
 ### Windows callbacks
 
