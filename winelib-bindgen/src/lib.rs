@@ -1,4 +1,5 @@
 //! Small, deliberately restricted WinMD to x86 Winelib adapter.
+mod layout;
 mod target;
 pub use target::Target;
 
@@ -178,6 +179,9 @@ fn lower(raw: &str, target: Target) -> Result<Output, String> {
     if !abi.errors.is_empty() {
         return Err(abi.errors.join("; "));
     }
+    if target == Target::I386 {
+        layout::align_i386(&mut file.items)?;
+    }
     let arch = target.arch();
     let width = target.width();
     let message = format!("these Winelib bindings require {}", target.triple());
@@ -299,6 +303,49 @@ mod tests {
         assert_eq!(got.libraries, ["ok".to_owned()].into());
         assert!(!got.code.contains("Disabled"));
         assert!(lower(r#"#[cfg(any(target_arch="x86_64", unknown))] pub type X = i32;"#).is_err());
+    }
+
+    #[test]
+    fn i386_aligns_aliases_and_arrays_but_not_pointers_or_callbacks() {
+        let raw = r#"
+            #[repr(C)]
+            pub struct Example {
+                pub __winelib_align_1: u32,
+                pub samples: Samples,
+                pub counter: i64,
+                pub pointer: *const u64,
+                pub callback: Option<unsafe extern "system" fn(f64) -> u64>,
+                pub value: u64,
+            }
+            pub type Samples = [Element; 2];
+            pub type Element = f64;
+            #[repr(C)]
+            pub union Value { pub integer: i64, pub byte: u8, pub real: f64 }
+        "#;
+        let code = super::lower(raw, Target::I386).unwrap().code;
+        assert!(code.contains("pub __winelib_align_1_: [__WinelibAlign8; 0]"));
+        assert!(code.contains("pub __winelib_align_5: [__WinelibAlign8; 0]"));
+        assert_eq!(code.matches("pub __winelib_align_").count(), 4);
+        assert_eq!(code.matches("pub struct __WinelibAlign8").count(), 1);
+        assert!(!lower(raw).unwrap().code.contains("__WinelibAlign8"));
+        let ptr = "#[repr(C)] pub struct Pointer { pub ptr: *mut u64 }";
+        assert!(!super::lower(ptr, Target::I386)
+            .unwrap()
+            .code
+            .contains("__WinelibAlign8"));
+    }
+
+    #[test]
+    fn i386_keeps_generated_record_initializers_complete() {
+        let raw = r#"
+            #[repr(C)] pub struct Address { address: u64 }
+            impl Address {
+                pub const fn new(address: u64) -> Self { Self { address } }
+            }
+            pub const ZERO: Address = Address { address: 0 };
+        "#;
+        let code = super::lower(raw, Target::I386).unwrap().code;
+        assert_eq!(code.matches("__winelib_align_0: []").count(), 2);
     }
 
     #[test]

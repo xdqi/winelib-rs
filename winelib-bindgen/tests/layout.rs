@@ -1,0 +1,63 @@
+use std::{env, fs, process::Command};
+use winelib_bindgen::{generate_for_target, Target};
+
+// Reference sizes and offsets are from the 32-bit Windows C headers.
+#[test]
+#[ignore = "requires the i686-unknown-linux-gnu Rust standard library"]
+fn i386_winmd_layout() {
+    let dir = env::temp_dir().join(format!("winelib-layout-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let list = dir.join("apis.txt");
+    fs::write(
+        &list,
+        "GetIfTable2\nQueryPerformanceCounter\nVariantInit\nGlobalMemoryStatusEx\n",
+    )
+    .unwrap();
+    generate_for_target(&list, &dir, Target::I386).unwrap();
+    fs::write(
+        dir.join("check.rs"),
+        r#"
+        #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
+        use core::mem::{align_of, offset_of, size_of};
+        include!("winelib.rs");
+        const _: () = assert!(offset_of!(MIB_IF_ROW2, TransmitLinkSpeed) == 1192);
+        const _: () = assert!(size_of::<MIB_IF_ROW2>() == 1352);
+        const _: () = assert!(align_of::<MIB_IF_ROW2>() == 8);
+        const _: () = assert!(offset_of!(MIB_IF_TABLE2, Table) == 8);
+        const _: () = assert!(size_of::<MIB_IF_TABLE2>() == 1360);
+        const _: () = assert!(align_of::<LARGE_INTEGER>() == 8);
+        const _: () = assert!(size_of::<LARGE_INTEGER>() == 8);
+        const _: () = assert!(align_of::<MEMORYSTATUSEX>() == 8);
+        const _: () = assert!(align_of::<VARIANT>() == 8);
+        const _: () = assert!(size_of::<VARIANT>() == 16);
+
+        // A packed parent must cap the field alignment without altering
+        // the child's own layout or triggering rustc's E0588.
+        #[repr(C, packed(2))]
+        pub struct Packed { pub tag: u8, pub row: MIB_IF_ROW2 }
+        const _: () = assert!(offset_of!(Packed, row) == 2);
+        const _: () = assert!(size_of::<Packed>() == 1354);
+    "#,
+    )
+    .unwrap();
+    let result = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args([
+            "--edition=2021",
+            "--crate-type=lib",
+            "--emit=metadata",
+            "-Dwarnings",
+            "--target",
+            Target::I386.triple(),
+        ])
+        .arg(dir.join("check.rs"))
+        .arg("--out-dir")
+        .arg(&dir)
+        .output()
+        .unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}

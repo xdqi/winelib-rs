@@ -53,6 +53,12 @@ cargo run --locked -p winelib-bindgen -- --target i386 hello-wine/apis.txt targe
 
 The generator uses Microsoft's `windows-bindgen` and its bundled metadata. The output directory contains the original `raw.rs`, adapted `winelib.rs` and a diagnostic list of libraries in `imports.txt`. **Do not pass that list to the final linker.** The adapter filters declarations by the application architecture and pointer width before validating imports. It rewrites Windows `extern "system"` imports and function pointer types, including callbacks, to `extern "win64"` on x86-64 or `extern "stdcall"` on i386. The DLL names come from the metadata. On i386 the `Get`/`Set` variants of `WindowLongPtr` and `ClassLongPtr` (A/W) use their WinMD aliases, e.g. `GetWindowLongPtrW` links to `GetWindowLongW`. Other renamed imports, ordinals, variadic functions and unfamiliar import forms are rejected rather than guessed.
 
+### i386 data layout
+
+Linux i686 gives `i64`, `u64` and `f64` four-byte alignment, while Win32 normally requires eight. For i386 only, the generator adds hidden, zero-length array fields to align these values in structures and unions. This also covers aliases and fixed arrays. Rust supplies the padding and applies the enclosing record's packing limit. The original fields keep their names and types; pointers to these values are still ordinary 32-bit pointers.
+
+For affected structures, prefer `Default::default()` followed by field assignments, or `..Default::default()` in a struct literal. Exhaustive literals must also initialize the generated marker fields with `[]`.
+
 ### Keeping Unix and Windows symbols separate
 
 For example, `windows::socket` has the ELF link name `__winelib_ws2_32$socket`, while Rust's Unix sockets still reference `socket`. The `__winelib_` prefix is reserved. The [link adapter](cargo-winelib/src/link.rs) uses `winegcc --winebuild` to scan only the qualified references in the Rust object and Wine's own startup code. It extracts imports from the matching Unix archives next to `libwinecrt0.a`, then renames the generated ELF thunks without changing the Windows import table. Wine still loads the DLLs at startup; there is no runtime symbol lookup in Rust.
@@ -62,7 +68,7 @@ This requires matching `winegcc` and `winebuild` tools on `PATH` (or `WINEBUILD`
 ## Boundaries
 
 - Tested x86-64 and i386 applications on a Debian 13 x86-64 host with Rust 1.94.1, GNU ld 2.44 and Wine Staging 12.0-rc3. Other Wine versions and ARM are not covered.
-- The bindings are raw and unsafe. Selecting a Windows calling convention does not change Linux Rust's data layout. In particular, i686 Linux aligns `u64` to 4 bytes, while Win32 structures can require 8-byte alignment. Verify sizes, offsets, alignment and aggregate passing before using unfamiliar types.
+- The bindings are raw and unsafe. The i386 field alignment adjustment does not change standalone scalar alignment or how Rust passes and returns aggregates by value. Verify unfamiliar layouts and calling conventions before use.
 - This is a Wine-launched ELF program, not a way to `dlopen` arbitrary PE DLLs from an ordinary Linux process. Wine owns runtime startup; Rust's usual executable entry is not used.
 - Use Wine-initialized threads for Windows calls. Linux worker threads are not automatically Windows threads. The type system does not enforce this restriction. Do not unwind across the ABI or transfer Rust-owned objects between independent runtimes.
 - The metadata does not describe arbitrary third-party exports. A successful generation is not a guarantee that a function is available or correctly implemented by Wine. Full COM projections and safe lifetime wrappers are out of scope.
@@ -74,6 +80,12 @@ This requires matching `winegcc` and `winebuild` tools on `PATH` (or `WINEBUILD`
 cargo fmt --all --check
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
+```
+
+With `i686-unknown-linux-gnu` installed, the layout regression checks the generated records against Win32 sizes, alignments and field offsets at compile time. It needs neither Wine nor a 32-bit linker:
+
+```sh
+cargo test --locked -p winelib-bindgen --test layout -- --ignored
 ```
 
 The default tests do not run Wine. On a host meeting the `run` requirements, run the smoke example above and the isolated socket regression separately:
