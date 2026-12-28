@@ -86,13 +86,30 @@ impl Wine {
     }
 }
 
+// winegcc can fall back to a system libdir when its own multilib archives are absent.
+pub fn check_crt(root: &Path, crt: &Path) -> Result<()> {
+    let real = crt.canonicalize()?;
+    if !["lib", "lib32", "lib64"]
+        .iter()
+        .any(|dir| real.starts_with(root.join(dir)))
+    {
+        return Err(format!(
+            "winegcc selected {} outside {} (check the target's Wine Unix development libraries)",
+            real.display(),
+            root.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
 
     #[test]
-    fn one_installation_for_tools_runtime() {
+    fn one_installation_for_tools_runtime_and_crt() {
         let dir = env::temp_dir().join(format!("winelib-wine-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
@@ -129,6 +146,12 @@ mod tests {
         fs::remove_file(&selected.winebuild).unwrap();
         assert!(Wine::select(None, &path, None, false).is_err());
 
+        let lib = first.join("lib/wine/i386-unix");
+        fs::create_dir_all(&lib).unwrap();
+        let crt = lib.join("libwinecrt0.a");
+        fs::write(&crt, "").unwrap();
+        check_crt(&first, &crt).unwrap();
+        assert!(check_crt(&second, &crt).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

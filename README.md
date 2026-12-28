@@ -30,7 +30,7 @@ The example prints a Linux process ID, a Windows thread ID and the year returned
 WINELIB_WINE_ROOT=/opt/wine-staging cargo winelib run --manifest-path hello-wine/Cargo.toml --frozen
 ```
 
-The command prints the selected prefix. It uses `bin/winegcc` and `bin/winebuild` there. `WINEBUILD` can override the latter with an absolute path inside the same installation or a name relative to its `bin` directory.
+The command prints the selected prefix. It uses `bin/winegcc` and `bin/winebuild` there. `WINEBUILD` can override the latter with an absolute path inside the same installation or a name relative to its `bin` directory. `winegcc` chooses the target's Unix archives; a `libwinecrt0.a` outside the installation's `lib`, `lib32` or `lib64` tree is rejected rather than mixing installations.
 
 `run` also requires `wine`, `wineboot` and `wineserver` in that `bin` directory. The sandbox uses the selected runtime, not the host's usual Wine prefix. For installations outside `/usr`, it mounts the Wine executables, Wine library directories and `share/wine` read-only, not the whole prefix. Uninstalled Wine build trees are not supported.
 

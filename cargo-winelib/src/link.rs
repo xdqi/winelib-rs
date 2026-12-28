@@ -31,6 +31,7 @@ pub fn link(dir: &Path, exe: &str, target: Target, wine: &wine::Wine) -> Result<
     // participate in the final ELF link, even the default ones.
     check(
         Command::new(wine.root.join("bin/winegcc"))
+            .env(wine::ROOT, &wine.root)
             .env("WINEBUILD", &wine.winebuild)
             .args([mode, "-nodefaultlibs", "--winebuild"])
             .arg(env::current_exe()?)
@@ -128,6 +129,8 @@ pub fn winebuild(dir: &Path) -> Result<()> {
         .map(Path::new)
         .find(|p| p.ends_with("libwinecrt0.a"))
         .ok_or("winegcc did not locate the Wine Unix CRT archive")?;
+    let root = env::var_os(wine::ROOT).ok_or("missing Wine installation prefix")?;
+    wine::check_crt(Path::new(&root), crt_lib)?;
     let lib_dir = crt_lib.parent().ok_or("missing Wine library directory")?;
     let undefined = symbols(&dir.join("entry.o"), "--undefined-only")?;
     let imports = imports(&undefined)?;
