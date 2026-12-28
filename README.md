@@ -129,3 +129,17 @@ cargo test --locked -p cargo-winelib --test imports -- --ignored
 ```
 
 The regression checks pointer width, a Windows callback, `GetWindowLongPtrW`, and `UnixDatagram` alongside Winsock `socket` before and after `WSAStartup`, without sending any network traffic.
+
+### Experimental WoW64 round trip
+
+This [standalone test](cargo-winelib/tests/wow64/) is separate from `cargo winelib --target i386`. It runs a **PE32** executable and builtin DLL paired with an **ELF64** Rust library under new WoW64. It does not build an ELF32 application or require an i686 Linux Rust target.
+
+```sh
+bash cargo-winelib/tests/wow64/run.sh
+```
+
+In addition to the isolated runner prerequisites, use `i686-w64-mingw32-gcc`, `winebuild` and matching Wine libraries (`i386-windows/libwinecrt0.a` and `x86_64-unix/ntdll.so`). Set `WINE_LIBDIR` if they are not under `/opt/wine-staging/lib/wine`. The runner uses `WINEARCH=wow64`. The bridge uses private interfaces present in Wine 10.0, but the test has only been run on Wine Staging 12.0-rc3 on Debian 13 x86-64.
+
+The PE32 DLL enters [Rust](cargo-winelib/tests/wow64/app.rs) once through Wine's Unix call table. Rust owns the loop and exit code. It uses a guarded 8 MiB [application stack](cargo-winelib/tests/wow64/stack.rs) on the same thread, switching back to the suspended Wine stack for `KeUserModeCallback`. PE32 calls `MulDiv`, re-enters Rust below the suspended application frames, then returns through `NtCallbackReturn`. The test checks thread IDs, results and two simultaneously live 2 MiB stack frames over 64 round trips. `cargo test -p cargo-winelib --test wow64_stack` exercises the stack switch alone without Wine.
+
+This is a synchronous experiment, not a general DLL loader. The mapping is not a new pthread stack. It does not make arbitrary Linux threads Wine threads or support unwinding, non-local exits or asynchronous callbacks across the switch. The Rust library is built with `panic=abort`.
