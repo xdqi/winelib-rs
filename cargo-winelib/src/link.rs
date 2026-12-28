@@ -1,5 +1,5 @@
 //! Keep the Unix application out of winebuild's name-based import scan.
-use super::{check, output, Result};
+use super::{check, output, wine, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
@@ -22,7 +22,7 @@ pub fn relocatable(target: Target) -> Command {
     ld
 }
 
-pub fn link(dir: &Path, exe: &str, target: Target) -> Result<()> {
+pub fn link(dir: &Path, exe: &str, target: Target, wine: &wine::Wine) -> Result<()> {
     let mode = match target {
         Target::I386 => "-m32",
         Target::X86_64 => "-m64",
@@ -30,7 +30,8 @@ pub fn link(dir: &Path, exe: &str, target: Target) -> Result<()> {
     // winegcc locates its own Unix CRT. Do not let any Win32 import archives
     // participate in the final ELF link, even the default ones.
     check(
-        Command::new("winegcc")
+        Command::new(wine.root.join("bin/winegcc"))
+            .env("WINEBUILD", &wine.winebuild)
             .args([mode, "-nodefaultlibs", "--winebuild"])
             .arg(env::current_exe()?)
             .arg("-o")
@@ -99,7 +100,7 @@ fn extract_imports(
 /// passing other operations (notably --fixup-ctors) through unchanged.
 pub fn winebuild(dir: &Path) -> Result<()> {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
-    let mut builder = Command::new(env::var_os("WINEBUILD").unwrap_or_else(|| "winebuild".into()));
+    let mut builder = Command::new(env::var_os("WINEBUILD").ok_or("missing WINEBUILD")?);
     builder.env_remove(LINK_DIR);
     if !args.iter().any(|s| s == "--exe") {
         return check(builder.args(args));

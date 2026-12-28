@@ -1,5 +1,6 @@
 //! Cargo subcommand for one Linux x86 or x86-64 staticlib and Wine's Unix import libraries.
 mod link;
+mod wine;
 
 use serde_json::Value;
 use std::{
@@ -87,6 +88,8 @@ fn run() -> Result<()> {
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return Err("unsupported crate name".into());
     }
+    let wine = wine::Wine::discover(launch)?;
+    eprintln!("Wine: {}", wine.root.display());
     let root = Path::new(
         info["target_directory"]
             .as_str()
@@ -143,7 +146,7 @@ fn run() -> Result<()> {
     )?;
     let exe = format!("{name}.exe");
     let so = format!("{exe}.so");
-    link::link(&staging, &exe, arch)?;
+    link::link(&staging, &exe, arch, &wine)?;
     if !staging.join(&exe).is_file() || fs::metadata(staging.join(&so))?.len() == 0 {
         return Err("missing outputs from winegcc".into());
     }
@@ -161,7 +164,8 @@ fn run() -> Result<()> {
                 .args(["-c", include_str!("isolated-run.sh"), "cargo-winelib-run"])
                 .arg(app)
                 .arg(exe)
-                .arg(arch.wine_arch()),
+                .arg(arch.wine_arch())
+                .arg(&wine.root),
         )?;
     }
     Ok(())

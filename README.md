@@ -22,6 +22,18 @@ cargo winelib run --manifest-path hello-wine/Cargo.toml --release --frozen
 
 The example prints a Linux process ID, a Windows thread ID and the year returned by `GetSystemTime`. The `run` command starts a disposable Wine prefix with no external network or desktop access. It never falls back to your usual prefix. The runner has a short timeout and is intended for headless smoke tests only. The **build** runs outside that sandbox. Do not build untrusted code.
 
+### Selecting an installed Wine
+
+`cargo winelib` follows the first executable `winegcc` on `PATH`, including links to another installation's `bin/winegcc`. To choose a different installation, set its **installation prefix**, not its `bin` directory or a `WINEPREFIX`:
+
+```sh
+WINELIB_WINE_ROOT=/opt/wine-staging cargo winelib run --manifest-path hello-wine/Cargo.toml --frozen
+```
+
+The command prints the selected prefix. It uses `bin/winegcc` and `bin/winebuild` there. `WINEBUILD` can override the latter with an absolute path inside the same installation or a name relative to its `bin` directory.
+
+`run` also requires `wine`, `wineboot` and `wineserver` in that `bin` directory. The sandbox uses the selected runtime, not the host's usual Wine prefix. For installations outside `/usr`, it mounts the Wine executables, Wine library directories and `share/wine` read-only, not the whole prefix. Uninstalled Wine build trees are not supported.
+
 ### Target selection
 
 The default application target remains `x86_64-unknown-linux-gnu` (`--target x86_64`). For 32-bit x86, use `--target i386` or `--target i686-unknown-linux-gnu`. Here `i386` is Wine's architecture name, not a promise of compatibility with an 80386 CPU. The tools themselves still run on the host.
@@ -115,7 +127,7 @@ For affected structures, prefer `Default::default()` followed by field assignmen
 
 For example, `windows::socket` has the ELF link name `__winelib_ws2_32$socket`, while Rust's Unix sockets still reference `socket`. The `__winelib_` prefix is reserved. The [link adapter](cargo-winelib/src/link.rs) uses `winegcc --winebuild` to scan only the qualified references in the Rust object and Wine's own startup code. It extracts imports from the matching Unix archives next to `libwinecrt0.a`, then renames the generated ELF thunks without changing the Windows import table. Wine still loads the DLLs at startup; there is no runtime symbol lookup in Rust.
 
-This requires matching `winegcc` and `winebuild` tools on `PATH` (or `WINEBUILD` for the latter), plus GNU `ld`, `nm` and `objcopy`. The adapter targets Wine's x86 and x86-64 Unix console CRTs and rejects references to the same export name from multiple DLLs rather than guessing which DLL should supply it.
+This requires a [matching Wine toolchain](#selecting-an-installed-wine) plus GNU `ld`, `nm` and `objcopy`. The adapter targets Wine's x86 and x86-64 Unix console CRTs and rejects references to the same export name from multiple DLLs rather than guessing which DLL should supply it.
 
 ## Boundaries
 
@@ -165,7 +177,7 @@ This [standalone test](cargo-winelib/tests/wow64/) is separate from `cargo winel
 bash cargo-winelib/tests/wow64/run.sh
 ```
 
-In addition to the isolated runner prerequisites, use `i686-w64-mingw32-gcc`, `winebuild` and matching Wine libraries (`i386-windows/libwinecrt0.a` and `x86_64-unix/ntdll.so`). Set `WINE_LIBDIR` if they are not under `/opt/wine-staging/lib/wine`. The runner uses `WINEARCH=wow64`. The bridge uses private interfaces present in Wine 10.0, but the test has only been run on Wine Staging 12.0-rc3 on Debian 13 x86-64.
+In addition to the isolated runner prerequisites, use `i686-w64-mingw32-gcc`, `winebuild` and matching Wine libraries (`i386-windows/libwinecrt0.a` and `x86_64-unix/ntdll.so`). The probe needs no `winegcc`: it locates the prefix via `WINELIB_WINE_ROOT` or the `winebuild` on `PATH`. Set `WINE_LIBDIR` if the libraries are not under `<prefix>/lib/wine`. The runner uses `WINEARCH=wow64`. The bridge uses private interfaces present in Wine 10.0, but the test has only been run on Wine Staging 12.0-rc3 on Debian 13 x86-64.
 
 The PE32 DLL enters [Rust](cargo-winelib/tests/wow64/app.rs) once through Wine's Unix call table. Rust owns the loop and exit code. It uses a guarded 8 MiB [application stack](cargo-winelib/tests/wow64/stack.rs) on the same thread, switching back to the suspended Wine stack for `KeUserModeCallback`. PE32 calls `MulDiv`, re-enters Rust below the suspended application frames, then returns through `NtCallbackReturn`. The test checks thread IDs, results and two simultaneously live 2 MiB stack frames over 64 round trips. `cargo test -p cargo-winelib --test wow64_stack` exercises the stack switch alone without Wine.
 

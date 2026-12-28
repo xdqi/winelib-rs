@@ -4,7 +4,15 @@ set -euo pipefail
 cd "$(dirname "$0")"
 build=$(mktemp -d)
 trap 'rm -rf -- "$build"' EXIT
-libdir=${WINE_LIBDIR:-/opt/wine-staging/lib/wine}
+# This standalone PE probe needs winebuild but not winegcc.
+if [[ -v WINELIB_WINE_ROOT ]]; then
+    builder=${WINELIB_WINE_ROOT:?}/bin/winebuild
+else
+    builder=$(command -v winebuild)
+fi
+builder=$(realpath "$builder")
+root=$(dirname "$(dirname "$builder")")
+libdir=${WINE_LIBDIR:-$root/lib/wine}
 app=$build/app
 pe=$app/i386-windows
 unix=$app/x86_64-unix
@@ -13,7 +21,7 @@ mkdir -p "$pe" "$unix"
 cc=(i686-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror)
 "${cc[@]}" -shared bridge.c "$libdir/i386-windows/libwinecrt0.a" -lntdll \
     -Wl,--out-implib,"$build/bridge.a" -o "$pe/winelib_bridge.dll"
-winebuild --builtin "$pe/winelib_bridge.dll"
+"$builder" --builtin "$pe/winelib_bridge.dll"
 rustc --edition 2021 --crate-type cdylib -O -C panic=abort -C link-arg=-Wl,-z,defs \
     -L "native=$libdir/x86_64-unix" -l dylib:+verbatim=ntdll.so \
     bridge.rs -o "$unix/winelib_bridge.so"
@@ -22,7 +30,7 @@ rustc --edition 2021 --crate-type cdylib -O -C panic=abort -C link-arg=-Wl,-z,de
 for flag in --disable-large-address-aware --large-address-aware; do
     echo "PE32 probe: $flag"
     "${cc[@]}" "-Wl,$flag" main.c "$build/bridge.a" -o "$pe/check.exe"
-    bash ../../src/isolated-run.sh "$app" i386-windows/check.exe wow64 | tr -d '\r' | tee "$build/stdout"
+    bash ../../src/isolated-run.sh "$app" i386-windows/check.exe wow64 "$root" | tr -d '\r' | tee "$build/stdout"
     grep -Fxq 'Rust main: 64 WoW64 round trips passed with two live 2 MiB frames' "$build/stdout"
     grep -Fxq 'WoW64 buffer: 64 in-place PE32 read/write checks passed' "$build/stdout"
     grep -Fxq 'WoW64 buffer: MEM_FREE verified' "$build/stdout"
