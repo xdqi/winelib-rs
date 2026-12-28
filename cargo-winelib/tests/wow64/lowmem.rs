@@ -144,7 +144,7 @@ pub fn with_arena(
             info.highest
         );
         // The arena owns the exclusive borrow until every guest call has returned.
-        let storage = unsafe { slice::from_raw_parts_mut(base, len as usize) };
+        let storage = unsafe { slice::from_raw_parts_mut(base.cast(), len as usize) };
         use_arena(&super::arena::Arena::new(storage))
     } else {
         Err(STATUS_UNSUCCESSFUL)

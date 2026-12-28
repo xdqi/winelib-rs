@@ -14,7 +14,10 @@ mod app;
 mod arena;
 mod lowmem;
 mod stack;
+mod typed;
+use arena::Arena;
 use stack::STATUS_UNSUCCESSFUL;
+use typed::{Ptr32, WowBox};
 
 #[repr(C)]
 struct Startup {
@@ -26,11 +29,23 @@ struct Startup {
 #[repr(C)]
 struct Call {
     callback: u64,
-    value: u32,
+    packet: Ptr32<Packet>,
     windows_tid: u32,
-    buffer: u32,
-    length: u32,
 }
+
+// The PE32 peer sees a native pointer in the first four bytes.
+#[repr(C)]
+struct Packet {
+    buffer: Ptr32<u8>,
+    length: u32,
+    value: u32,
+    product: u32,
+    time: Ptr32<SystemTime32>,
+}
+
+// SYSTEMTIME: year, month, weekday (Sunday = 0), day, hour, minute, second, ms.
+#[repr(transparent)]
+struct SystemTime32([u16; 8]);
 
 #[repr(C)]
 struct Reply {
@@ -38,8 +53,14 @@ struct Reply {
     linux_tid: u32,
 }
 
-const _: () =
-    assert!(size_of::<Startup>() == 16 && size_of::<Call>() == 24 && size_of::<Reply>() == 8);
+const _: () = {
+    assert!(size_of::<Startup>() == 16 && size_of::<Call>() == 16 && size_of::<Reply>() == 8);
+    assert!(std::mem::offset_of!(Call, packet) == 8);
+    assert!(size_of::<Packet>() == 20 && std::mem::align_of::<Packet>() == 4);
+    assert!(std::mem::offset_of!(Packet, product) == 12);
+    assert!(std::mem::offset_of!(Packet, time) == 16);
+    assert!(size_of::<SystemTime32>() == 16 && std::mem::align_of::<SystemTime32>() == 2);
+};
 
 // Wine 10's KeUserDispatchCallback is an inline wrapper around this Unix symbol.
 const NT_USER_CALL_DISPATCH_CALLBACK: u32 = 0;
@@ -75,14 +96,35 @@ unsafe extern "C" fn start(args: *mut c_void) -> i32 {
 }
 
 impl Startup {
-    fn call_pe32(&self, value: u32, tid: i32, bytes: &mut [u8]) -> Result<u32, i32> {
+    fn call_pe32(
+        &self,
+        arena: &Arena<'_>,
+        value: u32,
+        tid: i32,
+        bytes: &mut [u8],
+    ) -> Result<u32, i32> {
+        let length = u32::try_from(bytes.len()).map_err(|_| STATUS_UNSUCCESSFUL)?;
+        let buffer = Ptr32::try_from_slice(bytes).ok_or(STATUS_UNSUCCESSFUL)?;
+        // Start with an impossible time so an omitted or partial write cannot pass.
+        let mut time =
+            WowBox::new_in(SystemTime32([u16::MAX; 8]), arena).ok_or(stack::STATUS_NO_MEMORY)?;
+        let time_ptr = time.as_mut_ptr32();
+        let mut packet = WowBox::new_in(
+            Packet {
+                buffer,
+                length,
+                value,
+                product: 0,
+                time: time_ptr,
+            },
+            arena,
+        )
+        .ok_or(stack::STATUS_NO_MEMORY)?;
+        // Keep the packet, output and byte buffer live for the entire synchronous call.
         let call = Call {
             callback: self.callback,
-            value,
+            packet: packet.as_mut_ptr32(),
             windows_tid: self.windows_tid,
-            buffer: u32::try_from(bytes.as_mut_ptr().expose_provenance())
-                .map_err(|_| STATUS_UNSUCCESSFUL)?,
-            length: u32::try_from(bytes.len()).map_err(|_| STATUS_UNSUCCESSFUL)?,
         };
         let mut reply = Reply {
             value: 0,
@@ -110,6 +152,26 @@ impl Startup {
         });
         if status != 0 {
             return Err(status);
+        }
+        if packet.product != value * 3
+            || packet.value != value
+            || packet.length != length
+            || packet.buffer.as_ptr() != bytes.as_mut_ptr()
+            || packet.time.addr() != time_ptr.addr()
+        {
+            eprintln!("Invalid PE32 update to the shared packet");
+            return Err(STATUS_UNSUCCESSFUL);
+        }
+        // For the probe inputs 7..=70, the UTC date is Thursday, 1970-01-01.
+        // Each step advances the clock by one second and one millisecond.
+        let step = value as u16;
+        let expected = [1970, 1, 4, 1, 0, step / 60, step % 60, step];
+        if time.0 != expected {
+            eprintln!(
+                "FileTimeToSystemTime: expected {expected:?}, got {:?}",
+                time.0
+            );
+            return Err(STATUS_UNSUCCESSFUL);
         }
         if tid <= 0 || reply.linux_tid != tid as u32 || unsafe { gettid() } != tid {
             return Err(STATUS_UNSUCCESSFUL);

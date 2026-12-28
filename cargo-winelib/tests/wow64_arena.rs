@@ -4,6 +4,7 @@ mod arena;
 
 use arena::Arena;
 use std::alloc::Layout;
+use std::mem::MaybeUninit;
 
 fn layout(size: usize, align: usize) -> Layout {
     Layout::from_size_align(size, align).unwrap()
@@ -12,8 +13,8 @@ fn layout(size: usize, align: usize) -> Layout {
 #[test]
 fn aligns_absolute_addresses_and_reuses_padding() {
     #[repr(align(4096))]
-    struct Storage([u8; 8192]);
-    let mut storage = Storage([0xff; 8192]);
+    struct Storage([MaybeUninit<u8>; 8192]);
+    let mut storage = Storage([MaybeUninit::new(0xff); 8192]);
     let start = storage.0.as_ptr().addr();
     let arena = Arena::new(&mut storage.0[1..]);
     let page = arena.alloc_zeroed(layout(4096, 4096)).unwrap();
@@ -27,7 +28,7 @@ fn aligns_absolute_addresses_and_reuses_padding() {
 
 #[test]
 fn reclaims_holes_in_any_order_without_touching_live_neighbors() {
-    let mut storage = [0; 96];
+    let mut storage = [MaybeUninit::uninit(); 96];
     let arena = Arena::new(&mut storage);
     let small = layout(24, 1);
     let mut first = arena.alloc_zeroed(small).unwrap();
@@ -52,7 +53,7 @@ fn reclaims_holes_in_any_order_without_touching_live_neighbors() {
 
 #[test]
 fn invalid_or_oversized_requests_leave_the_pool_usable() {
-    let mut storage = [0; 32];
+    let mut storage = [MaybeUninit::uninit(); 32];
     let arena = Arena::new(&mut storage);
     for request in [layout(0, 8), layout(33, 1), layout(isize::MAX as usize, 1)] {
         assert!(arena.alloc_zeroed(request).is_none());
@@ -62,7 +63,7 @@ fn invalid_or_oversized_requests_leave_the_pool_usable() {
 
 #[test]
 fn metadata_growth_does_not_move_live_allocations() {
-    let mut storage = vec![0; 8192];
+    let mut storage = vec![MaybeUninit::uninit(); 8192];
     let arena = Arena::new(&mut storage);
     let mut blocks = Vec::new();
     for i in 0..128 {

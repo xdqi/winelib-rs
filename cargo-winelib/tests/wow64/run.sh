@@ -36,6 +36,8 @@ probe() {
     grep -Fxq 'Rust main: 64 WoW64 round trips passed with two live 2 MiB frames' "$log"
     grep -Eq '^WoW64 arena: reused 0x[0-9a-f]+ for 64 rounds, reclaimed 65536 bytes$' "$log"
     grep -Fxq 'WoW64 buffer: 64 in-place PE32 read/write checks passed' "$log"
+    grep -Fxq 'WowBox: 64 typed PE32 packet updates passed' "$log"
+    grep -Fxq 'WowBox: 64 FileTimeToSystemTime outputs verified' "$log"
     grep -Fxq 'WoW64 buffer: MEM_FREE verified' "$log"
     grep -Fxq 'clean-exit' "$log"
     if [[ $1 == laa ]]; then

@@ -1,4 +1,5 @@
 //! The application owns the loop, the callback implementation and the exit code.
+use super::stack::STATUS_NO_MEMORY;
 use super::{lowmem, stack, Startup, STATUS_UNSUCCESSFUL};
 use std::alloc::Layout;
 use std::hint::black_box;
@@ -6,7 +7,6 @@ use std::hint::black_box;
 const FRAME: usize = 2 * 1024 * 1024;
 const ROUNDS: u32 = 64;
 const CAPACITY: u32 = 64 * 1024;
-const STATUS_NO_MEMORY: i32 = 0xc0000017_u32 as i32;
 
 // Both live frames exceed Wine 12's entire 1 MiB internal stack. Escape their
 // addresses and touch every page so optimized builds exercise the real storage.
@@ -51,7 +51,9 @@ pub fn run(windows: &Startup, tid: i32) -> Result<i32, i32> {
                 *byte = pattern(index);
             }
             // Rust +7, PE32 MulDiv by 3, nested Rust *2, PE32 +4, Rust +5.
-            let result = windows.call_pe32(value, tid, &mut bytes)?.wrapping_add(5);
+            let result = windows
+                .call_pe32(arena, value, tid, &mut bytes)?
+                .wrapping_add(5);
             if let Some(index) = bytes
                 .iter()
                 .enumerate()
@@ -80,6 +82,8 @@ pub fn run(windows: &Startup, tid: i32) -> Result<i32, i32> {
         );
         Ok(())
     })?;
+    println!("WowBox: {ROUNDS} typed PE32 packet updates passed");
+    println!("WowBox: {ROUNDS} FileTimeToSystemTime outputs verified");
     println!("WoW64 buffer: {ROUNDS} in-place PE32 read/write checks passed");
     println!("Rust main: {ROUNDS} WoW64 round trips passed with two live 2 MiB frames");
     Ok(0)

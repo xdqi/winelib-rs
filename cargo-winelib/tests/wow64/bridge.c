@@ -1,5 +1,6 @@
 /* PE32 half of the WoW64 round-trip test. */
 #include <windows.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -15,20 +16,42 @@ struct startup {
     uint32_t windows_tid;
     int32_t exit_code;
 };
+struct packet {
+    uint8_t *buffer;
+    uint32_t length;
+    uint32_t value;
+    uint32_t product;
+    SYSTEMTIME *time;
+};
 struct call {
     uint64_t callback; /* Wine dispatch_callback_params */
-    uint32_t value;
+    struct packet *packet;
     uint32_t windows_tid;
-    uint32_t buffer;
-    uint32_t length;
 };
 struct reply {
     uint32_t value;
     uint32_t linux_tid;
 };
 _Static_assert(sizeof(void *) == 4, "requires PE32");
-_Static_assert(sizeof(struct startup) == 16 && sizeof(struct call) == 24 &&
-               sizeof(struct reply) == 8, "wire layout");
+_Static_assert(sizeof(struct startup) == 16 && sizeof(struct call) == 16 &&
+               offsetof(struct call, packet) == 8 && sizeof(struct reply) == 8, "wire layout");
+_Static_assert(sizeof(struct packet) == 20 && _Alignof(struct packet) == 4 &&
+               offsetof(struct packet, product) == 12 && offsetof(struct packet, time) == 16,
+               "packet layout");
+_Static_assert(sizeof(SYSTEMTIME) == 16 && _Alignof(SYSTEMTIME) == 2 &&
+               offsetof(SYSTEMTIME, wMilliseconds) == 14, "SYSTEMTIME layout");
+
+static int writable(const void *ptr, uint32_t length)
+{
+    MEMORY_BASIC_INFORMATION info;
+    if (!ptr || !length || VirtualQuery(ptr, &info, sizeof(info)) != sizeof(info) ||
+        info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE)
+        return 0;
+
+    /* Suballocations can start in the middle of the page reported by VirtualQuery. */
+    uintptr_t offset = (uintptr_t)ptr - (uintptr_t)info.BaseAddress;
+    return offset < info.RegionSize && length <= info.RegionSize - offset;
+}
 
 static LONG WINAPI dispatch(void *data, ULONG size)
 {
@@ -36,24 +59,27 @@ static LONG WINAPI dispatch(void *data, ULONG size)
     if (size != sizeof(*call) || call->windows_tid != GetCurrentThreadId())
         return NtCallbackReturn(NULL, 0, (LONG)0xc000000d); /* STATUS_INVALID_PARAMETER */
 
-    uint8_t *bytes = (uint8_t *)(uintptr_t)call->buffer;
-    MEMORY_BASIC_INFORMATION info;
-    if (!bytes || !call->length || VirtualQuery(bytes, &info, sizeof(info)) != sizeof(info) ||
-        info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE)
+    struct packet *packet = call->packet;
+    if ((uintptr_t)packet % _Alignof(struct packet) || !writable(packet, sizeof(*packet)) ||
+        (uintptr_t)packet->time % _Alignof(SYSTEMTIME) || !writable(packet->time, sizeof(*packet->time)) ||
+        !writable(packet->buffer, packet->length))
         return NtCallbackReturn(NULL, 0, (LONG)0xc000000d); /* STATUS_INVALID_PARAMETER */
 
-    /* Suballocations can start in the middle of the page reported by VirtualQuery. */
-    uintptr_t offset = (uintptr_t)bytes - (uintptr_t)info.BaseAddress;
-    if (offset >= info.RegionSize || call->length > info.RegionSize - offset)
-        return NtCallbackReturn(NULL, 0, (LONG)0xc000000d); /* STATUS_INVALID_PARAMETER */
+    /* FILETIME uses 100 ns ticks. Start at the Unix epoch and add 1001 ms per unit. */
+    uint64_t ticks = UINT64_C(116444736000000000) + UINT64_C(10010000) * packet->value;
+    FILETIME input = { (DWORD)ticks, (DWORD)(ticks >> 32) };
+    if (!FileTimeToSystemTime(&input, packet->time))
+        return NtCallbackReturn(NULL, 0, (LONG)0xc0000001); /* STATUS_UNSUCCESSFUL */
 
-    for (uint32_t i = 0; i < call->length; ++i) {
-        if (bytes[i] != (uint8_t)(i ^ (i >> 8) ^ call->value))
+    uint8_t *bytes = packet->buffer;
+    for (uint32_t i = 0; i < packet->length; ++i) {
+        if (bytes[i] != (uint8_t)(i ^ (i >> 8) ^ packet->value))
             return NtCallbackReturn(NULL, 0, (LONG)0xc000003e); /* STATUS_DATA_ERROR */
         bytes[i] ^= 0xa5;
     }
 
-    struct reply reply = { MulDiv(call->value, 3, 1), 0 };
+    packet->product = MulDiv(packet->value, 3, 1);
+    struct reply reply = { packet->product, 0 };
     LONG status = __wine_unix_call_dispatcher(__wine_unixlib_handle, NESTED, &reply);
     if (status) return NtCallbackReturn(NULL, 0, status);
     reply.value += 4;

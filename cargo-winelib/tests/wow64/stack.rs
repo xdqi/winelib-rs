@@ -11,7 +11,7 @@ const MAPPING: usize = STACK + 2 * PAGE;
 const PROT_NONE: i32 = 0;
 const PROT_READ_WRITE: i32 = 3;
 const MAP_PRIVATE_ANONYMOUS: i32 = 0x02 | 0x20;
-const STATUS_NO_MEMORY: i32 = 0xc0000017_u32 as i32;
+pub(super) const STATUS_NO_MEMORY: i32 = 0xc0000017_u32 as i32;
 
 unsafe extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
