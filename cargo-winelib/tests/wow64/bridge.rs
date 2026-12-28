@@ -14,6 +14,8 @@ mod app;
 mod arena;
 mod calls;
 mod lowmem;
+#[cfg(mixed)]
+mod mixed;
 mod stack;
 mod typed;
 #[allow(
@@ -36,6 +38,8 @@ struct Startup {
     api_callback: u64,
     windows_tid: u32,
     exit_code: i32,
+    #[cfg(mixed)]
+    native_callback: u64,
 }
 
 #[repr(C)]
@@ -63,7 +67,8 @@ struct Reply {
 
 const _: () = {
     assert!(size_of::<guest::Wow64Reply>() == 16);
-    assert!(size_of::<Startup>() == 24 && size_of::<Call>() == 16 && size_of::<Reply>() == 8);
+    assert!(size_of::<Startup>() == if cfg!(mixed) { 32 } else { 24 });
+    assert!(size_of::<Call>() == 16 && size_of::<Reply>() == 8);
     assert!(std::mem::offset_of!(Call, packet) == 8);
     assert!(size_of::<Packet>() == 20 && std::mem::align_of::<Packet>() == 4);
     assert!(std::mem::offset_of!(Packet, product) == 12);

@@ -18,6 +18,8 @@ pub fn run(windows: &Startup, tid: i32) -> Result<i32, i32> {
     }
     lowmem::with_arena(CAPACITY, |arena| {
         super::calls::check(windows, arena)?;
+        #[cfg(mixed)]
+        let native = super::mixed::initialize(windows)?;
         // Keep both neighbors live while repeatedly recycling an interior block.
         let guard = Layout::new::<[u8; 64]>();
         let payload = Layout::from_size_align(8193, 64).unwrap();
@@ -46,6 +48,8 @@ pub fn run(windows: &Startup, tid: i32) -> Result<i32, i32> {
                 eprintln!("Round {i} failed: allocation was not reused and cleared");
                 return Err(STATUS_UNSUCCESSFUL);
             }
+            #[cfg(mixed)]
+            native.check(arena, tid, i)?;
             let value = i + 7;
             let pattern = |index: usize| (index ^ (index >> 8) ^ value as usize) as u8;
             for (index, byte) in bytes.iter_mut().enumerate() {

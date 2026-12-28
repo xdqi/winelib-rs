@@ -17,6 +17,9 @@ struct startup {
     uint64_t api_callback;
     uint32_t windows_tid;
     int32_t exit_code;
+#ifdef MIXED
+    uint64_t native_callback;
+#endif
 };
 struct packet {
     BLOB data;
@@ -34,7 +37,13 @@ struct reply {
     uint32_t linux_tid;
 };
 _Static_assert(sizeof(void *) == 4, "requires PE32");
-_Static_assert(sizeof(struct startup) == 24 && sizeof(struct call) == 16 &&
+#ifdef MIXED
+_Static_assert(sizeof(struct startup) == 32 && offsetof(struct startup, native_callback) == 24,
+               "mixed startup layout");
+#else
+_Static_assert(sizeof(struct startup) == 24, "startup layout");
+#endif
+_Static_assert(sizeof(struct call) == 16 &&
                offsetof(struct call, packet) == 8 && sizeof(struct reply) == 8, "wire layout");
 _Static_assert(sizeof(struct packet) == 20 && _Alignof(struct packet) == 4 &&
                offsetof(struct packet, product) == 12 && offsetof(struct packet, time) == 16,
@@ -86,7 +95,11 @@ static LONG WINAPI dispatch(void *data, ULONG size)
     return NtCallbackReturn(&reply, sizeof(reply), 0);
 }
 
+#ifdef MIXED
+__declspec(dllexport) int start_mixed(uintptr_t native_callback)
+#else
 __declspec(dllexport) int start_rust(void)
+#endif
 {
     LONG status = __wine_init_unix_call();
     if (status) {
@@ -95,7 +108,10 @@ __declspec(dllexport) int start_rust(void)
     }
 
     struct startup startup = {
-        (uintptr_t)dispatch, (uintptr_t)winelib_wow64_dispatch, GetCurrentThreadId(), 1
+        (uintptr_t)dispatch, (uintptr_t)winelib_wow64_dispatch, GetCurrentThreadId(), 1,
+#ifdef MIXED
+        native_callback,
+#endif
     };
     status = __wine_unix_call_dispatcher(__wine_unixlib_handle, START, &startup);
     if (status || GetCurrentThreadId() != startup.windows_tid) {

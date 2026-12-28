@@ -245,3 +245,16 @@ Rust passes PE32 a `Ptr32<Packet>`. The packet contains a `BLOB` describing an 8
 The [call checks](cargo-winelib/tests/wow64/calls.rs) cover signed and 64-bit values, a pseudo-handle, UTF-8 to UTF-16 conversion, Win32 errors and recovery after malformed requests. Run `cargo test -p winelib-bindgen --test wow64` to check generation and argument encoding without Wine.
 
 This is a synchronous experiment, not a general DLL loader. The mapping is not a new pthread stack. It does not make arbitrary Linux threads Wine threads or support unwinding, non-local exits or asynchronous callbacks across the switch. The Rust library is built with `panic=abort`.
+
+#### Optional mixed PE64 and PE32 test
+
+```sh
+cargo test --locked -p cargo-winelib --test wow64_mixed
+WINE_SOURCE=/path/to/wine-12.0-rc3 bash cargo-winelib/tests/wow64/run.sh --mixed
+```
+
+The first command tests the version policy and COFF reader without Wine. The second also requires `x86_64-w64-mingw32-gcc`, the Wine i386 `libntdll.a` import library, and a trusted **Wine 12.0-rc3 source tree** at build time. The script checks the revision of `dlls/ntdll/tests/wow64.c` and uses a temporary copy of its x86 test harness with a local calling convention correction. It does not edit Wine, replace system DLLs or change your usual prefix. The default probe needs none of these extras.
+
+The [mixed probe](cargo-winelib/tests/wow64/mixed/) keeps the ELF64 Rust loop in control. Its PE32 test callback enters Win64 to initialize locale support once, then calls two PE64 samples (kernel32 only and the default MinGW CRT). Each writes a time value that PE32 converts at the same address. Both normal and large-address-aware runs check 64 calls per DLL, thread identity, locale results and the original round trips.
+
+Use only a trusted, matching Wine installation. The probe reads the mapped PE64 ntdll via `/proc/self/maps` and requires named COFF function symbols, not just the export table. Wine 10 and 11 through 11.17 need separate `actctx_init` and `locale_init` calls; from 11.18 the latter includes the former. The UI language query changed separately in 11.17. Unknown versions, mismatched exports or missing required symbols stop the mixed probe; there is no disassembly fallback. These are private, build-dependent interfaces: version checks cannot detect arbitrary downstream backports. Only Wine Staging 12.0-rc3 on Debian 13 x86-64 has been exercised end to end. The launcher does not support calling PE32 back from inside the native test entry.
