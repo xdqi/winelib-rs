@@ -1,6 +1,8 @@
 //! Small, deliberately restricted WinMD to x86 Winelib adapter.
+mod builder;
 mod layout;
 mod target;
+pub use builder::{builder, Bindgen};
 pub use target::Target;
 
 use std::{collections::BTreeSet, fs, path::Path};

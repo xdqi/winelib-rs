@@ -1,5 +1,5 @@
 use std::{env, fs, process::Command};
-use winelib_bindgen::{generate_for_target, Target};
+use winelib_bindgen::{builder, Target};
 
 // Reference sizes and offsets are from the 32-bit Windows C headers.
 #[test]
@@ -7,19 +7,22 @@ use winelib_bindgen::{generate_for_target, Target};
 fn i386_winmd_layout() {
     let dir = env::temp_dir().join(format!("winelib-layout-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    let list = dir.join("apis.txt");
-    fs::write(
-        &list,
-        "GetIfTable2\nQueryPerformanceCounter\nVariantInit\nGlobalMemoryStatusEx\n",
-    )
-    .unwrap();
-    generate_for_target(&list, &dir, Target::I386).unwrap();
+    builder()
+        .filters([
+            "GetIfTable2",
+            "QueryPerformanceCounter",
+            "VariantInit",
+            "GlobalMemoryStatusEx",
+        ])
+        .target(Target::I386)
+        .output(dir.join("bindings.rs"))
+        .write();
     fs::write(
         dir.join("check.rs"),
         r#"
         #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
         use core::mem::{align_of, offset_of, size_of};
-        include!("winelib.rs");
+        include!("bindings.rs");
         const _: () = assert!(offset_of!(MIB_IF_ROW2, TransmitLinkSpeed) == 1192);
         const _: () = assert!(size_of::<MIB_IF_ROW2>() == 1352);
         const _: () = assert!(align_of::<MIB_IF_ROW2>() == 8);

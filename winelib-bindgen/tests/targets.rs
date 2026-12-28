@@ -49,3 +49,27 @@ fn filters_before_lowering_and_checks_the_selected_target() {
         .contains("unsupported target"));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn builder_accumulates_filters_and_reports_changes() {
+    let dir = std::env::temp_dir().join(format!("winelib-builder-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let output = dir.join("bindings.rs");
+    let mut bindings = winelib_bindgen::builder();
+    bindings
+        .target(winelib_bindgen::Target::X86_64)
+        .output(&output)
+        .filter("Windows.Win32.GetSystemTime")
+        .filters(["GetCurrentThreadId", "GetCurrentThreadId"]);
+    assert!(bindings.write());
+    let generated = fs::read_to_string(&output).unwrap();
+    assert!(generated.contains("pub fn GetSystemTime("));
+    assert!(generated.contains("pub struct SYSTEMTIME {"));
+    assert_eq!(generated.matches("pub fn GetCurrentThreadId(").count(), 1);
+    assert!(!bindings.write());
+    assert!(bindings.filter("GetTickCount").write());
+    assert!(fs::read_to_string(output)
+        .unwrap()
+        .contains("pub fn GetTickCount("));
+    fs::remove_dir_all(dir).unwrap();
+}
