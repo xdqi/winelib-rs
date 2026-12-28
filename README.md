@@ -39,7 +39,13 @@ For standalone generation:
 cargo run --locked -p winelib-bindgen -- hello-wine/apis.txt target/example-bindings
 ```
 
-The generator uses Microsoft's `windows-bindgen` and its bundled metadata. The output directory contains the original `raw.rs`, adapted `winelib.rs` and `imports.txt` for winegcc. Win32 `extern "system"` is not the Windows x64 calling convention for a Linux Rust target. The adapter rewrites imports and function pointer types, including callbacks, to `extern "win64"`. The DLL names come from the metadata. Renamed imports, ordinals, variadic functions and unfamiliar import forms are rejected rather than guessed.
+The generator uses Microsoft's `windows-bindgen` and its bundled metadata. The output directory contains the original `raw.rs`, adapted `winelib.rs` and a diagnostic list of libraries in `imports.txt`. **Do not pass that list to the final linker.** Win32 `extern "system"` is not the Windows x64 calling convention for a Linux Rust target. The adapter rewrites imports and function pointer types, including callbacks, to `extern "win64"`. The DLL names come from the metadata. Renamed imports, ordinals, variadic functions and unfamiliar import forms are rejected rather than guessed.
+
+### Keeping Unix and Windows symbols separate
+
+For example, `windows::socket` has the ELF link name `__winelib_ws2_32$socket`, while Rust's Unix sockets still reference `socket`. The `__winelib_` prefix is reserved. The [link adapter](cargo-winelib/src/link.rs) uses `winegcc --winebuild` to scan only the qualified references in the Rust object and Wine's own startup code. It extracts imports from the matching Unix archives next to `libwinecrt0.a`, then renames the generated ELF thunks without changing the Windows import table. Wine still loads the DLLs at startup; there is no runtime symbol lookup in Rust.
+
+This requires matching `winegcc` and `winebuild` tools on `PATH` (or `WINEBUILD` for the latter), plus GNU `ld`, `nm` and `objcopy`. The adapter targets Wine's x86-64 Unix console CRT and rejects references to the same export name from multiple DLLs rather than guessing which DLL should supply it.
 
 ## Boundaries
 
@@ -57,4 +63,10 @@ cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-Tests of generation and parsing do not run Wine; run the smoke example separately.
+The default tests do not run Wine. On a host meeting the `run` requirements, run the smoke example above and the isolated socket regression separately:
+
+```sh
+cargo test --locked -p cargo-winelib --test imports -- --ignored
+```
+
+The regression exercises `UnixDatagram` and Winsock `socket` in the same process before and after `WSAStartup`, without sending any network traffic.

@@ -1,4 +1,6 @@
 //! Cargo subcommand for one Linux x64 staticlib and Wine's Unix import libraries.
+mod link;
+
 use serde_json::Value;
 use std::{
     env, fs,
@@ -23,6 +25,9 @@ fn output(c: &mut Command) -> Result<Vec<u8>> {
     Ok(o.stdout)
 }
 fn run() -> Result<()> {
+    if let Some(dir) = env::var_os(link::LINK_DIR) {
+        return link::winebuild(Path::new(&dir));
+    }
     let mut args = env::args().skip(1).peekable();
     if args.peek().map(String::as_str) == Some("winelib") {
         args.next();
@@ -140,24 +145,9 @@ fn run() -> Result<()> {
             .arg(&object)
             .arg(archive),
     )?;
-    let libs = fs::read_to_string(generated.join("imports.txt"))?;
-    for l in libs.lines() {
-        if !l.strip_prefix("-l").is_some_and(|s| {
-            !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        }) {
-            return Err("invalid library flag".into());
-        }
-    }
     let exe = format!("{name}.exe");
     let so = format!("{exe}.so");
-    check(
-        Command::new("winegcc")
-            .args(["-m64", "-o"])
-            .arg(staging.join(&exe))
-            .arg(&object)
-            .args(libs.lines())
-            .args(["-ldl", "-lpthread", "-lm", "-lrt", "-lutil"]),
-    )?;
+    link::link(&staging, &exe)?;
     if !staging.join(&exe).is_file() || fs::metadata(staging.join(&so))?.len() == 0 {
         return Err("missing outputs from winegcc".into());
     }
@@ -166,8 +156,7 @@ fn run() -> Result<()> {
     for f in [&so, &exe] {
         fs::rename(staging.join(f), app.join(f))?;
     }
-    fs::remove_file(object)?;
-    fs::remove_dir(staging)?;
+    fs::remove_dir_all(staging)?;
     println!("Winelib: {}", app.join(&exe).display());
     if launch {
         // Never run under a user's desktop or prefix. Only mount the built app directory.

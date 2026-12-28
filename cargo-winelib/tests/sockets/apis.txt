@@ -1,0 +1,9 @@
+socket
+closesocket
+WSAStartup
+WSAGetLastError
+WSACleanup
+# The Wine CRT also imports this symbol.
+GetCommandLineA
+# Listing an unused import must not capture the native getsockname.
+getsockname
