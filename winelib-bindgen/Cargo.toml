@@ -1,0 +1,12 @@
+[package]
+name = "winelib-bindgen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Generate a subset of raw Win64 imports for Linux x86-64 Winelib"
+
+[dependencies]
+windows-bindgen = "=0.104.0"
+syn = { version = "2", features = ["full", "visit-mut", "extra-traits"] }
+prettyplease = "0.2"

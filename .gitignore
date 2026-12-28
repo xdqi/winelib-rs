@@ -1,0 +1,7 @@
+target/
+*.exe
+*.exe.so
+*.dll
+*.o
+*.a
+*.log
