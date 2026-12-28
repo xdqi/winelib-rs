@@ -5,7 +5,7 @@ mod target;
 pub use builder::{builder, Bindgen};
 pub use target::Target;
 
-use std::{collections::BTreeSet, fs, path::Path};
+use std::collections::BTreeSet;
 use syn::{
     parse::{Parse, ParseStream},
     parse_quote,
@@ -202,65 +202,6 @@ fn lower(raw: &str, target: Target) -> Result<Output, String> {
         imports,
         abi_count: abi.count,
     })
-}
-fn write_changed(path: &Path, content: &str) -> std::io::Result<()> {
-    if fs::read_to_string(path).as_deref().ok() != Some(content) {
-        fs::write(path, content)?;
-    }
-    Ok(())
-}
-
-/// Generate x86-64 Linux Winelib bindings and a diagnostic library list from
-/// newline-delimited Win32 function names. Uses the bundled WinMD only.
-///
-/// `windows-bindgen` may panic on invalid metadata filters or I/O errors.
-pub fn generate(list: &Path, out: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    generate_for_target(list, out, Target::default())
-}
-
-/// Generate bindings for an explicit application target, not the host.
-pub fn generate_for_target(
-    list: &Path,
-    out: &Path,
-    target: Target,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let symbols = fs::read_to_string(list)?;
-    let selected: BTreeSet<_> = symbols
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with('#'))
-        .collect();
-    if selected.is_empty() {
-        return Err("no functions requested".into());
-    }
-    fs::create_dir_all(out)?;
-    let (_, raw) = windows_bindgen::builder()
-        .sys()
-        .filters(selected.iter().copied())
-        .output(out.join("raw.rs"))
-        .write_diff();
-    let result = lower(&raw, target)?;
-    for name in selected {
-        if !result.imports.contains(name) {
-            return Err(format!("missing {name} for {}", target.triple()).into());
-        }
-    }
-    write_changed(&out.join("winelib.rs"), &result.code)?;
-    write_changed(
-        &out.join("imports.txt"),
-        &result
-            .libraries
-            .iter()
-            .map(|lib| format!("-l{lib}\n"))
-            .collect::<String>(),
-    )?;
-    println!(
-        "imports={} abi_sites={} libraries={:?}",
-        result.imports.len(),
-        result.abi_count,
-        result.libraries
-    );
-    Ok(())
 }
 
 #[cfg(test)]
