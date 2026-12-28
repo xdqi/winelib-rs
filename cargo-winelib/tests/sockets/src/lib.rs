@@ -8,14 +8,8 @@ mod windows {
 use std::sync::atomic::{AtomicUsize, Ordering};
 static LOCALES: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(target_arch = "x86")]
-unsafe extern "stdcall" fn locale(_: *mut u16) -> i32 {
-    LOCALES.fetch_add(1, Ordering::Relaxed);
-    1
-}
-
-#[cfg(target_arch = "x86_64")]
-unsafe extern "win64" fn locale(_: *mut u16) -> i32 {
+#[winelib::callback]
+unsafe fn locale(_: *mut u16) -> i32 {
     LOCALES.fetch_add(1, Ordering::Relaxed);
     1
 }

@@ -53,6 +53,31 @@ cargo run --locked -p winelib-bindgen -- --target i386 hello-wine/apis.txt targe
 
 The generator uses Microsoft's `windows-bindgen` and its bundled metadata. The output directory contains the original `raw.rs`, adapted `winelib.rs` and a diagnostic list of libraries in `imports.txt`. **Do not pass that list to the final linker.** The adapter filters declarations by the application architecture and pointer width before validating imports. It rewrites Windows `extern "system"` imports and function pointer types, including callbacks, to `extern "win64"` on x86-64 or `extern "stdcall"` on i386. The DLL names come from the metadata. On i386 the `Get`/`Set` variants of `WindowLongPtr` and `ClassLongPtr` (A/W) use their WinMD aliases, e.g. `GetWindowLongPtrW` links to `GetWindowLongW`. Other renamed imports, ordinals, variadic functions and unfamiliar import forms are rejected rather than guessed.
 
+### Windows callbacks
+
+Use `#[winelib::callback]` on functions that Windows calls back into, including callbacks passed to a third-party PE DLL. Add the [winelib](winelib/) proc-macro crate to the **application** (adjust the checkout path and update the application's lockfile before building with `--frozen`):
+
+```toml
+[dependencies]
+winelib = { path = "../winelib-rs/winelib" }
+```
+
+For example, with `EnumSystemLocalesW` in `apis.txt`:
+
+```rust
+#[winelib::callback]
+unsafe fn locale(_name: *mut u16) -> i32 {
+    1 // Continue enumeration.
+}
+
+// On the Wine entry thread:
+let ok = unsafe { windows::EnumSystemLocalesW(Some(locale), 1) };
+```
+
+Replace any explicit `extern "stdcall"` / `extern "win64"` on the implementation with the attribute. Keep `unsafe` if the function has caller obligations. The macro emits `win64` directly on x86-64. On i386 a Windows caller may only provide four-byte stack alignment. The `stdcall` entry copies the argument slots to a 16-byte-aligned stack before calling the Rust body, then restores the original stack and pops the caller's arguments. It does not copy data behind pointers. **The generated callback type alone does not realign a hand-written `extern "stdcall"` function.**
+
+Use non-generic functions with fixed arguments. On i386 the macro accepts integer types up to 64 bits, `bool`, `f32`, `f64`, raw pointers to sized types and aliases of these types. It also accepts `()` as a return type. Pass records by pointer, not by value. As with any FFI callback, match the caller's signature, respect borrowed lifetimes and do not let panics escape.
+
 ### i386 data layout
 
 Linux i686 gives `i64`, `u64` and `f64` four-byte alignment, while Win32 normally requires eight. For i386 only, the generator adds hidden, zero-length array fields to align these values in structures and unions. This also covers aliases and fixed arrays. Rust supplies the padding and applies the enclosing record's packing limit. The original fields keep their names and types; pointers to these values are still ordinary 32-bit pointers.
@@ -86,6 +111,13 @@ With `i686-unknown-linux-gnu` installed, the layout regression checks the genera
 
 ```sh
 cargo test --locked -p winelib-bindgen --test layout -- --ignored
+```
+
+With a multilib linker and support for running i686 Linux binaries, exercise all four possible incoming stack residues and check the nested call alignment and `stdcall` cleanup without Wine:
+
+```sh
+cargo test --locked -p winelib --test callback --target i686-unknown-linux-gnu
+cargo test --locked -p winelib --test callback --target i686-unknown-linux-gnu --release
 ```
 
 The default tests do not run Wine. On a host meeting the `run` requirements, run the smoke example above and the isolated socket regression separately:

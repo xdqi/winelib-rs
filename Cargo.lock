@@ -134,6 +134,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2273170091edfe338bd42860f569d8714e59c25dade78e8a8e586a062aa8fe3"
 
 [[package]]
+name = "winelib"
+version = "0.1.0"
+dependencies = [
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "winelib-bindgen"
 version = "0.1.0"
 dependencies = [
