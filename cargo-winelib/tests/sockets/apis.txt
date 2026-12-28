@@ -5,5 +5,8 @@ WSAGetLastError
 WSACleanup
 # The Wine CRT also imports this symbol.
 GetCommandLineA
+# Exercise a real callback and the pointer-width-specific user32 export.
+EnumSystemLocalesW
+GetWindowLongPtrW
 # Listing an unused import must not capture the native getsockname.
 getsockname

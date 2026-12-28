@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-app=$1; exe=$2; shift 2
+app=$1; exe=$2; arch=$3
+case $arch in win32|win64) ;; *) exit 2 ;; esac
 opts=()
 for p in /opt/wine-staging /etc/{passwd,group,localtime,fonts,ld.so.cache,alternatives} /var/cache/fontconfig; do
     [[ ! -e $p ]] || opts+=(--ro-bind "$p" "$p")
@@ -9,7 +10,7 @@ timeout -k 3s 60s bwrap --unshare-all --die-with-parent --new-session --clearenv
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --symlink usr/lib32 /lib32 \
     --symlink usr/sbin /sbin "${opts[@]}" --dev /dev --proc /proc --tmpfs /tmp \
     --dir /home/test --dir /run --tmpfs /test --ro-bind "$app" /app \
-    --setenv HOME /home/test --setenv USER test --setenv WINEPREFIX /test/prefix --setenv WINEARCH win64 \
+    --setenv HOME /home/test --setenv USER test --setenv WINEPREFIX /test/prefix --setenv WINEARCH "$arch" \
     --setenv PATH /opt/wine-staging/bin:/usr/bin --setenv WINEDEBUG -all \
     --setenv WINEDLLOVERRIDES 'mscoree,mshtml,winemenubuilder.exe,winedbg.exe=d' \
     --chdir /tmp -- bash -euc '

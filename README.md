@@ -1,6 +1,6 @@
 # winelib-rs
 
-Build a Linux x86-64 Rust static library as a Winelib application. Keep the Linux Rust target and use a small set of Win32 imports on the Wine entry thread. **Experimental**, not a general Windows compatibility layer or a safe wrapper for arbitrary DLLs.
+Build a Linux x86-64 or 32-bit x86 Rust static library as a Winelib application. Keep the Linux Rust target and use a small set of Win32 imports on the Wine entry thread. **Experimental**, not a general Windows compatibility layer or a safe wrapper for arbitrary DLLs.
 
 ## Quick start
 
@@ -17,6 +17,17 @@ cargo winelib run --manifest-path hello-wine/Cargo.toml --release --frozen
 
 The example prints a Linux process ID, a Windows thread ID and the year returned by `GetSystemTime`. The `run` command starts a disposable Wine prefix with no external network or desktop access. It never falls back to your usual prefix. The runner has a short timeout and is intended for headless smoke tests only. The **build** runs outside that sandbox. Do not build untrusted code.
 
+### Target selection
+
+The default application target remains `x86_64-unknown-linux-gnu` (`--target x86_64`). For 32-bit x86, use `--target i386` or `--target i686-unknown-linux-gnu`. Here `i386` is Wine's architecture name, not a promise of compatibility with an 80386 CPU. The tools themselves still run on the host.
+
+```sh
+rustup target add i686-unknown-linux-gnu
+cargo winelib run --target i386 --manifest-path hello-wine/Cargo.toml --release --frozen
+```
+
+In addition to the Rust target, install a multilib C toolchain and the matching **32-bit Unix** Wine runtime and development archives (`i386-unix`). A 64-bit-only Wine installation that can run 32-bit PE files through WoW64 is not sufficient for an ELF32 Winelib application. The runner creates a fresh `win32` or `win64` prefix to match the application.
+
 ## Using it from another package
 
 Start with [hello-wine](hello-wine/). Use a `staticlib` target and a text file listing one Win32 function name per line:
@@ -31,25 +42,27 @@ apis = "apis.txt"
 
 Include the generated bindings with `include!(env!("WINELIB_BINDINGS"));` in a private module. Export a SysV `main` for the Wine CRT, as in the [example source](hello-wine/src/lib.rs). Cargo dependency resolution for the application is offline by default. Fetch any external dependencies beforehand. `--frozen` also requires an up-to-date lockfile. Specify the package manifest, not a virtual workspace manifest.
 
-The [Cargo subcommand](cargo-winelib/src/main.rs) reads Cargo metadata, calls the generator in-process, builds the Linux archive, extracts the `main` entry and its dependencies into a relocatable object with `ld -r`, and invokes `winegcc`. The resulting launcher and `.exe.so` live together under the target directory in `winelib/<profile>/<crate>/app/`. The generator and smoke runner are included in `cargo-winelib`; there is no separate script to install.
+The [Cargo subcommand](cargo-winelib/src/main.rs) reads Cargo metadata, calls the generator in-process, builds the Linux archive, extracts the `main` entry and its dependencies into a relocatable object with `ld -r`, and invokes `winegcc`. The resulting launcher and `.exe.so` live together under the target directory in `winelib/<profile>/<crate>/app/` (x86-64) or `winelib/i386/<profile>/<crate>/app/` (32-bit). The generator and smoke runner are included in `cargo-winelib`; there is no separate script to install.
 
 For standalone generation:
 
 ```sh
 cargo run --locked -p winelib-bindgen -- hello-wine/apis.txt target/example-bindings
+cargo run --locked -p winelib-bindgen -- --target i386 hello-wine/apis.txt target/example-bindings-i386
 ```
 
-The generator uses Microsoft's `windows-bindgen` and its bundled metadata. The output directory contains the original `raw.rs`, adapted `winelib.rs` and a diagnostic list of libraries in `imports.txt`. **Do not pass that list to the final linker.** Win32 `extern "system"` is not the Windows x64 calling convention for a Linux Rust target. The adapter rewrites imports and function pointer types, including callbacks, to `extern "win64"`. The DLL names come from the metadata. Renamed imports, ordinals, variadic functions and unfamiliar import forms are rejected rather than guessed.
+The generator uses Microsoft's `windows-bindgen` and its bundled metadata. The output directory contains the original `raw.rs`, adapted `winelib.rs` and a diagnostic list of libraries in `imports.txt`. **Do not pass that list to the final linker.** The adapter filters declarations by the application architecture and pointer width before validating imports. It rewrites Windows `extern "system"` imports and function pointer types, including callbacks, to `extern "win64"` on x86-64 or `extern "stdcall"` on i386. The DLL names come from the metadata. On i386 the `Get`/`Set` variants of `WindowLongPtr` and `ClassLongPtr` (A/W) use their WinMD aliases, e.g. `GetWindowLongPtrW` links to `GetWindowLongW`. Other renamed imports, ordinals, variadic functions and unfamiliar import forms are rejected rather than guessed.
 
 ### Keeping Unix and Windows symbols separate
 
 For example, `windows::socket` has the ELF link name `__winelib_ws2_32$socket`, while Rust's Unix sockets still reference `socket`. The `__winelib_` prefix is reserved. The [link adapter](cargo-winelib/src/link.rs) uses `winegcc --winebuild` to scan only the qualified references in the Rust object and Wine's own startup code. It extracts imports from the matching Unix archives next to `libwinecrt0.a`, then renames the generated ELF thunks without changing the Windows import table. Wine still loads the DLLs at startup; there is no runtime symbol lookup in Rust.
 
-This requires matching `winegcc` and `winebuild` tools on `PATH` (or `WINEBUILD` for the latter), plus GNU `ld`, `nm` and `objcopy`. The adapter targets Wine's x86-64 Unix console CRT and rejects references to the same export name from multiple DLLs rather than guessing which DLL should supply it.
+This requires matching `winegcc` and `winebuild` tools on `PATH` (or `WINEBUILD` for the latter), plus GNU `ld`, `nm` and `objcopy`. The adapter targets Wine's x86 and x86-64 Unix console CRTs and rejects references to the same export name from multiple DLLs rather than guessing which DLL should supply it.
 
 ## Boundaries
 
-- Tested on Debian 13 x86-64, Rust 1.94.1, GNU ld 2.44 and Wine Staging 12.0-rc3. The bindings are raw, platform-specific and unsafe. No 32-bit, ARM or other Wine version is certified.
+- Tested x86-64 and i386 applications on a Debian 13 x86-64 host with Rust 1.94.1, GNU ld 2.44 and Wine Staging 12.0-rc3. Other Wine versions and ARM are not covered.
+- The bindings are raw and unsafe. Selecting a Windows calling convention does not change Linux Rust's data layout. In particular, i686 Linux aligns `u64` to 4 bytes, while Win32 structures can require 8-byte alignment. Verify sizes, offsets, alignment and aggregate passing before using unfamiliar types.
 - This is a Wine-launched ELF program, not a way to `dlopen` arbitrary PE DLLs from an ordinary Linux process. Wine owns runtime startup; Rust's usual executable entry is not used.
 - Use Wine-initialized threads for Windows calls. Linux worker threads are not automatically Windows threads. The type system does not enforce this restriction. Do not unwind across the ABI or transfer Rust-owned objects between independent runtimes.
 - The metadata does not describe arbitrary third-party exports. A successful generation is not a guarantee that a function is available or correctly implemented by Wine. Full COM projections and safe lifetime wrappers are out of scope.
@@ -66,7 +79,9 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 The default tests do not run Wine. On a host meeting the `run` requirements, run the smoke example above and the isolated socket regression separately:
 
 ```sh
+cargo test --locked -p cargo-winelib --test imports -- --ignored --exact unix_and_winsock_share_a_process
+# With 32-bit prerequisites installed, run both architectures:
 cargo test --locked -p cargo-winelib --test imports -- --ignored
 ```
 
-The regression exercises `UnixDatagram` and Winsock `socket` in the same process before and after `WSAStartup`, without sending any network traffic.
+The regression checks pointer width, a Windows callback, `GetWindowLongPtrW`, and `UnixDatagram` alongside Winsock `socket` before and after `WSAStartup`, without sending any network traffic.

@@ -1,4 +1,7 @@
-//! Small, deliberately restricted WinMD to x86-64 Winelib adapter.
+//! Small, deliberately restricted WinMD to x86 Winelib adapter.
+mod target;
+pub use target::Target;
+
 use std::{collections::BTreeSet, fs, path::Path};
 use syn::{
     parse::{Parse, ParseStream},
@@ -28,23 +31,31 @@ pub fn parse_import(symbol: &str) -> Result<Option<(&str, &str)>, String> {
 struct Import {
     dll: LitStr,
     abi: LitStr,
+    renamed: Option<LitStr>,
     sig: Signature,
 }
 impl Parse for Import {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let dll = input.parse()?;
         let abi = input.parse()?;
-        // No ordinals, renamed imports, varargs, or unrecognized link! grammar.
+        // The optional export literal is checked against the target below.
+        let renamed = input.parse()?;
         let sig: Signature = input.parse()?;
         if !input.is_empty() || sig.variadic.is_some() || sig.abi.is_some() {
             return Err(input.error("unsupported Winelib import"));
         }
-        Ok(Self { dll, abi, sig })
+        Ok(Self {
+            dll,
+            abi,
+            renamed,
+            sig,
+        })
     }
 }
 
 #[derive(Default)]
 struct Abi {
+    target: Target,
     count: usize,
     errors: Vec<String>,
 }
@@ -55,7 +66,10 @@ impl VisitMut for Abi {
                 .push("only the Windows system convention is supported".into());
             return;
         }
-        *abi = parse_quote!(extern "win64");
+        *abi = match self.target {
+            Target::X86_64 => parse_quote!(extern "win64"),
+            Target::I386 => parse_quote!(extern "stdcall"),
+        };
         self.count += 1;
     }
     fn visit_macro_mut(&mut self, _: &mut syn::Macro) {
@@ -76,41 +90,100 @@ struct Output {
     imports: BTreeSet<String>,
     abi_count: usize,
 }
-fn lower(raw: &str) -> Result<Output, String> {
+// On 32-bit Windows these pointer-sized user32 APIs are aliases, not exports.
+fn export_name(
+    target: Target,
+    dll: &str,
+    rust: &str,
+    renamed: Option<LitStr>,
+) -> Result<String, String> {
+    let Some(alias) = renamed else {
+        return Ok(rust.to_owned());
+    };
+    let export = alias.value();
+    if target == Target::I386
+        && dll == "user32"
+        && matches!(
+            rust,
+            "GetWindowLongPtrA"
+                | "GetWindowLongPtrW"
+                | "SetWindowLongPtrA"
+                | "SetWindowLongPtrW"
+                | "GetClassLongPtrA"
+                | "GetClassLongPtrW"
+                | "SetClassLongPtrA"
+                | "SetClassLongPtrW"
+        )
+        && export == rust.replace("Ptr", "")
+    {
+        return Ok(export);
+    }
+    Err(format!(
+        "unsupported renamed import {dll}!{rust} -> {export}"
+    ))
+}
+
+fn lower(raw: &str, target: Target) -> Result<Output, String> {
     let mut file = syn::parse_file(raw).map_err(|e| e.to_string())?;
     let mut libraries = BTreeSet::new();
     let mut imports = BTreeSet::new();
-    for item in &mut file.items {
-        match item {
+    // Filter before parsing link! bodies, visiting ABIs or recording libraries.
+    // A disabled declaration can have a different signature or import grammar.
+    for mut item in std::mem::take(&mut file.items) {
+        let attrs = match &item {
+            Item::Macro(m) => &m.attrs,
+            Item::Type(t) => &t.attrs,
+            Item::Const(c) => &c.attrs,
+            Item::Struct(s) => &s.attrs,
+            Item::Union(u) => &u.attrs,
+            Item::Impl(i) => &i.attrs,
+            Item::Use(u) => &u.attrs,
+            _ => return Err("unexpected item in raw WinMD output".into()),
+        };
+        if !target.enabled(attrs)? {
+            continue;
+        }
+        match &item {
             Item::Macro(m) if m.mac.path == syn::parse_quote!(windows_link::link) => {
-                let Import { dll, abi, sig } =
-                    m.mac.parse_body::<Import>().map_err(|e| e.to_string())?;
+                let Import {
+                    dll,
+                    abi,
+                    renamed,
+                    sig,
+                } = m.mac.parse_body::<Import>().map_err(|e| e.to_string())?;
                 let lib = dll.value().to_ascii_lowercase();
                 let name = lib.strip_suffix(".dll").ok_or("not a DLL")?;
-                let export = sig.ident.to_string();
+                let rust_name = sig.ident.to_string();
+                let export = export_name(target, name, &rust_name, renamed)?;
                 if !valid_name(name) || !valid_name(&export) {
                     return Err(format!("unsupported import {lib}!{export}"));
                 }
                 let link_name = format!("{IMPORT_PREFIX}{name}${export}");
                 libraries.insert(name.to_owned());
-                imports.insert(export);
-                let attrs = &m.attrs;
-                *item = parse_quote! {
+                imports.insert(rust_name);
+                item = parse_quote! {
                     #(#attrs)* unsafe extern #abi { #[link_name = #link_name] pub #sig; }
                 };
             }
             Item::Type(_) | Item::Const(_) | Item::Struct(_) | Item::Union(_) | Item::Impl(_) => (),
             _ => return Err("unexpected item in raw WinMD output".into()),
         }
+        file.items.push(item);
     }
-    let mut abi = Abi::default();
+    let mut abi = Abi {
+        target,
+        ..Default::default()
+    };
     abi.visit_file_mut(&mut file);
     if !abi.errors.is_empty() {
         return Err(abi.errors.join("; "));
     }
+    let arch = target.arch();
+    let width = target.width();
+    let message = format!("these Winelib bindings require {}", target.triple());
     let header: Item = parse_quote! {
-        #[cfg(not(all(target_os="linux", target_env="gnu", target_arch="x86_64", target_pointer_width="64")))]
-        compile_error!("this Winelib proof of concept requires x86_64-unknown-linux-gnu");
+        #[cfg(not(all(target_os="linux", target_env="gnu", target_arch=#arch, target_pointer_width=#width)))]
+        compile_error!(#message);
     };
     file.items.insert(0, header);
     let code = format!(
@@ -136,6 +209,15 @@ fn write_changed(path: &Path, content: &str) -> std::io::Result<()> {
 ///
 /// `windows-bindgen` may panic on invalid metadata filters or I/O errors.
 pub fn generate(list: &Path, out: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    generate_for_target(list, out, Target::default())
+}
+
+/// Generate bindings for an explicit application target, not the host.
+pub fn generate_for_target(
+    list: &Path,
+    out: &Path,
+    target: Target,
+) -> Result<(), Box<dyn std::error::Error>> {
     let symbols = fs::read_to_string(list)?;
     let selected: BTreeSet<_> = symbols
         .lines()
@@ -151,10 +233,10 @@ pub fn generate(list: &Path, out: &Path) -> Result<(), Box<dyn std::error::Error
         .filters(selected.iter().copied())
         .output(out.join("raw.rs"))
         .write_diff();
-    let result = lower(&raw)?;
+    let result = lower(&raw, target)?;
     for name in selected {
         if !result.imports.contains(name) {
-            return Err(format!("missing {name}").into());
+            return Err(format!("missing {name} for {}", target.triple()).into());
         }
     }
     write_changed(&out.join("winelib.rs"), &result.code)?;
@@ -178,6 +260,11 @@ pub fn generate(list: &Path, out: &Path) -> Result<(), Box<dyn std::error::Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lower(raw: &str) -> Result<Output, String> {
+        super::lower(raw, Target::X86_64)
+    }
+
     #[test]
     fn nested_callback_and_attributes() {
         let got=lower(r#"#[cfg(target_arch="x86_64")] windows_link::link!("KERNEL32.dll" "system" fn Test(f: CB) -> i32);pub type CB=Option<unsafe extern "system" fn(i32) -> i32>;"#).unwrap();
@@ -197,6 +284,23 @@ mod tests {
             .contains(r#"#[link_name = "__winelib_ws2_32$socket"]"#));
         assert!(got.code.contains("pub fn socket(af: i32) -> usize;"));
     }
+    #[test]
+    fn skips_inactive_abis_and_imports_before_parsing() {
+        let got = lower(r#"
+            #[cfg(not(target_arch = "x86_64"))]
+            pub type Disabled = unsafe extern "C" fn();
+            #[cfg(target_pointer_width = "32")]
+            windows_link::link!("other.dll" "system" ordinal(5) fn Other());
+            #[cfg(all(target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            windows_link::link!("ok.dll" "system" fn Active());
+        "#).unwrap();
+        assert_eq!(got.abi_count, 1);
+        assert_eq!(got.imports, ["Active".to_owned()].into());
+        assert_eq!(got.libraries, ["ok".to_owned()].into());
+        assert!(!got.code.contains("Disabled"));
+        assert!(lower(r#"#[cfg(any(target_arch="x86_64", unknown))] pub type X = i32;"#).is_err());
+    }
+
     #[test]
     fn unsupported_forms_fail() {
         for bad in [

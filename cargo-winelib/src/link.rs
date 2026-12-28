@@ -8,14 +8,30 @@ use std::{
     process::Command,
 };
 
+use winelib_bindgen::Target;
+
 pub const LINK_DIR: &str = "CARGO_WINELIB_LINK_DIR";
 
-pub fn link(dir: &Path, exe: &str) -> Result<()> {
+pub fn relocatable(target: Target) -> Command {
+    let mut ld = Command::new("ld");
+    let emulation = match target {
+        Target::I386 => "elf_i386",
+        Target::X86_64 => "elf_x86_64",
+    };
+    ld.args(["-m", emulation, "-r"]);
+    ld
+}
+
+pub fn link(dir: &Path, exe: &str, target: Target) -> Result<()> {
+    let mode = match target {
+        Target::I386 => "-m32",
+        Target::X86_64 => "-m64",
+    };
     // winegcc locates its own Unix CRT. Do not let any Win32 import archives
     // participate in the final ELF link, even the default ones.
     check(
         Command::new("winegcc")
-            .args(["-m64", "-nodefaultlibs", "--winebuild"])
+            .args([mode, "-nodefaultlibs", "--winebuild"])
             .arg(env::current_exe()?)
             .arg("-o")
             .arg(dir.join(exe))
@@ -56,9 +72,15 @@ fn imports(symbols: &BTreeSet<String>) -> Result<Imports<'_>> {
 
 // Resolve each group against its own archive, not the first archive that
 // provides a matching name. The result is for winebuild's scan only.
-fn extract_imports(lib_dir: &Path, dll: &str, exports: &[&str], scan: &Path) -> Result<()> {
-    let mut ld = Command::new("ld");
-    ld.args(["-r", "-o"]).arg(scan);
+fn extract_imports(
+    target: Target,
+    lib_dir: &Path,
+    dll: &str,
+    exports: &[&str],
+    scan: &Path,
+) -> Result<()> {
+    let mut ld = relocatable(target);
+    ld.arg("-o").arg(scan);
     for export in exports {
         ld.args(["-u", export]);
     }
@@ -87,6 +109,14 @@ pub fn winebuild(dir: &Path) -> Result<()> {
         .position(|s| s == "--")
         .ok_or("winegcc: missing input separator")?;
     let opts = &args[..split];
+    let target = match (
+        opts.iter().any(|s| s == "-m32"),
+        opts.iter().any(|s| s == "-m64"),
+    ) {
+        (true, false) => Target::I386,
+        (false, true) => Target::X86_64,
+        _ => return Err("winegcc: expected exactly one target bitness".into()),
+    };
     let spec = opts
         .windows(2)
         .find(|p| p[0] == "-o")
@@ -104,15 +134,15 @@ pub fn winebuild(dir: &Path) -> Result<()> {
     // Extract the CRT without pulling in its fallback main -> WinMain.
     let crt = dir.join("crt.o");
     check(
-        Command::new("ld")
-            .args(["-r", "--wrap=main", "-u", "__wine_spec_exe_entry", "-o"])
+        relocatable(target)
+            .args(["--wrap=main", "-u", "__wine_spec_exe_entry", "-o"])
             .arg(&crt)
             .arg(crt_lib),
     )?;
     builder.args(opts).arg("--").arg(&crt);
     for (dll, exports) in imports.by_dll {
         let scan = dir.join(format!("scan-{dll}.o"));
-        extract_imports(lib_dir, dll, &exports, &scan)?;
+        extract_imports(target, lib_dir, dll, &exports, &scan)?;
         builder.arg(scan);
     }
     // Resolve any additional imports required by Wine's own entry point.
@@ -126,8 +156,8 @@ pub fn winebuild(dir: &Path) -> Result<()> {
     // GetCommandLineA). Only ELF symbols change, not the DLL import table.
     let joined = dir.join("wine.o");
     check(
-        Command::new("ld")
-            .args(["-r", "-o"])
+        relocatable(target)
+            .arg("-o")
             .arg(&joined)
             .arg(spec)
             .arg(&crt),

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Build Linux x64 Rust static libraries as Winelib applications"
+description = "Build Linux x86 and x86-64 Rust static libraries as Winelib applications"
 
 [dependencies]
 serde_json = "1"

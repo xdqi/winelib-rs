@@ -1,4 +1,4 @@
-//! Cargo subcommand for one Linux x64 staticlib and Wine's Unix import libraries.
+//! Cargo subcommand for one Linux x86 or x86-64 staticlib and Wine's Unix import libraries.
 mod link;
 
 use serde_json::Value;
@@ -7,9 +7,9 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+use winelib_bindgen::Target;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const TARGET: &str = "x86_64-unknown-linux-gnu";
-const HELP: &str = "cargo winelib <build|run> [--release] [--manifest-path PATH] [--frozen]";
+const HELP: &str = "cargo winelib <build|run> [--target x86_64|i386] [--release] [--manifest-path PATH] [--frozen]";
 fn check(c: &mut Command) -> Result<()> {
     let status = c.status()?;
     if !status.success() {
@@ -42,11 +42,13 @@ fn run() -> Result<()> {
         _ => return Err(HELP.into()),
     };
     let mut manifest = PathBuf::from("Cargo.toml");
+    let mut arch = Target::default();
     let mut release = false;
     let mut lock = "--offline";
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--manifest-path" => manifest = PathBuf::from(args.next().ok_or(HELP)?),
+            "--target" => arch = args.next().ok_or(HELP)?.parse()?,
             "--release" => release = true,
             "--frozen" => lock = "--frozen",
             _ => return Err(HELP.into()),
@@ -96,10 +98,11 @@ fn run() -> Result<()> {
             .ok_or("target directory")?,
     )
     .join("winelib")
+    .join(if arch == Target::I386 { "i386" } else { "" })
     .join(if release { "release" } else { "debug" })
     .join(name);
     let generated = root.join("bindings");
-    winelib_bindgen::generate(&apis, &generated)?;
+    winelib_bindgen::generate_for_target(&apis, &generated, arch)?;
     let mut cmd = Command::new(&cargo);
     cmd.args([
         "build",
@@ -107,7 +110,7 @@ fn run() -> Result<()> {
         lock,
         "--message-format=json-render-diagnostics",
         "--target",
-        TARGET,
+        arch.triple(),
         "--manifest-path",
     ])
     .arg(&manifest)
@@ -140,14 +143,14 @@ fn run() -> Result<()> {
     fs::create_dir(&staging)?;
     let object = staging.join("entry.o");
     check(
-        Command::new("ld")
-            .args(["-r", "-u", "main", "-o"])
+        link::relocatable(arch)
+            .args(["-u", "main", "-o"])
             .arg(&object)
             .arg(archive),
     )?;
     let exe = format!("{name}.exe");
     let so = format!("{exe}.so");
-    link::link(&staging, &exe)?;
+    link::link(&staging, &exe, arch)?;
     if !staging.join(&exe).is_file() || fs::metadata(staging.join(&so))?.len() == 0 {
         return Err("missing outputs from winegcc".into());
     }
@@ -164,7 +167,8 @@ fn run() -> Result<()> {
             Command::new("bash")
                 .args(["-c", include_str!("isolated-run.sh"), "cargo-winelib-run"])
                 .arg(app)
-                .arg(exe),
+                .arg(exe)
+                .arg(arch.wine_arch()),
         )?;
     }
     Ok(())
