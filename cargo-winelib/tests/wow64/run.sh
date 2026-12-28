@@ -18,6 +18,9 @@ pe=$app/i386-windows
 unix=$app/x86_64-unix
 mkdir -p "$pe" "$unix"
 
+cargo run --quiet --frozen -p winelib-bindgen -- --guest32 --out "$build/guest.rs" BLOB FileTimeToSystemTime
+export WINELIB_GUEST_LAYOUTS="$build/guest.rs"
+
 cc=(i686-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror)
 "${cc[@]}" -shared bridge.c "$libdir/i386-windows/libwinecrt0.a" -lntdll \
     -Wl,--out-implib,"$build/bridge.a" -o "$pe/winelib_bridge.dll"

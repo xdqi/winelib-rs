@@ -1,5 +1,6 @@
 /* PE32 half of the WoW64 round-trip test. */
 #include <windows.h>
+#include <wtypesbase.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,8 +18,7 @@ struct startup {
     int32_t exit_code;
 };
 struct packet {
-    uint8_t *buffer;
-    uint32_t length;
+    BLOB data;
     uint32_t value;
     uint32_t product;
     SYSTEMTIME *time;
@@ -38,6 +38,7 @@ _Static_assert(sizeof(struct startup) == 16 && sizeof(struct call) == 16 &&
 _Static_assert(sizeof(struct packet) == 20 && _Alignof(struct packet) == 4 &&
                offsetof(struct packet, product) == 12 && offsetof(struct packet, time) == 16,
                "packet layout");
+_Static_assert(sizeof(BLOB) == 8 && offsetof(BLOB, pBlobData) == 4, "BLOB layout");
 _Static_assert(sizeof(SYSTEMTIME) == 16 && _Alignof(SYSTEMTIME) == 2 &&
                offsetof(SYSTEMTIME, wMilliseconds) == 14, "SYSTEMTIME layout");
 
@@ -62,7 +63,7 @@ static LONG WINAPI dispatch(void *data, ULONG size)
     struct packet *packet = call->packet;
     if ((uintptr_t)packet % _Alignof(struct packet) || !writable(packet, sizeof(*packet)) ||
         (uintptr_t)packet->time % _Alignof(SYSTEMTIME) || !writable(packet->time, sizeof(*packet->time)) ||
-        !writable(packet->buffer, packet->length))
+        !writable(packet->data.pBlobData, packet->data.cbSize))
         return NtCallbackReturn(NULL, 0, (LONG)0xc000000d); /* STATUS_INVALID_PARAMETER */
 
     /* FILETIME uses 100 ns ticks. Start at the Unix epoch and add 1001 ms per unit. */
@@ -71,8 +72,8 @@ static LONG WINAPI dispatch(void *data, ULONG size)
     if (!FileTimeToSystemTime(&input, packet->time))
         return NtCallbackReturn(NULL, 0, (LONG)0xc0000001); /* STATUS_UNSUCCESSFUL */
 
-    uint8_t *bytes = packet->buffer;
-    for (uint32_t i = 0; i < packet->length; ++i) {
+    uint8_t *bytes = packet->data.pBlobData;
+    for (uint32_t i = 0; i < packet->data.cbSize; ++i) {
         if (bytes[i] != (uint8_t)(i ^ (i >> 8) ^ packet->value))
             return NtCallbackReturn(NULL, 0, (LONG)0xc000003e); /* STATUS_DATA_ERROR */
         bytes[i] ^= 0xa5;

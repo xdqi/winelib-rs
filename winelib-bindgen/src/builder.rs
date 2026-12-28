@@ -1,4 +1,4 @@
-use crate::{lower, valid_name, Target};
+use crate::{guest, lower, valid_name, Target};
 use std::{
     collections::BTreeSet,
     env, fs, io,
@@ -23,16 +23,24 @@ pub struct Bindgen {
     filters: BTreeSet<String>,
     target: Option<Target>,
     output: Option<PathBuf>,
+    guest32: bool,
 }
 
 impl Bindgen {
-    /// Select a native Win32 function by name, including its A/W suffix.
+    /// Generate PE32 data layouts for a Linux x86-64 consumer, without imports.
+    /// Filters can name types directly or select a function's signature dependencies.
+    pub fn guest32(&mut self) -> &mut Self {
+        self.guest32 = true;
+        self
+    }
+
+    /// Select a native Win32 function (including its A/W suffix), or a guest type.
     /// Signature dependencies are included automatically.
     pub fn filter(&mut self, name: &str) -> &mut Self {
         self.filters([name])
     }
 
-    /// Add multiple function names. Repeated selections are harmless.
+    /// Add multiple names. Repeated selections are harmless.
     pub fn filters(&mut self, names: impl IntoIterator<Item = impl AsRef<str>>) -> &mut Self {
         self.filters
             .extend(names.into_iter().map(|s| s.as_ref().to_owned()));
@@ -71,12 +79,15 @@ impl Bindgen {
             None => PathBuf::from(env::var_os("OUT_DIR").ok_or("set OUT_DIR or call .output()")?)
                 .join("bindings.rs"),
         };
+        if self.guest32 && target != Target::X86_64 {
+            return Err("guest32 layouts require a Linux x86-64 consumer".into());
+        }
         if self.filters.is_empty() {
-            return Err("no functions requested".into());
+            return Err("no Win32 names requested".into());
         }
         for name in &self.filters {
-            if !valid_name(function_name(name)) {
-                return Err(format!("expected a Win32 function name, got {name:?}").into());
+            if !valid_name(short_name(name)) {
+                return Err(format!("expected a Win32 name, got {name:?}").into());
             }
         }
         let (_, raw) = windows_bindgen::builder()
@@ -84,9 +95,20 @@ impl Bindgen {
             .filters(&self.filters)
             .output(output.with_extension("raw.rs"))
             .write_diff();
+        if self.guest32 {
+            let (code, names) = guest::lower(&raw)?;
+            for name in &self.filters {
+                if !names.contains(short_name(name)) {
+                    return Err(format!("missing {name} for Win32 x86 guest").into());
+                }
+            }
+            // Do not leave stale native import diagnostics if an output is reused.
+            write_changed(&output.with_extension("imports.txt"), "")?;
+            return Ok(write_changed(&output, &code)?);
+        }
         let result = lower(&raw, target)?;
         for name in &self.filters {
-            if !result.imports.contains(function_name(name)) {
+            if !result.imports.contains(short_name(name)) {
                 return Err(format!("missing {name} for {}", target.triple()).into());
             }
         }
@@ -106,7 +128,7 @@ impl Bindgen {
     }
 }
 
-fn function_name(filter: &str) -> &str {
+fn short_name(filter: &str) -> &str {
     filter.strip_prefix("Windows.Win32.").unwrap_or(filter)
 }
 

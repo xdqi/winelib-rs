@@ -15,9 +15,19 @@ mod arena;
 mod lowmem;
 mod stack;
 mod typed;
+#[allow(
+    non_snake_case,
+    non_camel_case_types,
+    dead_code,
+    clippy::upper_case_acronyms
+)]
+mod guest {
+    include!(env!("WINELIB_GUEST_LAYOUTS"));
+}
 use arena::Arena;
+use guest::{Ptr32, BLOB, SYSTEMTIME};
 use stack::STATUS_UNSUCCESSFUL;
-use typed::{Ptr32, WowBox};
+use typed::WowBox;
 
 #[repr(C)]
 struct Startup {
@@ -33,19 +43,14 @@ struct Call {
     windows_tid: u32,
 }
 
-// The PE32 peer sees a native pointer in the first four bytes.
+// The custom protocol embeds an SDK record with an actual guest pointer.
 #[repr(C)]
 struct Packet {
-    buffer: Ptr32<u8>,
-    length: u32,
+    data: BLOB,
     value: u32,
     product: u32,
-    time: Ptr32<SystemTime32>,
+    time: Ptr32<SYSTEMTIME>,
 }
-
-// SYSTEMTIME: year, month, weekday (Sunday = 0), day, hour, minute, second, ms.
-#[repr(transparent)]
-struct SystemTime32([u16; 8]);
 
 #[repr(C)]
 struct Reply {
@@ -59,7 +64,9 @@ const _: () = {
     assert!(size_of::<Packet>() == 20 && std::mem::align_of::<Packet>() == 4);
     assert!(std::mem::offset_of!(Packet, product) == 12);
     assert!(std::mem::offset_of!(Packet, time) == 16);
-    assert!(size_of::<SystemTime32>() == 16 && std::mem::align_of::<SystemTime32>() == 2);
+    assert!(size_of::<BLOB>() == 8 && std::mem::offset_of!(BLOB, pBlobData) == 4);
+    assert!(size_of::<SYSTEMTIME>() == 16 && std::mem::align_of::<SYSTEMTIME>() == 2);
+    assert!(std::mem::offset_of!(SYSTEMTIME, wMilliseconds) == 14);
 };
 
 // Wine 10's KeUserDispatchCallback is an inline wrapper around this Unix symbol.
@@ -106,13 +113,24 @@ impl Startup {
         let length = u32::try_from(bytes.len()).map_err(|_| STATUS_UNSUCCESSFUL)?;
         let buffer = Ptr32::try_from_slice(bytes).ok_or(STATUS_UNSUCCESSFUL)?;
         // Start with an impossible time so an omitted or partial write cannot pass.
-        let mut time =
-            WowBox::new_in(SystemTime32([u16::MAX; 8]), arena).ok_or(stack::STATUS_NO_MEMORY)?;
+        let sentinel = SYSTEMTIME {
+            wYear: u16::MAX,
+            wMonth: u16::MAX,
+            wDayOfWeek: u16::MAX,
+            wDay: u16::MAX,
+            wHour: u16::MAX,
+            wMinute: u16::MAX,
+            wSecond: u16::MAX,
+            wMilliseconds: u16::MAX,
+        };
+        let mut time = WowBox::new_in(sentinel, arena).ok_or(stack::STATUS_NO_MEMORY)?;
         let time_ptr = time.as_mut_ptr32();
         let mut packet = WowBox::new_in(
             Packet {
-                buffer,
-                length,
+                data: BLOB {
+                    cbSize: length,
+                    pBlobData: buffer,
+                },
                 value,
                 product: 0,
                 time: time_ptr,
@@ -155,8 +173,8 @@ impl Startup {
         }
         if packet.product != value * 3
             || packet.value != value
-            || packet.length != length
-            || packet.buffer.as_ptr() != bytes.as_mut_ptr()
+            || packet.data.cbSize != length
+            || packet.data.pBlobData.as_ptr() != bytes.as_mut_ptr()
             || packet.time.addr() != time_ptr.addr()
         {
             eprintln!("Invalid PE32 update to the shared packet");
@@ -166,11 +184,18 @@ impl Startup {
         // Each step advances the clock by one second and one millisecond.
         let step = value as u16;
         let expected = [1970, 1, 4, 1, 0, step / 60, step % 60, step];
-        if time.0 != expected {
-            eprintln!(
-                "FileTimeToSystemTime: expected {expected:?}, got {:?}",
-                time.0
-            );
+        let actual = [
+            time.wYear,
+            time.wMonth,
+            time.wDayOfWeek,
+            time.wDay,
+            time.wHour,
+            time.wMinute,
+            time.wSecond,
+            time.wMilliseconds,
+        ];
+        if actual != expected {
+            eprintln!("FileTimeToSystemTime: expected {expected:?}, got {actual:?}");
             return Err(STATUS_UNSUCCESSFUL);
         }
         if tid <= 0 || reply.linux_tid != tid as u32 || unsafe { gettid() } != tid {

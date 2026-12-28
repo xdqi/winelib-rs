@@ -7,15 +7,18 @@
 
 #[path = "wow64/arena.rs"]
 mod arena;
+#[path = "../../winelib-bindgen/src/ptr32.rs"]
+mod guest;
 #[path = "wow64/typed.rs"]
 mod typed;
 
 use arena::Arena;
+use guest::Ptr32;
 use std::alloc::Layout;
 use std::cell::Cell;
 use std::mem::{align_of, size_of, MaybeUninit};
 use std::{ptr, slice};
-use typed::{Ptr32, WowBox};
+use typed::WowBox;
 
 #[test]
 fn pointer_is_nullable_copyable_and_zero_extended() {

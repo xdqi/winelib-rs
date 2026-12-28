@@ -1,5 +1,6 @@
 //! Small, deliberately restricted WinMD to x86 Winelib adapter.
 mod builder;
+mod guest;
 mod layout;
 mod target;
 pub use builder::{builder, Bindgen};
@@ -184,6 +185,15 @@ fn lower(raw: &str, target: Target) -> Result<Output, String> {
     if target == Target::I386 {
         layout::align_i386(&mut file.items)?;
     }
+    Ok(Output {
+        code: render(file, target),
+        libraries,
+        imports,
+        abi_count: abi.count,
+    })
+}
+
+fn render(mut file: syn::File, target: Target) -> String {
     let arch = target.arch();
     let width = target.width();
     let message = format!("these Winelib bindings require {}", target.triple());
@@ -192,16 +202,10 @@ fn lower(raw: &str, target: Target) -> Result<Output, String> {
         compile_error!(#message);
     };
     file.items.insert(0, header);
-    let code = format!(
+    format!(
         "// @generated from WinMD by winelib-bindgen. Do not edit.\n{}",
         prettyplease::unparse(&file)
-    );
-    Ok(Output {
-        code,
-        libraries,
-        imports,
-        abi_count: abi.count,
-    })
+    )
 }
 
 #[cfg(test)]
