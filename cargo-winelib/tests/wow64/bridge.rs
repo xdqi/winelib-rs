@@ -11,6 +11,7 @@ use std::ptr;
 compile_error!("requires Linux x86-64");
 
 mod app;
+mod arena;
 mod lowmem;
 mod stack;
 use stack::STATUS_UNSUCCESSFUL;

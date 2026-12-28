@@ -26,19 +26,32 @@ rustc --edition 2021 --crate-type cdylib -O -C panic=abort -C link-arg=-Wl,-z,de
     -L "native=$libdir/x86_64-unix" -l dylib:+verbatim=ntdll.so \
     bridge.rs -o "$unix/winelib_bridge.so"
 
-# Only the EXE's LAA flag changes. Keep it beside the DLL for builtin discovery.
-for flag in --disable-large-address-aware --large-address-aware; do
-    echo "PE32 probe: $flag"
-    "${cc[@]}" "-Wl,$flag" main.c "$build/bridge.a" -o "$pe/check.exe"
-    bash ../../src/isolated-run.sh "$app" i386-windows/check.exe wow64 "$root" | tr -d '\r' | tee "$build/stdout"
-    grep -Fxq 'Rust main: 64 WoW64 round trips passed with two live 2 MiB frames' "$build/stdout"
-    grep -Fxq 'WoW64 buffer: 64 in-place PE32 read/write checks passed' "$build/stdout"
-    grep -Fxq 'WoW64 buffer: MEM_FREE verified' "$build/stdout"
-    grep -Fxq 'clean-exit' "$build/stdout"
-    if [[ $flag == --large-address-aware ]]; then
-        # Do not count this as a high-bit test if Wine fell back below 2 GiB.
-        grep -Eq '^WoW64 buffer: base=0x[89a-f][0-9a-f]{7} ' "$build/stdout"
+# Both isolated prefixes use the same immutable DLL and .so, but distinct EXEs.
+"${cc[@]}" -Wl,--disable-large-address-aware main.c "$build/bridge.a" -o "$pe/normal.exe"
+"${cc[@]}" -Wl,--large-address-aware main.c "$build/bridge.a" -o "$pe/laa.exe"
+
+probe() {
+    local log=$build/$1.stdout
+    bash ../../src/isolated-run.sh "$app" "i386-windows/$1.exe" wow64 "$root" | tr -d '\r' > "$log"
+    grep -Fxq 'Rust main: 64 WoW64 round trips passed with two live 2 MiB frames' "$log"
+    grep -Eq '^WoW64 arena: reused 0x[0-9a-f]+ for 64 rounds, reclaimed 65536 bytes$' "$log"
+    grep -Fxq 'WoW64 buffer: 64 in-place PE32 read/write checks passed' "$log"
+    grep -Fxq 'WoW64 buffer: MEM_FREE verified' "$log"
+    grep -Fxq 'clean-exit' "$log"
+    if [[ $1 == laa ]]; then
+        # The suballocation itself must exercise bit 31, not just the parent region.
+        grep -Eq '^WoW64 arena: reused 0x[89a-f][0-9a-f]{7} ' "$log"
     else
-        grep -Eq '^WoW64 buffer: .* limit=0x7[0-9a-f]{7} ' "$build/stdout"
+        grep -Eq '^WoW64 buffer: .* limit=0x7[0-9a-f]{7} ' "$log"
     fi
+}
+
+probe normal & normal=$!
+probe laa & laa=$!
+status=0
+for mode in normal laa; do
+    wait "${!mode}" || status=$?
+    echo "PE32 probe: $mode"
+    cat "$build/$mode.stdout"
 done
+exit "$status"

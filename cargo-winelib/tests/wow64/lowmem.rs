@@ -94,9 +94,10 @@ fn release(base: *mut u8) -> i32 {
     })
 }
 
-pub fn with_buffer(
+/// The arena and all its blocks borrow the mapping. The closure cannot return them.
+pub fn with_arena(
     len: u32,
-    use_buffer: impl FnOnce(&mut [u8]) -> Result<(), i32>,
+    use_arena: impl FnOnce(&super::arena::Arena<'_>) -> Result<(), i32>,
 ) -> Result<(), i32> {
     let mut info = SystemBasicInfo::default();
     let mut base = ptr::null_mut();
@@ -142,8 +143,9 @@ pub fn with_buffer(
             "WoW64 buffer: base={base:p} limit={:#x} bytes={len} mapped={size}",
             info.highest
         );
-        // Fresh committed pages are initialized. PE32 may borrow, but never retain or free them.
-        use_buffer(unsafe { slice::from_raw_parts_mut(base, len as usize) })
+        // The arena owns the exclusive borrow until every guest call has returned.
+        let storage = unsafe { slice::from_raw_parts_mut(base, len as usize) };
+        use_arena(&super::arena::Arena::new(storage))
     } else {
         Err(STATUS_UNSUCCESSFUL)
     };

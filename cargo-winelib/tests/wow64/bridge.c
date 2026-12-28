@@ -39,8 +39,12 @@ static LONG WINAPI dispatch(void *data, ULONG size)
     uint8_t *bytes = (uint8_t *)(uintptr_t)call->buffer;
     MEMORY_BASIC_INFORMATION info;
     if (!bytes || !call->length || VirtualQuery(bytes, &info, sizeof(info)) != sizeof(info) ||
-        info.AllocationBase != bytes || info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE ||
-        info.RegionSize < call->length)
+        info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE)
+        return NtCallbackReturn(NULL, 0, (LONG)0xc000000d); /* STATUS_INVALID_PARAMETER */
+
+    /* Suballocations can start in the middle of the page reported by VirtualQuery. */
+    uintptr_t offset = (uintptr_t)bytes - (uintptr_t)info.BaseAddress;
+    if (offset >= info.RegionSize || call->length > info.RegionSize - offset)
         return NtCallbackReturn(NULL, 0, (LONG)0xc000000d); /* STATUS_INVALID_PARAMETER */
 
     for (uint32_t i = 0; i < call->length; ++i) {
