@@ -110,6 +110,41 @@ cargo run --locked -p winelib-bindgen -- --guest32 --out target/guest.rs BLOB Fi
 
 Include the file in its own module as above. It provides `Ptr32<T>` and selects WinMD declarations and fields for x86 before compiling the result on x86-64. Both `*const T` and `*mut T` become non-owning `Ptr32<T>` addresses. Pointer-sized integers become `i32` or `u32`; callback slots are opaque `u32` values, **not** host function pointers. The original access and lifetime rules still apply. This mode preserves record packing and does not emit DLL imports, constants or API wrappers. Its diagnostic import list is empty. It targets raw sys records, not arbitrary generic types or architecture-dependent array expressions.
 
+### Synchronous WoW64 calls from Linux x86-64
+
+Use `.wow64()` **instead of** `.guest32()` to generate both sides of a call. This experimental mode requires the [WoW64 bridge](#experimental-wow64-round-trip), not a native Winelib import. It does not install a Wine runtime or turn a Linux thread into a Windows thread.
+
+```rust
+// build.rs
+winelib_bindgen::builder()
+    .wow64()
+    .filters(["MulDiv", "FileTimeToSystemTime"])
+    .write();
+```
+
+```sh
+cargo run --locked -p winelib-bindgen -- --wow64 --out target/api.rs MulDiv FileTimeToSystemTime
+```
+
+Use the outputs from the **same generation**:
+
+- Include `api.rs` in the ELF64 Rust library. It contains guest layouts, `Ptr32` and typed `unsafe` methods on `Wow64`. No Win32 DLL imports are linked into ELF64.
+- Include `api.pe32.h` after the relevant MinGW SDK headers in the [PE32 bridge](cargo-winelib/tests/wow64/bridge.c). Link the PE32 DLL with the flags in `api.pe32.libs` plus the bridge's own dependencies. Pass the address of `winelib_wow64_dispatch` and the Windows thread ID to Rust at startup.
+- Construct `Wow64::new(callback, windows_tid, invoke)` with a synchronous transport. The [example transport](cargo-winelib/tests/wow64/bridge.rs) switches to the Wine stack, passes the supplied word slice to `KeUserModeCallback` as bytes and immediately copies a `Wow64Reply` out of the guest stack.
+
+```rust
+// `api` is the initialized client; both owners live in the low-memory arena.
+let scaled = unsafe { api.MulDiv(-21, 4, 2)? }.value;
+let result = unsafe {
+    api.FileTimeToSystemTime(file.as_mut_ptr32(), time.as_mut_ptr32())?
+};
+if result.value == 0 {
+    eprintln!("FileTimeToSystemTime failed: {}", result.last_error);
+}
+```
+
+`Err(i32)` reports a transport or protocol failure. `Ok` preserves the API's raw return value and the immediately sampled `GetLastError()`; interpret both according to that API's contract. The generator marshals integers up to 64 bits, guest addresses and handles, and supports void returns. It does **not** copy arbitrary host objects, infer buffer lengths or extend lifetimes. Supply guest-layout pointees in PE32-accessible memory, pass explicit lengths and keep the storage alive for as long as Windows uses it. By-value aggregates, floating-point arguments or results, variadics and callback parameters are not supported. The dispatcher checks the thread, call tag, request size and pointer width, not the validity of pointed-to memory.
+
 ### Windows callbacks
 
 Use `#[winelib::callback]` on functions that Windows calls back into, including callbacks passed to a third-party PE DLL. Add the [winelib](winelib/) proc-macro crate to the **application** (adjust the checkout path and update the application's lockfile before building with `--frozen`):
@@ -191,7 +226,7 @@ The regression checks pointer width, a Windows callback, `GetWindowLongPtrW`, an
 
 This [standalone test](cargo-winelib/tests/wow64/) is separate from `cargo winelib --target i386`. It runs a **PE32** executable and builtin DLL paired with an **ELF64** Rust library under new WoW64. It does not build an ELF32 application or require an i686 Linux Rust target.
 
-The script runs `winelib-bindgen --guest32` via `cargo run --frozen` before compiling the Rust library. If the locked dependencies are not cached, run `cargo fetch --locked` from the workspace root first.
+The script runs `winelib-bindgen --wow64` via `cargo run --frozen` before compiling the PE32 DLL and Rust library. If the locked dependencies are not cached, run `cargo fetch --locked` from the workspace root first.
 
 ```sh
 bash cargo-winelib/tests/wow64/run.sh
@@ -199,12 +234,14 @@ bash cargo-winelib/tests/wow64/run.sh
 
 In addition to the isolated runner prerequisites, use `i686-w64-mingw32-gcc`, `winebuild` and matching Wine libraries (`i386-windows/libwinecrt0.a` and `x86_64-unix/ntdll.so`). The probe needs no `winegcc`: it locates the prefix via `WINELIB_WINE_ROOT` or the `winebuild` on `PATH`. Set `WINE_LIBDIR` if the libraries are not under `<prefix>/lib/wine`. The runner uses `WINEARCH=wow64`. The bridge uses private interfaces present in Wine 10.0, but the test has only been run on Wine Staging 12.0-rc3 on Debian 13 x86-64.
 
-The PE32 DLL enters [Rust](cargo-winelib/tests/wow64/app.rs) once through Wine's Unix call table. Rust owns the loop and exit code. It uses a guarded 8 MiB [application stack](cargo-winelib/tests/wow64/stack.rs) on the same thread, switching back to the suspended Wine stack for `KeUserModeCallback`. PE32 calls `MulDiv`, re-enters Rust below the suspended application frames, then returns through `NtCallbackReturn`. The test checks thread IDs, results and two simultaneously live 2 MiB stack frames over 64 round trips. `cargo test -p cargo-winelib --test wow64_stack` exercises the stack switch alone without Wine.
+The PE32 DLL enters [Rust](cargo-winelib/tests/wow64/app.rs) once through Wine's Unix call table. Rust owns the loop and exit code. It uses a guarded 8 MiB [application stack](cargo-winelib/tests/wow64/stack.rs) on the same thread, switching back to the suspended Wine stack for `KeUserModeCallback`. Rust calls `MulDiv`, `FileTimeToSystemTime` and `SystemTimeToFileTime` via the generated dispatcher. A separate application callback then re-enters Rust below the suspended application frames and returns through `NtCallbackReturn`. The test checks thread IDs, results and two simultaneously live 2 MiB stack frames over 64 round trips. `cargo test -p cargo-winelib --test wow64_stack` exercises the stack switch alone without Wine.
 
 The [low-memory probe](cargo-winelib/tests/wow64/lowmem.rs) runs normal and large-address-aware EXEs in separate prefixes. Each process obtains one 64 KiB region from `NtAllocateVirtualMemory` using the guest address limit. The [arena](cargo-winelib/tests/wow64/arena.rs) serves aligned, zeroed `Layout` requests from gaps between live blocks. Dropping a block returns its space, not the whole mapping. Zero-sized requests and exhaustion return `None`. The arena is scoped to the calling thread, does not grow and does not replace the Rust global allocator.
 
-The [typed memory helpers](cargo-winelib/tests/wow64/typed.rs) separate address representation from ownership. `Ptr32<T>` is a nullable four-byte address. Conversions check alignment and the full address range, not whether a mapping is live. `WowBox::new_in(value, arena)` owns an initialized, non-zero-sized `T` and drops it before returning the block. Copying a `Ptr32` does not extend that lifetime or translate the layout of `T`.
+The [typed memory helpers](cargo-winelib/tests/wow64/typed.rs) separate address representation from ownership. `Ptr32<T>` is a nullable four-byte address. `try_from_ptr` and `try_from_slice` check alignment and the full address range, not whether a mapping is live. `from_addr` preserves a raw guest value such as a pseudo-handle without those checks. `WowBox::new_in(value, arena)` owns an initialized, non-zero-sized `T` and drops it before returning the block. Copying a `Ptr32` does not extend that lifetime or translate the layout of `T`.
 
-Rust passes PE32 a `Ptr32<Packet>`. The packet contains a `BLOB` describing an 8,193-byte buffer and a `Ptr32<SYSTEMTIME>` pointing to the value owned by a separate `WowBox`. Rust uses the generated Win32 layouts for both `BLOB` and `SYSTEMTIME`; the PE32 code uses the MinGW headers. PE32 checks the ranges with `VirtualQuery`, modifies the bytes and calls `FileTimeToSystemTime` directly on the shared output. Rust checks every field against a deterministic UTC time, verifies both neighboring allocations, reclaims the full arena and checks `MEM_FREE` after release. The large-address-aware case must exercise bit 31. Run `cargo test -p cargo-winelib --test wow64_arena --test wow64_typed` without Wine on Linux x86-64.
+Rust passes PE32 a `Ptr32<Packet>`. The packet contains a `BLOB` describing an 8,193-byte buffer and a `Ptr32<SYSTEMTIME>` pointing to the value owned by a separate `WowBox`. Rust uses the generated Win32 layouts for both `BLOB` and `SYSTEMTIME`; the PE32 code uses the MinGW headers. The generated time conversion calls read and write the shared objects directly. The application callback checks their ranges with `VirtualQuery`, modifies the bytes and stores the nested result. Rust checks every field against a deterministic UTC time, verifies both neighboring allocations, reclaims the full arena and checks `MEM_FREE` after release. The large-address-aware case must exercise bit 31. Run `cargo test -p cargo-winelib --test wow64_arena --test wow64_typed` without Wine on Linux x86-64.
+
+The [call checks](cargo-winelib/tests/wow64/calls.rs) cover signed and 64-bit values, a pseudo-handle, UTF-8 to UTF-16 conversion, Win32 errors and recovery after malformed requests. Run `cargo test -p winelib-bindgen --test wow64` to check generation and argument encoding without Wine.
 
 This is a synchronous experiment, not a general DLL loader. The mapping is not a new pthread stack. It does not make arbitrary Linux threads Wine threads or support unwinding, non-local exits or asynchronous callbacks across the switch. The Rust library is built with `panic=abort`.

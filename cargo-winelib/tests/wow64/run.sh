@@ -18,11 +18,15 @@ pe=$app/i386-windows
 unix=$app/x86_64-unix
 mkdir -p "$pe" "$unix"
 
-cargo run --quiet --frozen -p winelib-bindgen -- --guest32 --out "$build/guest.rs" BLOB FileTimeToSystemTime
+cargo run --quiet --frozen -p winelib-bindgen -- --wow64 --out "$build/guest.rs" \
+    BLOB MulDiv FileTimeToSystemTime SystemTimeToFileTime GetCurrentThreadId \
+    GetCurrentProcess GetCurrentProcessId GetProcessId VerSetConditionMask \
+    SetLastError MultiByteToWideChar
+mapfile -t pe_libs < "$build/guest.pe32.libs"
 export WINELIB_GUEST_LAYOUTS="$build/guest.rs"
 
 cc=(i686-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror)
-"${cc[@]}" -shared bridge.c "$libdir/i386-windows/libwinecrt0.a" -lntdll \
+"${cc[@]}" -I"$build" -shared bridge.c "$libdir/i386-windows/libwinecrt0.a" -lntdll "${pe_libs[@]}" \
     -Wl,--out-implib,"$build/bridge.a" -o "$pe/winelib_bridge.dll"
 "$builder" --builtin "$pe/winelib_bridge.dll"
 rustc --edition 2021 --crate-type cdylib -O -C panic=abort -C link-arg=-Wl,-z,defs \
@@ -39,6 +43,7 @@ probe() {
     grep -Fxq 'Rust main: 64 WoW64 round trips passed with two live 2 MiB frames' "$log"
     grep -Eq '^WoW64 arena: reused 0x[0-9a-f]+ for 64 rounds, reclaimed 65536 bytes$' "$log"
     grep -Fxq 'WoW64 buffer: 64 in-place PE32 read/write checks passed' "$log"
+    grep -Fxq 'WoW64 bindgen: scalar, handle, buffer, last-error and rejection checks passed' "$log"
     grep -Fxq 'WowBox: 64 typed PE32 packet updates passed' "$log"
     grep -Fxq 'WowBox: 64 FileTimeToSystemTime outputs verified' "$log"
     grep -Fxq 'WoW64 buffer: MEM_FREE verified' "$log"

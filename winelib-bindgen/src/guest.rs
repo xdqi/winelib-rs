@@ -1,6 +1,6 @@
 //! Select PE32 declarations but emit only data that an ELF64 process can store.
 use crate::{render, Import, Target};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use syn::{parse_quote, Attribute, Field, GenericArgument, Item, PathArguments, Type};
 
 // The consumer is x86-64. Leaving a selected x86 cfg in the output would
@@ -21,7 +21,7 @@ fn fields(fields: &mut syn::punctuated::Punctuated<Field, syn::Token![,]>) -> Re
     Ok(())
 }
 
-fn rewrite(ty: &mut Type) -> Result<(), String> {
+pub(super) fn rewrite(ty: &mut Type) -> Result<(), String> {
     match ty {
         Type::Ptr(pointer) => {
             let elem = &mut *pointer.elem;
@@ -60,15 +60,26 @@ fn rewrite(ty: &mut Type) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn lower(raw: &str) -> Result<(String, BTreeSet<String>), String> {
+pub(super) struct Guest {
+    pub code: String,
+    pub names: BTreeSet<String>,
+    pub imports: Vec<Import>,
+    // Preserve the pre-lowering aliases: callback slots later become plain u32.
+    pub aliases: BTreeMap<String, Type>,
+}
+
+pub(super) fn lower(raw: &str) -> Result<Guest, String> {
     let mut file = syn::parse_file(raw).map_err(|e| e.to_string())?;
     let mut names = BTreeSet::new();
+    let mut imports = Vec::new();
+    let mut aliases = BTreeMap::new();
     for mut item in std::mem::take(&mut file.items) {
         let name = match &mut item {
             Item::Macro(m) if m.mac.path == parse_quote!(windows_link::link) => {
                 if select(&mut m.attrs)? {
                     let import = m.mac.parse_body::<Import>().map_err(|e| e.to_string())?;
                     names.insert(import.sig.ident.to_string());
+                    imports.push(import);
                 }
                 continue;
             }
@@ -94,6 +105,7 @@ pub(super) fn lower(raw: &str) -> Result<(String, BTreeSet<String>), String> {
                 if !select(&mut t.attrs)? {
                     continue;
                 }
+                aliases.insert(t.ident.to_string(), (*t.ty).clone());
                 rewrite(&mut t.ty)?;
                 &t.ident
             }
@@ -121,7 +133,12 @@ pub(super) fn lower(raw: &str) -> Result<(String, BTreeSet<String>), String> {
     code.push_str("\n#[allow(dead_code)]\nmod __winelib_guest {\n");
     code.push_str(helper);
     code.push_str("}\n#[allow(unused_imports)]\npub use self::__winelib_guest::Ptr32;\n");
-    Ok((code, names))
+    Ok(Guest {
+        code,
+        names,
+        imports,
+        aliases,
+    })
 }
 
 #[cfg(test)]
@@ -130,7 +147,7 @@ mod tests {
 
     #[test]
     fn resolves_field_cfg_and_nested_types_before_host_compilation() {
-        let (code, _) = lower(
+        let Guest { code, .. } = lower(
             r#"
             #[repr(C, packed(2))]
             pub struct Record {

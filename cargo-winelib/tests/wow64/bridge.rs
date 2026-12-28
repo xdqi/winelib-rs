@@ -1,6 +1,6 @@
 //! Unix entry points and a synchronous PE32 call on the original Wine stack.
 use std::ffi::c_void;
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val};
 use std::ptr;
 
 #[cfg(not(all(
@@ -12,6 +12,7 @@ compile_error!("requires Linux x86-64");
 
 mod app;
 mod arena;
+mod calls;
 mod lowmem;
 mod stack;
 mod typed;
@@ -25,13 +26,14 @@ mod guest {
     include!(env!("WINELIB_GUEST_LAYOUTS"));
 }
 use arena::Arena;
-use guest::{Ptr32, BLOB, SYSTEMTIME};
+use guest::{Ptr32, BLOB, FILETIME, SYSTEMTIME};
 use stack::STATUS_UNSUCCESSFUL;
 use typed::WowBox;
 
 #[repr(C)]
 struct Startup {
     callback: u64,
+    api_callback: u64,
     windows_tid: u32,
     exit_code: i32,
 }
@@ -53,13 +55,15 @@ struct Packet {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Reply {
     value: u32,
     linux_tid: u32,
 }
 
 const _: () = {
-    assert!(size_of::<Startup>() == 16 && size_of::<Call>() == 16 && size_of::<Reply>() == 8);
+    assert!(size_of::<guest::Wow64Reply>() == 16);
+    assert!(size_of::<Startup>() == 24 && size_of::<Call>() == 16 && size_of::<Reply>() == 8);
     assert!(std::mem::offset_of!(Call, packet) == 8);
     assert!(size_of::<Packet>() == 20 && std::mem::align_of::<Packet>() == 4);
     assert!(std::mem::offset_of!(Packet, product) == 12);
@@ -75,9 +79,9 @@ const NT_USER_CALL_DISPATCH_CALLBACK: u32 = 0;
 unsafe extern "C" {
     fn KeUserModeCallback(
         id: u32,
-        args: *const Call,
+        args: *const c_void,
         len: u32,
-        result: *mut *const Reply,
+        result: *mut *const c_void,
         result_len: *mut u32,
     ) -> i32;
     fn gettid() -> i32;
@@ -102,7 +106,43 @@ unsafe extern "C" fn start(args: *mut c_void) -> i32 {
     })
 }
 
+// SAFETY: the caller must supply a valid callback frame and a matching,
+// plain-data reply type. The guest result pointer expires on re-entry.
+unsafe fn invoke<R: Copy, T: ?Sized>(args: &T) -> Result<R, i32> {
+    let len = u32::try_from(size_of_val(args)).map_err(|_| STATUS_UNSUCCESSFUL)?;
+    let mut reply = None;
+    let status = stack::on_wine(|| {
+        let mut result = ptr::null();
+        let mut result_len = 0;
+        let status = KeUserModeCallback(
+            NT_USER_CALL_DISPATCH_CALLBACK,
+            ptr::from_ref(args).cast(),
+            len,
+            &mut result,
+            &mut result_len,
+        );
+        if status != 0 {
+            return status;
+        }
+        if result.is_null() || result_len as usize != size_of::<R>() {
+            return STATUS_UNSUCCESSFUL;
+        }
+        reply = Some(result.cast::<R>().read_unaligned());
+        0
+    });
+    if status != 0 {
+        return Err(status);
+    }
+    reply.ok_or(STATUS_UNSUCCESSFUL)
+}
+
 impl Startup {
+    fn api(&self) -> guest::Wow64<impl Fn(&[u64]) -> Result<guest::Wow64Reply, i32>> {
+        guest::Wow64::new(self.api_callback, self.windows_tid, |words| unsafe {
+            invoke(words)
+        })
+    }
+
     fn call_pe32(
         &self,
         arena: &Arena<'_>,
@@ -125,6 +165,21 @@ impl Startup {
         };
         let mut time = WowBox::new_in(sentinel, arena).ok_or(stack::STATUS_NO_MEMORY)?;
         let time_ptr = time.as_mut_ptr32();
+        // FILETIME counts 100 ns ticks. Advance 1001 ms per unit from 1970 UTC.
+        let ticks = 116444736000000000u64 + 10010000 * u64::from(value);
+        let mut file = WowBox::new_in(
+            FILETIME {
+                dwLowDateTime: ticks as u32,
+                dwHighDateTime: (ticks >> 32) as u32,
+            },
+            arena,
+        )
+        .ok_or(stack::STATUS_NO_MEMORY)?;
+        let api = self.api();
+        let product = unsafe { api.MulDiv(value as i32, 3, 1)? }.value;
+        if product != value as i32 * 3 {
+            return Err(STATUS_UNSUCCESSFUL);
+        }
         let mut packet = WowBox::new_in(
             Packet {
                 data: BLOB {
@@ -132,46 +187,33 @@ impl Startup {
                     pBlobData: buffer,
                 },
                 value,
-                product: 0,
+                product: product as u32,
                 time: time_ptr,
             },
             arena,
         )
         .ok_or(stack::STATUS_NO_MEMORY)?;
+        // Both directions use generated wrappers and live, disjoint low-memory objects.
+        let converted = unsafe { api.FileTimeToSystemTime(file.as_mut_ptr32(), packet.time)? };
+        if converted.value == 0 {
+            eprintln!("FileTimeToSystemTime failed: {}", converted.last_error);
+            return Err(STATUS_UNSUCCESSFUL);
+        }
+        *file = FILETIME::default();
+        let back = unsafe { api.SystemTimeToFileTime(packet.time, file.as_mut_ptr32())? };
+        if back.value == 0
+            || (u64::from(file.dwHighDateTime) << 32 | u64::from(file.dwLowDateTime)) != ticks
+        {
+            return Err(STATUS_UNSUCCESSFUL);
+        }
         // Keep the packet, output and byte buffer live for the entire synchronous call.
         let call = Call {
             callback: self.callback,
             packet: packet.as_mut_ptr32(),
             windows_tid: self.windows_tid,
         };
-        let mut reply = Reply {
-            value: 0,
-            linux_tid: 0,
-        };
-        let status = stack::on_wine(|| unsafe {
-            let mut result = ptr::null();
-            let mut len = 0;
-            let status = KeUserModeCallback(
-                NT_USER_CALL_DISPATCH_CALLBACK,
-                &call,
-                size_of::<Call>() as u32,
-                &mut result,
-                &mut len,
-            );
-            if status != 0 {
-                return status;
-            }
-            if result.is_null() || len as usize != size_of::<Reply>() {
-                return STATUS_UNSUCCESSFUL;
-            }
-            // The result belongs to the guest callback stack. Copy it immediately.
-            reply = result.read_unaligned();
-            0
-        });
-        if status != 0 {
-            return Err(status);
-        }
-        if packet.product != value * 3
+        let reply: Reply = unsafe { invoke(&call)? };
+        if packet.product != value * 6
             || packet.value != value
             || packet.data.cbSize != length
             || packet.data.pBlobData.as_ptr() != bytes.as_mut_ptr()

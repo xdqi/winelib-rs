@@ -1,5 +1,6 @@
 //! Small, deliberately restricted WinMD to x86 Winelib adapter.
 mod builder;
+mod calls;
 mod guest;
 mod layout;
 mod target;

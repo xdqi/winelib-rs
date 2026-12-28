@@ -4,16 +4,17 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "guest.pe32.h"
 
 /* Wine 10 winecrt0 private Unix-call ABI. */
 extern LONG WINAPI __wine_init_unix_call(void);
 extern uint64_t __wine_unixlib_handle;
 extern LONG (WINAPI *__wine_unix_call_dispatcher)(uint64_t, unsigned int, void *);
-NTSYSAPI LONG NTAPI NtCallbackReturn(void *, ULONG, LONG);
 
 enum { START, NESTED };
 struct startup {
     uint64_t callback;
+    uint64_t api_callback;
     uint32_t windows_tid;
     int32_t exit_code;
 };
@@ -33,7 +34,7 @@ struct reply {
     uint32_t linux_tid;
 };
 _Static_assert(sizeof(void *) == 4, "requires PE32");
-_Static_assert(sizeof(struct startup) == 16 && sizeof(struct call) == 16 &&
+_Static_assert(sizeof(struct startup) == 24 && sizeof(struct call) == 16 &&
                offsetof(struct call, packet) == 8 && sizeof(struct reply) == 8, "wire layout");
 _Static_assert(sizeof(struct packet) == 20 && _Alignof(struct packet) == 4 &&
                offsetof(struct packet, product) == 12 && offsetof(struct packet, time) == 16,
@@ -66,11 +67,9 @@ static LONG WINAPI dispatch(void *data, ULONG size)
         !writable(packet->data.pBlobData, packet->data.cbSize))
         return NtCallbackReturn(NULL, 0, (LONG)0xc000000d); /* STATUS_INVALID_PARAMETER */
 
-    /* FILETIME uses 100 ns ticks. Start at the Unix epoch and add 1001 ms per unit. */
-    uint64_t ticks = UINT64_C(116444736000000000) + UINT64_C(10010000) * packet->value;
-    FILETIME input = { (DWORD)ticks, (DWORD)(ticks >> 32) };
-    if (!FileTimeToSystemTime(&input, packet->time))
-        return NtCallbackReturn(NULL, 0, (LONG)0xc0000001); /* STATUS_UNSUCCESSFUL */
+    /* Rust has already called the generated Windows bindings on this thread. */
+    if (packet->product != 3 * packet->value || packet->time->wMilliseconds != packet->value)
+        return NtCallbackReturn(NULL, 0, (LONG)0xc000003e);
 
     uint8_t *bytes = packet->data.pBlobData;
     for (uint32_t i = 0; i < packet->data.cbSize; ++i) {
@@ -79,10 +78,10 @@ static LONG WINAPI dispatch(void *data, ULONG size)
         bytes[i] ^= 0xa5;
     }
 
-    packet->product = MulDiv(packet->value, 3, 1);
     struct reply reply = { packet->product, 0 };
     LONG status = __wine_unix_call_dispatcher(__wine_unixlib_handle, NESTED, &reply);
     if (status) return NtCallbackReturn(NULL, 0, status);
+    packet->product = reply.value; /* Write back the nested result. */
     reply.value += 4;
     return NtCallbackReturn(&reply, sizeof(reply), 0);
 }
@@ -95,7 +94,9 @@ __declspec(dllexport) int start_rust(void)
         return 1;
     }
 
-    struct startup startup = { (uintptr_t)dispatch, GetCurrentThreadId(), 1 };
+    struct startup startup = {
+        (uintptr_t)dispatch, (uintptr_t)winelib_wow64_dispatch, GetCurrentThreadId(), 1
+    };
     status = __wine_unix_call_dispatcher(__wine_unixlib_handle, START, &startup);
     if (status || GetCurrentThreadId() != startup.windows_tid) {
         fprintf(stderr, "Rust bridge failed: status=%#lx\n", (ULONG)status);

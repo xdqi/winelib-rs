@@ -1,0 +1,29 @@
+/* Generated from WinMD by winelib-bindgen. Include after the SDK declarations. */
+#include <stdint.h>
+#include <string.h>
+
+NTSYSAPI LONG NTAPI NtCallbackReturn(void *, ULONG, LONG);
+
+/* Wine copies the callback arguments to a guest stack. Don't assume alignment. */
+static LONG WINAPI winelib_wow64_dispatch(void *data, ULONG size)
+{
+    uint64_t words[@WORDS@];
+    struct {
+        uint64_t value;
+        uint32_t last_error;
+        uint32_t tag;
+    } reply;
+    _Static_assert(sizeof(void *) == 4 && sizeof(reply) == 16, "PE32 call ABI");
+    if (!data || size < 16 || size > sizeof(words)) goto invalid;
+    memcpy(words, data, size);
+    if ((uint32_t)words[1] != GetCurrentThreadId()) goto invalid;
+    reply.tag = (uint32_t)(words[1] >> 32);
+    switch (reply.tag) {
+@CASES@    default:
+        goto invalid;
+    }
+    reply.last_error = GetLastError();
+    return NtCallbackReturn(&reply, sizeof(reply), 0);
+invalid:
+    return NtCallbackReturn(NULL, 0, (LONG)0xc000000d); /* STATUS_INVALID_PARAMETER */
+}

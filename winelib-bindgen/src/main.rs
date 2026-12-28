@@ -1,7 +1,8 @@
 use std::env;
 use winelib_bindgen::Target;
 
-const USAGE: &str = "usage: winelib-bindgen [--target x86_64|i386] [--guest32] --out FILE NAME...";
+const USAGE: &str =
+    "usage: winelib-bindgen [--target x86_64|i386] [--guest32|--wow64] --out FILE NAME...";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1).peekable();
@@ -16,8 +17,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else if arg == "--target" && !seen_target {
             target = args.next().ok_or(USAGE)?.to_str().ok_or(USAGE)?.parse()?;
             seen_target = true;
-        } else if arg == "--guest32" && !guest {
-            bindings.guest32();
+        } else if !guest && (arg == "--guest32" || arg == "--wow64") {
+            if arg == "--wow64" {
+                bindings.wow64();
+            } else {
+                bindings.guest32();
+            }
             guest = true;
         } else {
             return Err(USAGE.into());

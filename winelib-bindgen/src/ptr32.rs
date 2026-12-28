@@ -16,7 +16,13 @@ impl<T> Clone for Ptr32<T> {
 
 impl<T> Ptr32<T> {
     pub const fn null() -> Self {
-        Self(0, PhantomData)
+        Self::from_addr(0)
+    }
+
+    /// Preserve an opaque PE32 address or handle, including pseudo-handles.
+    /// This does not check alignment, mapping or ownership.
+    pub const fn from_addr(address: u32) -> Self {
+        Self(address, PhantomData)
     }
 
     pub const fn is_null(self) -> bool {

@@ -1,4 +1,4 @@
-use crate::{guest, lower, valid_name, Target};
+use crate::{calls, guest, lower, valid_name, Target};
 use std::{
     collections::BTreeSet,
     env, fs, io,
@@ -24,6 +24,7 @@ pub struct Bindgen {
     target: Option<Target>,
     output: Option<PathBuf>,
     guest32: bool,
+    wow64: bool,
 }
 
 impl Bindgen {
@@ -31,6 +32,13 @@ impl Bindgen {
     /// Filters can name types directly or select a function's signature dependencies.
     pub fn guest32(&mut self) -> &mut Self {
         self.guest32 = true;
+        self
+    }
+
+    /// Generate guest layouts, ELF64 call wrappers and a matching PE32 C dispatcher.
+    /// Include the `.pe32.h` output in a MinGW bridge and link its `.pe32.libs`.
+    pub fn wow64(&mut self) -> &mut Self {
+        self.wow64 = true;
         self
     }
 
@@ -79,8 +87,11 @@ impl Bindgen {
             None => PathBuf::from(env::var_os("OUT_DIR").ok_or("set OUT_DIR or call .output()")?)
                 .join("bindings.rs"),
         };
-        if self.guest32 && target != Target::X86_64 {
-            return Err("guest32 layouts require a Linux x86-64 consumer".into());
+        if self.guest32 && self.wow64 {
+            return Err("choose either guest32 layouts or wow64 calls".into());
+        }
+        if (self.guest32 || self.wow64) && target != Target::X86_64 {
+            return Err("Win32 guest bindings require a Linux x86-64 consumer".into());
         }
         if self.filters.is_empty() {
             return Err("no Win32 names requested".into());
@@ -95,16 +106,24 @@ impl Bindgen {
             .filters(&self.filters)
             .output(output.with_extension("raw.rs"))
             .write_diff();
-        if self.guest32 {
-            let (code, names) = guest::lower(&raw)?;
+        if self.guest32 || self.wow64 {
+            let mut guest = guest::lower(&raw)?;
             for name in &self.filters {
-                if !names.contains(short_name(name)) {
+                if !guest.names.contains(short_name(name)) {
                     return Err(format!("missing {name} for Win32 x86 guest").into());
                 }
             }
+            let mut changed = false;
+            if self.wow64 {
+                let requested = self.filters.iter().map(|s| short_name(s)).collect();
+                let pe = calls::generate(&mut guest, &requested)?;
+                changed |= write_changed(&output.with_extension("pe32.h"), &pe.header)?;
+                changed |= write_changed(&output.with_extension("pe32.libs"), &pe.libraries)?;
+            }
             // Do not leave stale native import diagnostics if an output is reused.
             write_changed(&output.with_extension("imports.txt"), "")?;
-            return Ok(write_changed(&output, &code)?);
+            changed |= write_changed(&output, &guest.code)?;
+            return Ok(changed);
         }
         let result = lower(&raw, target)?;
         for name in &self.filters {

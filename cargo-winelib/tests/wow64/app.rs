@@ -17,6 +17,7 @@ pub fn run(windows: &Startup, tid: i32) -> Result<i32, i32> {
         return Err(STATUS_UNSUCCESSFUL);
     }
     lowmem::with_arena(CAPACITY, |arena| {
+        super::calls::check(windows, arena)?;
         // Keep both neighbors live while repeatedly recycling an interior block.
         let guard = Layout::new::<[u8; 64]>();
         let payload = Layout::from_size_align(8193, 64).unwrap();
