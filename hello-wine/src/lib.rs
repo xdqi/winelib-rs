@@ -1,6 +1,6 @@
-#[allow(non_snake_case, non_camel_case_types)]
+#[allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 mod windows {
-    include!(env!("WINELIB_BINDINGS"));
+    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 #[no_mangle]
 pub extern "C" fn main(_: i32, _: *mut *mut std::ffi::c_char) -> i32 {

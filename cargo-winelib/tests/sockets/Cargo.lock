@@ -3,6 +3,16 @@
 version = 4
 
 [[package]]
+name = "prettyplease"
+version = "0.2.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
+dependencies = [
+ "proc-macro2",
+ "syn",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.113"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -25,6 +35,7 @@ name = "socket-check"
 version = "0.1.0"
 dependencies = [
  "winelib",
+ "winelib-bindgen",
 ]
 
 [[package]]
@@ -45,9 +56,42 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "windows-bindgen"
+version = "0.104.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e867aa8d7088b0ca33e438ae436aef51e8ba6d7149ffe63172baab57e5edeb5"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "windows-default",
+ "windows-metadata",
+]
+
+[[package]]
+name = "windows-default"
+version = "0.103.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a488f62275089623dc45deebec55c04eddc5f54c8083e65461b684847bcd132"
+
+[[package]]
+name = "windows-metadata"
+version = "0.102.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2273170091edfe338bd42860f569d8714e59c25dade78e8a8e586a062aa8fe3"
+
+[[package]]
 name = "winelib"
 version = "0.1.0"
 dependencies = [
  "quote",
  "syn",
+]
+
+[[package]]
+name = "winelib-bindgen"
+version = "0.1.0"
+dependencies = [
+ "prettyplease",
+ "syn",
+ "windows-bindgen",
 ]

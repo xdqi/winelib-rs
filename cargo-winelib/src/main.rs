@@ -87,11 +87,6 @@ fn run() -> Result<()> {
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return Err("unsupported crate name".into());
     }
-    let apis = manifest.parent().unwrap().join(
-        pkg["metadata"]["winelib"]["apis"]
-            .as_str()
-            .ok_or("missing package.metadata.winelib.apis")?,
-    );
     let root = Path::new(
         info["target_directory"]
             .as_str()
@@ -101,8 +96,6 @@ fn run() -> Result<()> {
     .join(if arch == Target::I386 { "i386" } else { "" })
     .join(if release { "release" } else { "debug" })
     .join(name);
-    let generated = root.join("bindings");
-    winelib_bindgen::generate_for_target(&apis, &generated, arch)?;
     let mut cmd = Command::new(&cargo);
     cmd.args([
         "build",
@@ -113,8 +106,7 @@ fn run() -> Result<()> {
         arch.triple(),
         "--manifest-path",
     ])
-    .arg(&manifest)
-    .env("WINELIB_BINDINGS", generated.join("winelib.rs"));
+    .arg(&manifest);
     if release {
         cmd.arg("--release");
     }
@@ -140,6 +132,7 @@ fn run() -> Result<()> {
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
     let staging = root.join(format!("link-{}-{nonce}", std::process::id()));
+    fs::create_dir_all(&root)?;
     fs::create_dir(&staging)?;
     let object = staging.join("entry.o");
     check(

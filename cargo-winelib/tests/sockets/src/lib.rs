@@ -1,8 +1,13 @@
 use std::os::unix::net::UnixDatagram;
 
-#[allow(dead_code, non_snake_case, non_camel_case_types)]
+#[allow(
+    dead_code,
+    non_snake_case,
+    non_camel_case_types,
+    clippy::upper_case_acronyms
+)]
 mod windows {
-    include!(env!("WINELIB_BINDINGS"));
+    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -12,5 +12,5 @@ crate-type = ["staticlib"]
 [dependencies]
 winelib = { path = "../../../winelib" }
 
-[package.metadata.winelib]
-apis = "apis.txt"
+[build-dependencies]
+winelib-bindgen = { path = "../../../winelib-bindgen" }

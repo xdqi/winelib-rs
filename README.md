@@ -4,9 +4,14 @@ Build a Linux x86-64 or 32-bit x86 Rust static library as a Winelib application.
 
 ## Quick start
 
-You need a Linux x86-64 GNU system with Rust 1.93 or later, Cargo, GNU binutils, a C linker, Wine and a matching `winegcc` installation with Wine's Unix import libraries. The optional `run` command also expects Bash, coreutils, iproute2, bubblewrap, an available UTF-8 locale and permission to create unprivileged namespaces. The runner targets a merged-/usr layout with Wine under `/usr` or `/opt/wine-staging`.
+On a Linux x86-64 GNU host with Rust 1.93 or later, Cargo and a C linker, you can check the example and build its Linux static library **without Wine**:
 
-From this repository, using a trusted checkout:
+```sh
+cargo check --locked --manifest-path hello-wine/Cargo.toml
+cargo build --locked --manifest-path hello-wine/Cargo.toml
+```
+
+To link a runnable application, install GNU binutils and Wine with its development tools and Unix import libraries. The optional `run` command also expects a merged-/usr layout, Bash, coreutils, iproute2, bubblewrap, an available UTF-8 locale and permission to create unprivileged namespaces. From a trusted checkout:
 
 ```sh
 cargo build --locked --workspace
@@ -30,19 +35,41 @@ In addition to the Rust target, install a multilib C toolchain and the matching 
 
 ## Using it from another package
 
-Start with [hello-wine](hello-wine/). Use a `staticlib` target and a text file listing one Win32 function name per line:
+Start with [hello-wine](hello-wine/). Use a `staticlib` target and add the generator as a build dependency:
 
 ```toml
 [lib]
 crate-type = ["staticlib"]
 
-[package.metadata.winelib]
-apis = "apis.txt"
+[build-dependencies]
+winelib-bindgen = { path = "../winelib-rs/winelib-bindgen" }
 ```
 
-Include the generated bindings with `include!(env!("WINELIB_BINDINGS"));` in a private module. Export a SysV `main` for the Wine CRT, as in the [example source](hello-wine/src/lib.rs). Cargo dependency resolution for the application is offline by default. Fetch any external dependencies beforehand. `--frozen` also requires an up-to-date lockfile. Specify the package manifest, not a virtual workspace manifest.
+Adjust the checkout path and add [build.rs](hello-wine/build.rs) beside your package manifest:
 
-The [Cargo subcommand](cargo-winelib/src/main.rs) reads Cargo metadata, calls the generator in-process, builds the Linux archive, extracts the `main` entry and its dependencies into a relocatable object with `ld -r`, and invokes `winegcc`. The resulting launcher and `.exe.so` live together under the target directory in `winelib/<profile>/<crate>/app/` (x86-64) or `winelib/i386/<profile>/<crate>/app/` (32-bit). The generator and smoke runner are included in `cargo-winelib`; there is no separate script to install.
+```rust
+fn main() {
+    println!("cargo::rerun-if-changed=build.rs");
+    winelib_bindgen::builder()
+        .filters(["GetCurrentThreadId", "GetSystemTime"])
+        .write();
+}
+```
+
+Use `.filter("GetSystemTime")` for one function or `.filters([...])` for several. Calls accumulate. Select native Win32 function names, including `A`/`W` suffixes, optionally qualified with `Windows.Win32.`. Signature dependencies such as `SYSTEMTIME` are included automatically. This is a subset of the `windows-bindgen` builder: raw bindings are implicit, and namespace and interface projections are not supported.
+
+Include the generated bindings in your application:
+
+```rust
+#[allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
+mod windows {
+    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+}
+```
+
+The builder selects Cargo's `TARGET` (not the build host). Standard Cargo commands take full target triples, e.g. `cargo check --target i686-unknown-linux-gnu`. Export a SysV `main` for the Wine CRT, as in the [example source](hello-wine/src/lib.rs). Run `cargo check` to update the application's lockfile and fetch dependencies before using `cargo winelib`, which resolves dependencies offline by default. `--frozen` requires an up-to-date lockfile. Specify the package manifest, not a virtual workspace manifest.
+
+The build script runs **before** the static library exists. Once Cargo produces the archive, `cargo winelib` extracts `main` and its dependencies into a relocatable object with `ld -r` and invokes `winegcc`. The resulting launcher and `.exe.so` live together under the target directory in `winelib/<profile>/<crate>/app/` (x86-64) or `winelib/i386/<profile>/<crate>/app/` (32-bit).
 
 For standalone generation:
 
@@ -62,7 +89,7 @@ Use `#[winelib::callback]` on functions that Windows calls back into, including 
 winelib = { path = "../winelib-rs/winelib" }
 ```
 
-For example, with `EnumSystemLocalesW` in `apis.txt`:
+For example, with `.filter("EnumSystemLocalesW")` in `build.rs`:
 
 ```rust
 #[winelib::callback]
