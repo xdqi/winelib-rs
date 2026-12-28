@@ -19,13 +19,15 @@ struct call {
     uint64_t callback; /* Wine dispatch_callback_params */
     uint32_t value;
     uint32_t windows_tid;
+    uint32_t buffer;
+    uint32_t length;
 };
 struct reply {
     uint32_t value;
     uint32_t linux_tid;
 };
 _Static_assert(sizeof(void *) == 4, "requires PE32");
-_Static_assert(sizeof(struct startup) == 16 && sizeof(struct call) == 16 &&
+_Static_assert(sizeof(struct startup) == 16 && sizeof(struct call) == 24 &&
                sizeof(struct reply) == 8, "wire layout");
 
 static LONG WINAPI dispatch(void *data, ULONG size)
@@ -33,6 +35,19 @@ static LONG WINAPI dispatch(void *data, ULONG size)
     const struct call *call = data;
     if (size != sizeof(*call) || call->windows_tid != GetCurrentThreadId())
         return NtCallbackReturn(NULL, 0, (LONG)0xc000000d); /* STATUS_INVALID_PARAMETER */
+
+    uint8_t *bytes = (uint8_t *)(uintptr_t)call->buffer;
+    MEMORY_BASIC_INFORMATION info;
+    if (!bytes || !call->length || VirtualQuery(bytes, &info, sizeof(info)) != sizeof(info) ||
+        info.AllocationBase != bytes || info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE ||
+        info.RegionSize < call->length)
+        return NtCallbackReturn(NULL, 0, (LONG)0xc000000d); /* STATUS_INVALID_PARAMETER */
+
+    for (uint32_t i = 0; i < call->length; ++i) {
+        if (bytes[i] != (uint8_t)(i ^ (i >> 8) ^ call->value))
+            return NtCallbackReturn(NULL, 0, (LONG)0xc000003e); /* STATUS_DATA_ERROR */
+        bytes[i] ^= 0xa5;
+    }
 
     struct reply reply = { MulDiv(call->value, 3, 1), 0 };
     LONG status = __wine_unix_call_dispatcher(__wine_unixlib_handle, NESTED, &reply);

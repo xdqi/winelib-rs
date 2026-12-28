@@ -1,0 +1,158 @@
+//! One Wine-managed allocation, borrowed synchronously by PE32.
+use super::{stack, STATUS_UNSUCCESSFUL};
+use std::{mem::size_of, ptr, slice};
+
+const CURRENT_PROCESS: isize = -1;
+const SYSTEM_EMULATION_BASIC_INFORMATION: u32 = 62;
+const MEMORY_BASIC_INFORMATION: u32 = 0;
+const MEM_COMMIT: u32 = 0x1000;
+const MEM_RESERVE: u32 = 0x2000;
+const MEM_RELEASE: u32 = 0x8000;
+const MEM_FREE: u32 = 0x10000;
+const MEM_TOP_DOWN: u32 = 0x100000;
+const PAGE_READWRITE: u32 = 4;
+
+// The Unix ntdll exports use the native x86-64 layout, even for WoW64 queries.
+#[repr(C)]
+#[derive(Default)]
+struct SystemBasicInfo {
+    reserved: [u32; 6],
+    granularity: usize,
+    lowest: usize,
+    highest: usize,
+    affinity: usize,
+    processors: u8,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct MemoryBasicInfo {
+    base: usize,
+    allocation_base: usize,
+    allocation_protect: u32,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    kind: u32,
+}
+
+const _: () = assert!(size_of::<SystemBasicInfo>() == 64 && size_of::<MemoryBasicInfo>() == 48);
+
+unsafe extern "C" {
+    fn NtQuerySystemInformation(
+        class: u32,
+        info: *mut SystemBasicInfo,
+        len: u32,
+        used: *mut u32,
+    ) -> i32;
+    fn NtAllocateVirtualMemory(
+        process: isize,
+        base: *mut *mut u8,
+        zero_bits: usize,
+        size: *mut usize,
+        flags: u32,
+        protect: u32,
+    ) -> i32;
+    fn NtFreeVirtualMemory(process: isize, base: *mut *mut u8, size: *mut usize, flags: u32)
+        -> i32;
+    fn NtQueryVirtualMemory(
+        process: isize,
+        address: *const u8,
+        class: u32,
+        info: *mut MemoryBasicInfo,
+        len: usize,
+        used: *mut usize,
+    ) -> i32;
+}
+
+fn release(base: *mut u8) -> i32 {
+    stack::on_wine(|| unsafe {
+        let mut address = base;
+        let mut size = 0;
+        let status = NtFreeVirtualMemory(CURRENT_PROCESS, &mut address, &mut size, MEM_RELEASE);
+        if status != 0 {
+            return status;
+        }
+        // Query by address only; never dereference the released pointer.
+        let mut info = MemoryBasicInfo::default();
+        let mut used = 0;
+        let status = NtQueryVirtualMemory(
+            CURRENT_PROCESS,
+            base,
+            MEMORY_BASIC_INFORMATION,
+            &mut info,
+            size_of::<MemoryBasicInfo>(),
+            &mut used,
+        );
+        if status != 0 {
+            return status;
+        }
+        if used != size_of::<MemoryBasicInfo>() || info.state != MEM_FREE {
+            return STATUS_UNSUCCESSFUL;
+        }
+        0
+    })
+}
+
+pub fn with_buffer(
+    len: u32,
+    use_buffer: impl FnOnce(&mut [u8]) -> Result<(), i32>,
+) -> Result<(), i32> {
+    let mut info = SystemBasicInfo::default();
+    let mut base = ptr::null_mut();
+    let mut size = len as usize;
+    let status = stack::on_wine(|| unsafe {
+        let status = NtQuerySystemInformation(
+            SYSTEM_EMULATION_BASIC_INFORMATION,
+            &mut info,
+            size_of::<SystemBasicInfo>() as u32,
+            ptr::null_mut(),
+        );
+        if status != 0 {
+            return status;
+        }
+        if len == 0 || info.highest == 0 || info.highest > u32::MAX as usize {
+            return STATUS_UNSUCCESSFUL;
+        }
+        // Match Wine's WoW64 mask. Top-down placement exercises bit 31 on LAA images.
+        let zero_bits = info.highest | 0x7fff_ffff;
+        NtAllocateVirtualMemory(
+            CURRENT_PROCESS,
+            &mut base,
+            zero_bits,
+            &mut size,
+            MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN,
+            PAGE_READWRITE,
+        )
+    });
+    if status != 0 {
+        return Err(status);
+    }
+
+    // Check the entire page-rounded mapping, not just the address we narrow to u32.
+    let result = if !base.is_null()
+        && base.addr() >= info.lowest
+        && size >= len as usize
+        && base
+            .addr()
+            .checked_add(size - 1)
+            .is_some_and(|last| last <= info.highest)
+    {
+        println!(
+            "WoW64 buffer: base={base:p} limit={:#x} bytes={len} mapped={size}",
+            info.highest
+        );
+        // Fresh committed pages are initialized. PE32 may borrow, but never retain or free them.
+        use_buffer(unsafe { slice::from_raw_parts_mut(base, len as usize) })
+    } else {
+        Err(STATUS_UNSUCCESSFUL)
+    };
+    // Even a failed callback must release the allocation before leaving the Wine thread.
+    let status = release(base);
+    if status != 0 {
+        eprintln!("WoW64 buffer release or verification failed: {status:#x}");
+        return Err(status);
+    }
+    println!("WoW64 buffer: MEM_FREE verified");
+    result
+}

@@ -1,5 +1,5 @@
 //! The application owns the loop, the callback implementation and the exit code.
-use super::{stack, Startup, STATUS_UNSUCCESSFUL};
+use super::{lowmem, stack, Startup, STATUS_UNSUCCESSFUL};
 use std::hint::black_box;
 
 const FRAME: usize = 2 * 1024 * 1024;
@@ -13,15 +13,33 @@ pub fn run(windows: &Startup, tid: i32) -> Result<i32, i32> {
     if !stack::contains(&frame) {
         return Err(STATUS_UNSUCCESSFUL);
     }
-    for i in 0..ROUNDS {
-        black_box(&mut frame);
-        // Rust +7, PE32 MulDiv by 3, nested Rust *2, PE32 +4, Rust +5.
-        let result = windows.call_pe32(i + 7, tid)?.wrapping_add(5);
-        if result != 6 * i + 51 || frame.iter().step_by(4096).any(|&b| b != 0xa5) {
-            eprintln!("Round {i} failed: result={result} or suspended stack corrupted");
-            return Err(STATUS_UNSUCCESSFUL);
+    // The last byte is on the third page. Only the descriptor travels in the call.
+    lowmem::with_buffer(8193, |bytes| {
+        for i in 0..ROUNDS {
+            black_box(&mut frame);
+            let value = i + 7;
+            let pattern = |index: usize| (index ^ (index >> 8) ^ value as usize) as u8;
+            for (index, byte) in bytes.iter_mut().enumerate() {
+                *byte = pattern(index);
+            }
+            // Rust +7, PE32 MulDiv by 3, nested Rust *2, PE32 +4, Rust +5.
+            let result = windows.call_pe32(value, tid, bytes)?.wrapping_add(5);
+            if let Some(index) = bytes
+                .iter()
+                .enumerate()
+                .position(|(j, &b)| b != (pattern(j) ^ 0xa5))
+            {
+                eprintln!("Round {i} failed: shared byte {index} did not match");
+                return Err(STATUS_UNSUCCESSFUL);
+            }
+            if result != 6 * i + 51 || frame.iter().step_by(4096).any(|&b| b != 0xa5) {
+                eprintln!("Round {i} failed: result={result} or suspended stack corrupted");
+                return Err(STATUS_UNSUCCESSFUL);
+            }
         }
-    }
+        Ok(())
+    })?;
+    println!("WoW64 buffer: {ROUNDS} in-place PE32 read/write checks passed");
     println!("Rust main: {ROUNDS} WoW64 round trips passed with two live 2 MiB frames");
     Ok(0)
 }

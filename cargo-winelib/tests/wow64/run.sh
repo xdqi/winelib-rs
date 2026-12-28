@@ -14,12 +14,23 @@ cc=(i686-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror)
 "${cc[@]}" -shared bridge.c "$libdir/i386-windows/libwinecrt0.a" -lntdll \
     -Wl,--out-implib,"$build/bridge.a" -o "$pe/winelib_bridge.dll"
 winebuild --builtin "$pe/winelib_bridge.dll"
-# The PE loader must find the DLL beside the EXE before Wine can pair it with the .so.
-"${cc[@]}" main.c "$build/bridge.a" -o "$pe/check.exe"
 rustc --edition 2021 --crate-type cdylib -O -C panic=abort -C link-arg=-Wl,-z,defs \
     -L "native=$libdir/x86_64-unix" -l dylib:+verbatim=ntdll.so \
     bridge.rs -o "$unix/winelib_bridge.so"
 
-bash ../../src/isolated-run.sh "$app" i386-windows/check.exe wow64 | tr -d '\r' | tee "$build/stdout"
-grep -Fxq 'Rust main: 64 WoW64 round trips passed with two live 2 MiB frames' "$build/stdout"
-grep -Fxq 'clean-exit' "$build/stdout"
+# Only the EXE's LAA flag changes. Keep it beside the DLL for builtin discovery.
+for flag in --disable-large-address-aware --large-address-aware; do
+    echo "PE32 probe: $flag"
+    "${cc[@]}" "-Wl,$flag" main.c "$build/bridge.a" -o "$pe/check.exe"
+    bash ../../src/isolated-run.sh "$app" i386-windows/check.exe wow64 | tr -d '\r' | tee "$build/stdout"
+    grep -Fxq 'Rust main: 64 WoW64 round trips passed with two live 2 MiB frames' "$build/stdout"
+    grep -Fxq 'WoW64 buffer: 64 in-place PE32 read/write checks passed' "$build/stdout"
+    grep -Fxq 'WoW64 buffer: MEM_FREE verified' "$build/stdout"
+    grep -Fxq 'clean-exit' "$build/stdout"
+    if [[ $flag == --large-address-aware ]]; then
+        # Do not count this as a high-bit test if Wine fell back below 2 GiB.
+        grep -Eq '^WoW64 buffer: base=0x[89a-f][0-9a-f]{7} ' "$build/stdout"
+    else
+        grep -Eq '^WoW64 buffer: .* limit=0x7[0-9a-f]{7} ' "$build/stdout"
+    fi
+done

@@ -11,6 +11,7 @@ use std::ptr;
 compile_error!("requires Linux x86-64");
 
 mod app;
+mod lowmem;
 mod stack;
 use stack::STATUS_UNSUCCESSFUL;
 
@@ -26,6 +27,8 @@ struct Call {
     callback: u64,
     value: u32,
     windows_tid: u32,
+    buffer: u32,
+    length: u32,
 }
 
 #[repr(C)]
@@ -35,7 +38,7 @@ struct Reply {
 }
 
 const _: () =
-    assert!(size_of::<Startup>() == 16 && size_of::<Call>() == 16 && size_of::<Reply>() == 8);
+    assert!(size_of::<Startup>() == 16 && size_of::<Call>() == 24 && size_of::<Reply>() == 8);
 
 // Wine 10's KeUserDispatchCallback is an inline wrapper around this Unix symbol.
 const NT_USER_CALL_DISPATCH_CALLBACK: u32 = 0;
@@ -71,11 +74,14 @@ unsafe extern "C" fn start(args: *mut c_void) -> i32 {
 }
 
 impl Startup {
-    fn call_pe32(&self, value: u32, tid: i32) -> Result<u32, i32> {
+    fn call_pe32(&self, value: u32, tid: i32, bytes: &mut [u8]) -> Result<u32, i32> {
         let call = Call {
             callback: self.callback,
             value,
             windows_tid: self.windows_tid,
+            buffer: u32::try_from(bytes.as_mut_ptr().expose_provenance())
+                .map_err(|_| STATUS_UNSUCCESSFUL)?,
+            length: u32::try_from(bytes.len()).map_err(|_| STATUS_UNSUCCESSFUL)?,
         };
         let mut reply = Reply {
             value: 0,
