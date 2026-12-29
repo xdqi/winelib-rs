@@ -1,0 +1,149 @@
+/* Generated PE32 dispatcher. Include after windows.h. */
+#include <stdint.h>
+#include <string.h>
+NTSYSAPI LONG NTAPI NtCallbackReturn(void *, ULONG, LONG);
+
+/* An opaque, non-recycled instance id crosses the boundary, never an HMODULE
+ * or FARPROC. Never hold the registry lock in the loader or during a call. */
+static const struct { const char *name; uint32_t optional; } wd_exports[] = {
+@EXPORTS@};
+struct wd_module {
+    struct wd_module *next;
+    HMODULE handle;
+    DWORD tid;
+    uint32_t id;
+    FARPROC symbols[@COUNT@];
+};
+struct wd_frame {
+    struct wd_frame *next;
+    struct wd_module *module;
+    LONG status;
+    uint32_t tag;
+};
+static SRWLOCK wd_lock = SRWLOCK_INIT;
+static uint32_t wd_last_id;
+static struct wd_module *wd_modules;
+static struct wd_frame *wd_frames;
+
+static uint64_t wd_open(const WCHAR *path, DWORD *error)
+{
+    struct wd_module *m = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*m));
+    uint32_t mask = 0;
+    if (!m) { *error = ERROR_NOT_ENOUGH_MEMORY; return 0; }
+    m->tid = GetCurrentThreadId();
+    m->handle = LoadLibraryW(path);
+    if (!m->handle) {
+        *error = GetLastError();
+        HeapFree(GetProcessHeap(), 0, m);
+        return 0;
+    }
+    for (unsigned i = 0; i < @COUNT@; ++i) {
+        m->symbols[i] = GetProcAddress(m->handle, wd_exports[i].name);
+        if (m->symbols[i]) { mask |= wd_exports[i].optional; continue; }
+        DWORD code = GetLastError();
+        if (wd_exports[i].optional && code == ERROR_PROC_NOT_FOUND) continue;
+        *error = code;
+        FreeLibrary(m->handle);
+        HeapFree(GetProcessHeap(), 0, m);
+        return (uint64_t)(i + 1) << 32;
+    }
+    AcquireSRWLockExclusive(&wd_lock);
+    if (wd_last_id == UINT32_MAX) {
+        ReleaseSRWLockExclusive(&wd_lock);
+        *error = ERROR_TOO_MANY_OPEN_FILES;
+        FreeLibrary(m->handle);
+        HeapFree(GetProcessHeap(), 0, m);
+        return 0;
+    }
+    m->id = ++wd_last_id;
+    m->next = wd_modules;
+    wd_modules = m;
+    ReleaseSRWLockExclusive(&wd_lock);
+    *error = 0;
+    return ((uint64_t)mask << 32) | m->id;
+}
+
+/* Register this invocation before calling foreign code. Each thread's first
+ * frame is the currently active one, including when the observer re-enters. */
+static struct wd_module *wd_enter(uint32_t id, struct wd_frame *frame)
+{
+    DWORD tid = GetCurrentThreadId();
+    AcquireSRWLockExclusive(&wd_lock);
+    struct wd_module **p = &wd_modules;
+    while (*p && ((*p)->id != id || (*p)->tid != tid)) p = &(*p)->next;
+    struct wd_module *m = *p;
+    if (m && frame) {
+        frame->next = wd_frames;
+        frame->module = m;
+        frame->status = 0;
+        wd_frames = frame;
+    } else if (m) {
+        for (struct wd_frame *f = wd_frames; f; f = f->next)
+            if (f->module == m) { m = NULL; break; }
+        if (m) *p = m->next;
+    }
+    ReleaseSRWLockExclusive(&wd_lock);
+    return m;
+}
+
+static void wd_leave(struct wd_frame *frame)
+{
+    AcquireSRWLockExclusive(&wd_lock);
+    struct wd_frame **p = &wd_frames;
+    while (*p != frame) p = &(*p)->next;
+    *p = frame->next;
+    ReleaseSRWLockExclusive(&wd_lock);
+}
+
+@CALLBACKS@
+static LONG WINAPI wd_dispatch(void *data, ULONG size)
+{
+    uint64_t words[@WORDS@];
+    struct { uint64_t value; DWORD last_error; uint32_t tag; } reply = {0};
+    struct wd_frame frame;
+    _Static_assert(sizeof(void *) == 4 && sizeof(reply) == 16, "PE32 DLL call ABI");
+    if (!data || size < 24) goto invalid;
+    memcpy(words, data, 24);
+    if ((uint32_t)words[1] != GetCurrentThreadId()) goto invalid;
+    reply.tag = (uint32_t)(words[1] >> 32);
+    if (reply.tag == @OPEN@) {
+        uint64_t n = words[2];
+        if (n < 2 || n > 32768 || size != 24 + ((n + 3) / 4) * 8) goto invalid;
+        WCHAR *path = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)n * sizeof(WCHAR));
+        if (!path) return NtCallbackReturn(NULL, 0, (LONG)0xc0000017);
+        memcpy(path, (const char *)data + 24, (size_t)n * sizeof(WCHAR));
+        unsigned i = 0;
+        while (i < n && path[i]) ++i;
+        if (i != n - 1) { HeapFree(GetProcessHeap(), 0, path); goto invalid; }
+        reply.value = wd_open(path, &reply.last_error);
+        HeapFree(GetProcessHeap(), 0, path);
+        goto done;
+    }
+    if (words[2] > UINT32_MAX || size > sizeof(words)) goto invalid;
+    if (reply.tag == @CLOSE@) {
+        if (size != 24) goto invalid;
+        struct wd_module *m = wd_enter((uint32_t)words[2], NULL);
+        if (!m) goto invalid;
+        BOOL ok = FreeLibrary(m->handle);
+        HeapFree(GetProcessHeap(), 0, m);
+        if (!ok) return NtCallbackReturn(NULL, 0, (LONG)0xc0000001);
+        goto done;
+    }
+    memcpy(words, data, size);
+    frame.tag = reply.tag;
+    struct wd_module *m = wd_enter((uint32_t)words[2], &frame);
+    if (!m) goto invalid;
+    switch (reply.tag) {
+@CASES@    default:
+        goto reject;
+    }
+    reply.last_error = GetLastError();
+    wd_leave(&frame);
+    if (frame.status) return NtCallbackReturn(NULL, 0, frame.status);
+done:
+    return NtCallbackReturn(&reply, sizeof(reply), 0);
+reject:
+    wd_leave(&frame);
+invalid:
+    return NtCallbackReturn(NULL, 0, (LONG)0xc000000d);
+}

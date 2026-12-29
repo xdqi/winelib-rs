@@ -33,21 +33,23 @@ pub struct Bindgen {
 impl Bindgen {
     /// Encode a shared Rust Windows ABI module as WinMD. A `no_std` build
     /// dependency can expose the very file it compiles as `include_str!(...)`.
-    /// Use `dynamic_library_name` for native calls or `guest32` for PE32 data.
+    /// Use `dynamic_library_name` for native or `wow64` calls, or `guest32`
+    /// alone for PE32 layouts.
     pub fn abi(&mut self, declarations: &str) -> &mut Self {
         self.abi = Some(declarations.to_owned());
         self
     }
 
-    /// Name the generated native API struct, not the DLL. The path is supplied
+    /// Name the generated API struct, not the DLL. The path is supplied
     /// to its unsafe `load` method on the Wine thread at run time.
     pub fn dynamic_library_name(&mut self, name: &str) -> &mut Self {
         self.dynamic = Some(name.to_owned());
         self
     }
 
-    /// Allow a selected export to be absent. Its method returns `Option<T>`
-    /// and a `has_<name>()` probe is generated. Other exports are required.
+    /// Allow a selected export to be absent and add a `has_<name>()` probe.
+    /// Returns `Option<T>` natively or `Result<Option<Wow64Result<T>>, i32>`
+    /// across WoW64. Other exports are required.
     pub fn optional(&mut self, name: &str) -> &mut Self {
         self.optional.insert(name.to_owned());
         self
@@ -62,6 +64,8 @@ impl Bindgen {
 
     /// Generate guest layouts, ELF64 call wrappers and a matching PE32 C dispatcher.
     /// Include the `.pe32.h` output in a MinGW bridge and link its `.pe32.libs`.
+    /// With `abi` and `dynamic_library_name` the PE32 side resolves the DLL
+    /// at run time and can forward scoped callbacks over the Unix call table.
     pub fn wow64(&mut self) -> &mut Self {
         self.wow64 = true;
         self
@@ -120,9 +124,6 @@ impl Bindgen {
             return Err("Win32 guest bindings require a Linux x86-64 consumer".into());
         }
         if let Some(source) = &self.abi {
-            if self.wow64 {
-                return Err("custom WoW64 calls are not supported; use guest32 for layouts".into());
-            }
             if self.guest32
                 && (self.dynamic.is_some() || !self.optional.is_empty() || !self.filters.is_empty())
             {
@@ -137,6 +138,19 @@ impl Bindgen {
                 &self.filters,
                 &self.optional,
             )?;
+            if self.wow64 {
+                let (code, pe) = contract.wow64(
+                    self.dynamic.as_deref().unwrap(),
+                    &self.optional,
+                    &metadata.bytes,
+                )?;
+                let mut changed = write_changed(&output.with_extension("winmd"), &metadata.bytes)?;
+                changed |= write_changed(&output.with_extension("pe32.h"), &pe.header)?;
+                changed |= write_changed(&output.with_extension("pe32.libs"), &pe.libraries)?;
+                changed |= write_changed(&output.with_extension("imports.txt"), "")?;
+                changed |= write_changed(&output, &code)?;
+                return Ok(changed);
+            }
             let (code, libraries) = if let Some(name) = &self.dynamic {
                 let code = contract.native(target, name, &self.optional)?;
                 let (_, raw) = windows_bindgen::builder()
@@ -271,6 +285,6 @@ mod tests {
             .try_write()
             .unwrap_err()
             .to_string()
-            .contains("custom WoW64"));
+            .contains("typo"));
     }
 }

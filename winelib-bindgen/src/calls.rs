@@ -10,14 +10,17 @@ pub(super) struct Pe {
 }
 
 #[derive(Clone, Copy)]
-enum Slot {
+pub(crate) enum Slot {
     Integer(&'static str),
     Pointer,
 }
 
 // Resolve the original aliases, not the guest layout aliases: WNDPROC and
 // DWORD have the same storage size but only one is an integer parameter.
-fn slot<'a>(mut ty: &'a Type, aliases: &'a BTreeMap<String, Type>) -> Result<Slot, String> {
+pub(crate) fn slot<'a>(
+    mut ty: &'a Type,
+    aliases: &'a BTreeMap<String, Type>,
+) -> Result<Slot, String> {
     for _ in 0..=aliases.len() {
         match ty {
             Type::Ptr(_) => return Ok(Slot::Pointer),
@@ -56,10 +59,14 @@ impl Slot {
 
 // A stable dispatch key, not an authentication mechanism. Adding an unrelated
 // filter must not renumber the functions in an already generated client.
-fn tag(signature: &str) -> u32 {
-    signature.bytes().fold(0x811c9dc5, |hash, byte| {
-        (hash ^ u32::from(byte)).wrapping_mul(0x01000193)
-    })
+pub(crate) fn tag(signature: impl AsRef<[u8]>) -> u32 {
+    signature
+        .as_ref()
+        .iter()
+        .copied()
+        .fold(0x811c9dc5, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(0x01000193)
+        })
 }
 
 struct Method {
@@ -145,7 +152,7 @@ fn method(import: Import, aliases: &BTreeMap<String, Type>) -> Result<Method, St
         }
     };
     let signature = encodings.join(",");
-    let tag = tag(&format!(
+    let tag = tag(format!(
         "wow64-v1:{name}:{lib}!{export}({signature})->{encoding}"
     ));
     let size = 8 * (2 + inputs.len());
@@ -190,6 +197,22 @@ pub(super) fn generate(guest: &mut guest::Guest, requested: &BTreeSet<&str>) -> 
     if methods.is_empty() {
         return Err("wow64 requires at least one Win32 function".into());
     }
+    let host = transport(methods);
+    guest.code.push_str(&prettyplease::unparse(&host));
+    let header = include_str!("dispatch.h.in")
+        .replace("@WORDS@", &words.to_string())
+        .replace("@CASES@", &cases);
+    let mut flags = String::new();
+    for lib in libraries {
+        writeln!(flags, "-l{lib}").unwrap();
+    }
+    Ok(Pe {
+        header,
+        libraries: flags,
+    })
+}
+
+pub(crate) fn transport(methods: Vec<ImplItemFn>) -> syn::File {
     let host: syn::File = parse_quote! {
         /// Reply copied out of the PE32 callback stack by the synchronous transport.
         #[repr(C)]
@@ -204,7 +227,7 @@ pub(super) fn generate(guest: &mut guest::Guest, requested: &BTreeSet<&str>) -> 
             pub value: T,
             pub last_error: u32,
         }
-        /// The callback is the PE32 address of winelib_wow64_dispatch.
+        /// The callback is the PE32 address of the matching generated dispatcher.
         pub struct Wow64<F> {
             callback: u64,
             windows_tid: u32,
@@ -219,9 +242,13 @@ pub(super) fn generate(guest: &mut guest::Guest, requested: &BTreeSet<&str>) -> 
 
             // Wine consumes the first word as dispatch_callback_params.callback.
             fn __winelib_invoke<const N: usize>(&self, tag: u32, mut words: [u64; N]) -> Result<Wow64Reply, i32> {
+                self.__winelib_exchange(tag, &mut words)
+            }
+
+            fn __winelib_exchange(&self, tag: u32, words: &mut [u64]) -> Result<Wow64Reply, i32> {
                 words[0] = self.callback;
                 words[1] = (u64::from(tag) << 32) | u64::from(self.windows_tid);
-                let reply = (self.invoke)(&words)?;
+                let reply = (self.invoke)(words)?;
                 if reply.tag != tag {
                     return Err(0xc000000d_u32 as i32);
                 }
@@ -230,16 +257,5 @@ pub(super) fn generate(guest: &mut guest::Guest, requested: &BTreeSet<&str>) -> 
             #(#methods)*
         }
     };
-    guest.code.push_str(&prettyplease::unparse(&host));
-    let header = include_str!("dispatch.h.in")
-        .replace("@WORDS@", &words.to_string())
-        .replace("@CASES@", &cases);
-    let mut flags = String::new();
-    for lib in libraries {
-        writeln!(flags, "-l{lib}").unwrap();
-    }
-    Ok(Pe {
-        header,
-        libraries: flags,
-    })
+    host
 }

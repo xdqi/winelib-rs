@@ -18,6 +18,8 @@ pub fn run(windows: &Startup, tid: i32) -> Result<i32, i32> {
     }
     lowmem::with_arena(CAPACITY, |arena| {
         super::calls::check(windows, arena)?;
+        #[cfg(dll)]
+        super::dll::check(windows, arena, tid)?;
         #[cfg(mixed)]
         let native = super::mixed::initialize(windows)?;
         // Keep both neighbors live while repeatedly recycling an interior block.

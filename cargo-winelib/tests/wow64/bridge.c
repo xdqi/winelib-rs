@@ -11,7 +11,14 @@ extern LONG WINAPI __wine_init_unix_call(void);
 extern uint64_t __wine_unixlib_handle;
 extern LONG (WINAPI *__wine_unix_call_dispatcher)(uint64_t, unsigned int, void *);
 
-enum { START, NESTED };
+enum { START, NESTED, DLL_CALLBACK };
+#ifdef CUSTOM_DLL
+#include "wow64.pe32.h"
+static LONG winelib_Sample_callback(void *packet)
+{
+    return __wine_unix_call_dispatcher(__wine_unixlib_handle, DLL_CALLBACK, packet);
+}
+#endif
 struct startup {
     uint64_t callback;
     uint64_t api_callback;
@@ -19,6 +26,8 @@ struct startup {
     int32_t exit_code;
 #ifdef MIXED
     uint64_t native_callback;
+#elif defined(CUSTOM_DLL)
+    uint64_t dll_callback;
 #endif
 };
 struct packet {
@@ -40,6 +49,9 @@ _Static_assert(sizeof(void *) == 4, "requires PE32");
 #ifdef MIXED
 _Static_assert(sizeof(struct startup) == 32 && offsetof(struct startup, native_callback) == 24,
                "mixed startup layout");
+#elif defined(CUSTOM_DLL)
+_Static_assert(sizeof(struct startup) == 32 && offsetof(struct startup, dll_callback) == 24,
+               "custom DLL startup layout");
 #else
 _Static_assert(sizeof(struct startup) == 24, "startup layout");
 #endif
@@ -111,6 +123,8 @@ __declspec(dllexport) int start_rust(void)
         (uintptr_t)dispatch, (uintptr_t)winelib_wow64_dispatch, GetCurrentThreadId(), 1,
 #ifdef MIXED
         native_callback,
+#elif defined(CUSTOM_DLL)
+        (uintptr_t)winelib_Sample_dispatch,
 #endif
     };
     status = __wine_unix_call_dispatcher(__wine_unixlib_handle, START, &startup);

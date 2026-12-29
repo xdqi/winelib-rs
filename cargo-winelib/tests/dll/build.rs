@@ -20,6 +20,20 @@ fn main() {
         .filter("scale_v2")
         .output(out.join("strict.rs"))
         .write();
+    if env::var("TARGET").unwrap() == "x86_64-unknown-linux-gnu" {
+        winelib_bindgen::builder()
+            .abi(sample_abi::ABI)
+            .wow64()
+            .dynamic_library_name("Sample")
+            .optional("scale_v1")
+            .optional("scale_v2")
+            .output(out.join("wow64.rs"))
+            .write();
+        assert_eq!(
+            std::fs::read(out.join("bindings.winmd")).unwrap(),
+            std::fs::read(out.join("wow64.winmd")).unwrap(),
+        );
+    }
     // Loading policy belongs to the consumer, not to the Windows ABI.
     assert_eq!(
         std::fs::read(out.join("bindings.winmd")).unwrap(),

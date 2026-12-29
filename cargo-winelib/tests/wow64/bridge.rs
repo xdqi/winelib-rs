@@ -13,6 +13,8 @@ compile_error!("requires Linux x86-64");
 mod app;
 mod arena;
 mod calls;
+#[cfg(dll)]
+mod dll;
 mod lowmem;
 #[cfg(mixed)]
 mod mixed;
@@ -40,6 +42,8 @@ struct Startup {
     exit_code: i32,
     #[cfg(mixed)]
     native_callback: u64,
+    #[cfg(dll)]
+    dll_callback: u64,
 }
 
 #[repr(C)]
@@ -67,7 +71,7 @@ struct Reply {
 
 const _: () = {
     assert!(size_of::<guest::Wow64Reply>() == 16);
-    assert!(size_of::<Startup>() == if cfg!(mixed) { 32 } else { 24 });
+    assert!(size_of::<Startup>() == if cfg!(any(mixed, dll)) { 32 } else { 24 });
     assert!(size_of::<Call>() == 16 && size_of::<Reply>() == 8);
     assert!(std::mem::offset_of!(Call, packet) == 8);
     assert!(size_of::<Packet>() == 20 && std::mem::align_of::<Packet>() == 4);
@@ -95,7 +99,12 @@ unsafe extern "C" {
 type Entry = unsafe extern "C" fn(*mut c_void) -> i32;
 
 #[no_mangle]
-pub static __wine_unix_call_wow64_funcs: [Entry; 2] = [start, nested];
+pub static __wine_unix_call_wow64_funcs: [Entry; 2 + cfg!(dll) as usize] = [
+    start,
+    nested,
+    #[cfg(dll)]
+    dll::callback,
+];
 
 unsafe extern "C" fn start(args: *mut c_void) -> i32 {
     let args = args.cast::<Startup>();

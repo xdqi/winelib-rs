@@ -1,6 +1,7 @@
 //! A deliberately small, target-independent subset of Rust, not a Rust resolver.
 mod metadata;
 mod projection;
+mod wow64;
 use crate::{guest, layout, render, valid_name, Abi, Target};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{
@@ -179,12 +180,7 @@ impl Contract {
         Ok(guest.code)
     }
 
-    pub(super) fn native(
-        mut self,
-        target: Target,
-        name: &str,
-        optional: &BTreeSet<String>,
-    ) -> Result<String, String> {
+    fn api_name(&self, name: &str) -> Result<Ident, String> {
         let api = ident(name)?;
         if !valid_name(name)
             || name == "LoadError"
@@ -199,6 +195,16 @@ impl Contract {
         if self.exports.is_empty() {
             return Err("expected at least one ABI export".into());
         }
+        Ok(api)
+    }
+
+    pub(super) fn native(
+        mut self,
+        target: Target,
+        name: &str,
+        optional: &BTreeSet<String>,
+    ) -> Result<String, String> {
+        let api = self.api_name(name)?;
         let mut abi = Abi {
             target,
             ..Default::default()

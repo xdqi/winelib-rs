@@ -1,0 +1,44 @@
+// A stack-borrowed closure is reachable only during one synchronous call on
+// this thread. Nested calls temporarily replace, then restore, the outer frame.
+mod __winelib_scope {
+    use std::cell::Cell;
+    use core::ffi::c_void;
+    type Handler<'a> = dyn Fn(u32, &[u64]) -> Result<u64, i32> + 'a;
+    struct Frame<'a>(&'a Handler<'a>);
+    std::thread_local! {
+        static CURRENT: Cell<*const ()> = const { Cell::new(core::ptr::null()) };
+    }
+    struct Restore(*const ());
+    impl Drop for Restore {
+        fn drop(&mut self) { CURRENT.set(self.0); }
+    }
+    pub(super) fn with<T>(handler: &Handler<'_>, call: impl FnOnce() -> T) -> T {
+        let frame = Frame(handler);
+        let _restore = Restore(CURRENT.replace((&raw const frame).cast()));
+        call()
+    }
+
+    /// Run on the resumed Rust stack inside the matching PE32 Unix-call entry.
+    /// # Safety
+    /// `data` must point to the live read/write packet from the matching generated
+    /// trampoline. Do not unwind or allow the DLL to retain a callback.
+    pub unsafe fn dispatch_callback(data: *mut c_void) -> i32 {
+        const INVALID: i32 = 0xc000000d_u32 as i32;
+        let frame = CURRENT.get();
+        if frame.is_null() || data.is_null() { return INVALID; }
+        let words = data.cast::<u64>();
+        let header = unsafe { words.read_unaligned() };
+        let n = header as u32 as usize;
+        let mut args = [0u64; @MAX_ARGS@];
+        if n > args.len() { return INVALID; }
+        for (i, word) in args[..n].iter_mut().enumerate() {
+            *word = unsafe { words.add(2 + i).read_unaligned() };
+        }
+        let frame = unsafe { &*frame.cast::<Frame<'_>>() };
+        match (frame.0)((header >> 32) as u32, &args[..n]) {
+            Ok(value) => { unsafe { words.add(1).write_unaligned(value) }; 0 }
+            Err(status) => status,
+        }
+    }
+}
+pub use self::__winelib_scope::dispatch_callback;

@@ -2,13 +2,17 @@
 # Build a PE32 test and a paired Wine builtin DLL / ELF64 Unix library.
 set -euo pipefail
 mixed=false
+dll=false
 rustflags=()
 if [[ $# == 1 && $1 == --mixed ]]; then
     mixed=true
     wine_src=$(realpath "${WINE_SOURCE:?Set WINE_SOURCE to a trusted Wine 12.0-rc3 source tree}")
     rustflags+=(--cfg mixed)
+elif [[ $# == 1 && $1 == --dll ]]; then
+    dll=true
+    rustflags+=(--cfg dll)
 elif (( $# )); then
-    echo 'Usage: run.sh [--mixed]' >&2
+    echo 'Usage: run.sh [--mixed|--dll]' >&2
     exit 2
 fi
 cd "$(dirname "$0")"
@@ -28,15 +32,35 @@ pe=$app/i386-windows
 unix=$app/x86_64-unix
 mkdir -p "$pe" "$unix"
 
+extra=()
+if $dll; then
+    # Generate both contracts from the same Cargo build dependency. No DLL
+    # import library is supplied when linking the bridge.
+    cargo build --frozen --manifest-path ../dll/Cargo.toml --target-dir "$build/cargo" \
+        --release --target i686-pc-windows-gnu -p sample-provider
+    cp "$build/cargo/i686-pc-windows-gnu/release/sample_provider.dll" "$pe/"
+    cargo check --frozen --manifest-path ../dll/Cargo.toml --target-dir "$build/cargo" \
+        --target x86_64-unknown-linux-gnu --lib
+    dirs=("$build/cargo/x86_64-unknown-linux-gnu/debug/build/"dll-check-*/out)
+    [[ ${#dirs[@]} == 1 && -s ${dirs[0]}/wow64.pe32.h ]]
+    cp "${dirs[0]}"/wow64.{rs,pe32.h,pe32.libs} "$build/"
+    export WINELIB_DLL_BINDINGS="$build/wow64.rs"
+    extra+=(GetModuleHandleW)
+fi
 cargo run --quiet --frozen -p winelib-bindgen -- --wow64 --out "$build/guest.rs" \
     BLOB MulDiv FileTimeToSystemTime SystemTimeToFileTime GetCurrentThreadId \
     GetCurrentProcess GetCurrentProcessId GetProcessId VerSetConditionMask \
-    SetLastError MultiByteToWideChar
+    SetLastError MultiByteToWideChar "${extra[@]}"
 mapfile -t pe_libs < "$build/guest.pe32.libs"
 export WINELIB_GUEST_LAYOUTS="$build/guest.rs"
 
 cc=(i686-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror)
 if $mixed; then cc+=(-DMIXED); fi
+if $dll; then
+    cc+=(-DCUSTOM_DLL)
+    mapfile -t dll_libs < "$build/wow64.pe32.libs"
+    pe_libs+=("${dll_libs[@]}")
+fi
 "${cc[@]}" -I"$build" -shared bridge.c "$libdir/i386-windows/libwinecrt0.a" -lntdll "${pe_libs[@]}" \
     -Wl,--out-implib,"$build/bridge.a" -o "$pe/winelib_bridge.dll"
 "$builder" --builtin "$pe/winelib_bridge.dll"
@@ -63,6 +87,12 @@ probe() {
     grep -Fxq 'WowBox: 64 FileTimeToSystemTime outputs verified' "$log"
     grep -Fxq 'WoW64 buffer: MEM_FREE verified' "$log"
     grep -Fxq 'clean-exit' "$log"
+    if $dll; then
+        grep -Fxq 'WoW64 DLL: 64 nested callbacks, dynamic exports and unload verified' "$log"
+        if [[ $1 == laa ]]; then
+            grep -Eq '^WoW64 DLL: row=0x[89a-f][0-9a-f]{7}$' "$log"
+        fi
+    fi
     if $mixed; then
         grep -Eq '^WoW64 mixed: Wine .+, plan=(Legacy|SplitUi|Integrated), ACP=[1-9][0-9]*$' "$log"
         grep -Fxq 'WoW64 mixed: rc=0 init=1 loads=2 calls=64,64' "$log"

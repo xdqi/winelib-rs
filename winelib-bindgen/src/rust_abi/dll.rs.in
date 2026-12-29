@@ -1,0 +1,64 @@
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoadError {
+    InvalidPath,
+    Transport(i32),
+    Module(u32),
+    MissingExport { name: &'static str, code: u32 },
+}
+
+pub struct @API@<'a, F: Fn(&[u64]) -> Result<Wow64Reply, i32>> {
+    wine: &'a Wow64<F>,
+    module: u32,
+    // A required-only contract has no presence probes.
+    #[allow(dead_code)]
+    available: u32,
+    thread: ::core::marker::PhantomData<*mut ()>,
+}
+
+#[allow(non_snake_case, clippy::too_many_arguments, clippy::type_complexity)]
+impl<'a, F: Fn(&[u64]) -> Result<Wow64Reply, i32>> @API@<'a, F> {
+    /// Load a matching PE32 DLL and resolve the selected exports on this Wine thread.
+    /// # Safety
+    /// The path, dependency search path, DLL and synchronous transport must be trusted.
+    /// Use matching generated halves. No asynchronous work or borrows may outlive the DLL.
+    pub unsafe fn load(wine: &'a Wow64<F>, path: &str) -> Result<Self, LoadError> {
+        if path.is_empty() || path.contains('\0') || path.len() > 3 * 32767 {
+            return Err(LoadError::InvalidPath);
+        }
+        let len = path.encode_utf16().count() + 1;
+        if len > 32768 { return Err(LoadError::InvalidPath); }
+        // Wine copies this self-contained little-endian path into the guest stack.
+        let mut words = vec![0u64; 3 + len.div_ceil(4)];
+        words[2] = len as u64;
+        for (i, unit) in path.encode_utf16().enumerate() {
+            words[3 + i / 4] |= u64::from(unit) << (16 * (i % 4));
+        }
+        let reply = wine.__winelib_exchange(@OPEN@, &mut words).map_err(LoadError::Transport)?;
+        let module = reply.value as u32;
+        let high = (reply.value >> 32) as u32;
+        if module == 0 {
+            if high == 0 { return Err(LoadError::Module(reply.last_error)); }
+            let exports = [@NAMES@];
+            let name = *exports.get((high - 1) as usize).ok_or(LoadError::Transport(0xc000000d_u32 as i32))?;
+            return Err(LoadError::MissingExport { name, code: reply.last_error });
+        }
+        Ok(Self { wine, module, available: high, thread: ::core::marker::PhantomData })
+    }
+
+    fn __release(&mut self) -> Result<(), i32> {
+        let id = ::core::mem::take(&mut self.module);
+        if id != 0 {
+            self.wine.__winelib_invoke(@CLOSE@, [0, 0, u64::from(id)])?;
+        }
+        Ok(())
+    }
+
+    /// Release exactly once and report transport or unload failure. Drop is best-effort.
+    pub fn close(mut self) -> Result<(), i32> { self.__release() }
+
+    @METHODS@
+}
+
+impl<F: Fn(&[u64]) -> Result<Wow64Reply, i32>> Drop for @API@<'_, F> {
+    fn drop(&mut self) { let _ = self.__release(); }
+}
