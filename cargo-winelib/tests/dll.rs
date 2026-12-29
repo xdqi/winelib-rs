@@ -38,11 +38,14 @@ fn run(arch: &str, windows: &str, bits: usize) {
     }
     app.push("release/dll_check/app");
     fs::create_dir_all(&app).unwrap();
-    fs::copy(
-        target.join(windows).join("release/sample_provider.dll"),
-        app.join("sample_provider.dll"),
-    )
-    .unwrap();
+    // Independent module identities so a resident success cannot mask a failed load.
+    for name in ["sample_provider.dll", "sample_strict.dll"] {
+        fs::copy(
+            target.join(windows).join("release/sample_provider.dll"),
+            app.join(name),
+        )
+        .unwrap();
+    }
     let result = Command::new(env!("CARGO_BIN_EXE_cargo-winelib"))
         .args([
             "run",

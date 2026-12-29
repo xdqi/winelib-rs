@@ -57,7 +57,7 @@ impl<T> Ptr32<T> {
         Self::from_range(slice.as_mut_ptr(), size)
     }
 
-    fn from_range(pointer: *mut T, bytes: usize) -> Result<Self> {
+    pub(super) fn from_range(pointer: *mut T, bytes: usize) -> Result<Self> {
         let address = pointer.expose_provenance();
         let offset = bytes.checked_sub(1).ok_or(Error::InvalidLayout)?;
         let last = address.checked_add(offset).ok_or(Error::InvalidPointer)?;

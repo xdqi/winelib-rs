@@ -1,6 +1,12 @@
 //! Only Rust is needed on the application side. Add the sample provider with
 //! `--dll` to exercise a scoped PE32 callback and a nested call on this thread.
-use winelib::{Ptr32, Wow64, WowBox};
+use winelib::{Ptr32, Wow64};
+
+impl From<(Ptr32<u8>, u32)> for sample::Text {
+    fn from((data, len): (Ptr32<u8>, u32)) -> Self {
+        Self { data, len }
+    }
+}
 
 struct Host<'a> {
     windows: windows::Binding<'a>,
@@ -35,18 +41,12 @@ fn main(wine: &Wow64) -> winelib::Result<()> {
     let Host { windows, dll } = load_sample(wine)?;
     assert!(!dll.has_scale_v2());
     wine.with_arena(65536, |arena| {
-        let mut text = WowBox::new_in(*b"abc", arena)?;
-        let mut row = WowBox::new_in(
-            sample::Row {
-                tag: 9,
-                score: 1.5,
-                name: sample::Text {
-                    data: Ptr32::try_from_slice(&mut text[..])?,
-                    len: 3,
-                },
-            },
-            arena,
-        )?;
+        let text = arena.str("abc")?;
+        let mut row = arena.alloc(sample::Row {
+            tag: 9,
+            score: 1.5,
+            name: text.view(),
+        })?;
         let ptr = row.as_mut_ptr32();
         println!("WoW64 row={:#x}", ptr.addr());
         // SAFETY: the DLL borrows the row, its text and both observers only

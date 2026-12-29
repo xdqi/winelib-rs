@@ -12,6 +12,7 @@ mod arena;
 mod guest;
 mod lowmem;
 mod reply;
+mod sequence;
 mod stack;
 mod transport;
 mod typed;
@@ -21,6 +22,7 @@ pub use arena::{Arena, Block};
 pub use guest::Ptr32;
 #[doc(hidden)]
 pub use reply::Wow64Reply as Reply;
+pub use sequence::WowSlice;
 use stack::STATUS_UNSUCCESSFUL;
 use std::{ffi::c_void, fmt::Debug, marker::PhantomData};
 pub use typed::WowBox;

@@ -11,6 +11,7 @@ static const struct { const char *name; uint32_t optional; } wd_exports[] = {
 struct wd_module {
     struct wd_module *next;
     HMODULE handle;
+    BOOL resident;
     DWORD tid;
     uint32_t id;
     FARPROC symbols[@COUNT@];
@@ -26,12 +27,23 @@ static uint32_t wd_last_id;
 static struct wd_module *wd_modules;
 static struct wd_frame *wd_frames;
 
-static uint64_t wd_open(const WCHAR *path, DWORD *error)
+/* Retire the binding even if the DLL must stay loaded. Preserve the primary
+ * lookup/registration error on rollback; only explicit close reports unload. */
+static BOOL wd_dispose(struct wd_module *m, DWORD *error)
+{
+    BOOL ok = m->resident || FreeLibrary(m->handle);
+    if (!ok && error) *error = GetLastError();
+    HeapFree(GetProcessHeap(), 0, m);
+    return ok;
+}
+
+static uint64_t wd_open(const WCHAR *path, BOOL resident, DWORD *error)
 {
     struct wd_module *m = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*m));
     uint32_t mask = 0;
     if (!m) { *error = ERROR_NOT_ENOUGH_MEMORY; return 0; }
     m->tid = GetCurrentThreadId();
+    m->resident = resident;
     m->handle = LoadLibraryW(path);
     if (!m->handle) {
         *error = GetLastError();
@@ -44,16 +56,14 @@ static uint64_t wd_open(const WCHAR *path, DWORD *error)
         DWORD code = GetLastError();
         if (wd_exports[i].optional && code == ERROR_PROC_NOT_FOUND) continue;
         *error = code;
-        FreeLibrary(m->handle);
-        HeapFree(GetProcessHeap(), 0, m);
+        wd_dispose(m, NULL);
         return (uint64_t)(i + 1) << 32;
     }
     AcquireSRWLockExclusive(&wd_lock);
     if (wd_last_id == UINT32_MAX) {
         ReleaseSRWLockExclusive(&wd_lock);
         *error = ERROR_TOO_MANY_OPEN_FILES;
-        FreeLibrary(m->handle);
-        HeapFree(GetProcessHeap(), 0, m);
+        wd_dispose(m, NULL);
         return 0;
     }
     m->id = ++wd_last_id;
@@ -109,7 +119,7 @@ static LONG WINAPI wd_dispatch(void *data, ULONG size)
         return winelib_reject(reply.tag, WINELIB_WRONG_THREAD);
     if (size < 24) goto invalid;
     memcpy(words + 2, (const char *)data + 16, 8);
-    if (reply.tag == @OPEN@) {
+    if (reply.tag == @OPEN@ || reply.tag == @RESIDENT@) {
         uint64_t n = words[2];
         if (n < 2 || n > 32768 || size != 24 + ((n + 3) / 4) * 8) goto invalid;
         WCHAR *path = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)n * sizeof(WCHAR));
@@ -118,7 +128,7 @@ static LONG WINAPI wd_dispatch(void *data, ULONG size)
         unsigned i = 0;
         while (i < n && path[i]) ++i;
         if (i != n - 1) { HeapFree(GetProcessHeap(), 0, path); goto invalid; }
-        reply.value = wd_open(path, &reply.last_error);
+        reply.value = wd_open(path, reply.tag == @RESIDENT@, &reply.last_error);
         HeapFree(GetProcessHeap(), 0, path);
         goto done;
     }
@@ -127,9 +137,7 @@ static LONG WINAPI wd_dispatch(void *data, ULONG size)
         if (size != 24) goto invalid;
         struct wd_module *m = wd_enter((uint32_t)words[2], NULL);
         if (!m) goto invalid;
-        reply.value = FreeLibrary(m->handle) != 0;
-        if (!reply.value) reply.last_error = GetLastError();
-        HeapFree(GetProcessHeap(), 0, m);
+        reply.value = wd_dispose(m, &reply.last_error);
         goto done;
     }
     memcpy(words, data, size);

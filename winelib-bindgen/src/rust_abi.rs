@@ -180,6 +180,15 @@ impl Contract {
         Ok(guest.code)
     }
 
+    // An implementation detail must not reserve a symbol in the DLL contract.
+    fn load_helper(&self) -> String {
+        let mut name = String::from("__load");
+        while self.exports.contains_key(&name) {
+            name.push('_');
+        }
+        name
+    }
+
     fn api_name(&self, name: &str) -> Result<Ident, String> {
         let api = ident(name)?;
         if !valid_name(name)
@@ -205,6 +214,7 @@ impl Contract {
         optional: &BTreeSet<String>,
     ) -> Result<String, String> {
         let api = self.api_name(name)?;
+        let load_helper = ident(&self.load_helper())?;
         let mut abi = Abi {
             target,
             ..Default::default()
@@ -235,7 +245,7 @@ impl Contract {
             let id = ident(symbol)?;
             let is_optional = optional.contains(symbol);
             let probe = ident(&format!("has_{symbol}"))?;
-            if symbol == "load"
+            if matches!(symbol.as_str(), "load" | "load_resident")
                 || symbol == "__module"
                 || (is_optional && self.exports.contains_key(&probe.to_string()))
             {
@@ -251,7 +261,7 @@ impl Contract {
                     Err(winelib_error::Error::MissingExport { code: winelib_error::Win32Error(127), .. }) => None,
                     Err(e) => return Err(e),
                 }));
-                methods.push(parse_quote!(pub fn #probe(&self) -> bool { self.#id.is_some() }));
+                methods.push(parse_quote!(pub fn #probe(&self) -> ::core::primitive::bool { self.#id.is_some() }));
             } else {
                 fields.push(parse_quote!(#id: #alias));
                 init.push(parse_quote!(#id: unsafe { ::core::mem::transmute::<*const (), #alias>(#lookup?) }));
@@ -273,7 +283,18 @@ impl Contract {
                     /// Windows ABI. All outstanding work, callbacks and references into the
                     /// module must end before dropping this object, which calls FreeLibrary.
                     pub unsafe fn load(path: &str) -> winelib_error::Result<Self> {
-                        let module = unsafe { __winelib_loader::Module::open(path)? };
+                        unsafe { Self::#load_helper(path, false) }
+                    }
+                    /// Retain the module reference from LoadLibraryW until process exit,
+                    /// even if export lookup fails. Drop releases only the binding.
+                    /// # Safety
+                    /// Use a trusted path and matching ABI as for `load`. Residency
+                    /// does not extend the lifetime of Rust data or callbacks.
+                    pub unsafe fn load_resident(path: &str) -> winelib_error::Result<Self> {
+                        unsafe { Self::#load_helper(path, true) }
+                    }
+                    unsafe fn #load_helper(path: &str, resident: ::core::primitive::bool) -> winelib_error::Result<Self> {
+                        let module = unsafe { __winelib_loader::Module::open(path, resident)? };
                         Ok(Self { #(#init,)* __module: module })
                     }
                     #(#methods)*

@@ -22,6 +22,63 @@ fn compile(dir: &Path, body: &str) {
 }
 
 #[test]
+fn native_load_policy_cannot_be_shadowed_by_the_api_name() {
+    let dir = env::temp_dir().join(format!("winelib-bool-api-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    builder()
+        .target(Target::X86_64)
+        .standalone()
+        .abi(SAMPLE)
+        .dynamic_library_name("bool")
+        .filter("scale_v1")
+        .output(dir.join("api.rs"))
+        .write();
+    compile(
+        &dir,
+        r#"
+        #![allow(non_camel_case_types)]
+        include!("api.rs");
+        const _: unsafe fn(&str) -> winelib_error::Result<bool> = bool::load_resident;
+    "#,
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn private_load_helpers_do_not_reserve_export_names() {
+    let dir = env::temp_dir().join(format!("winelib-load-exports-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let contract = r#"
+        pub type Init = unsafe extern "system" fn();
+        pub mod exports {
+            pub use super::Init as __load;
+            pub use super::Init as __load_;
+        }
+    "#;
+    let mut bindings = builder();
+    bindings
+        .target(Target::X86_64)
+        .standalone()
+        .abi(contract)
+        .dynamic_library_name("Library")
+        .output(dir.join("native.rs"))
+        .write();
+    bindings.wow64().output(dir.join("guest.rs")).write();
+    compile(
+        &dir,
+        r#"
+        pub mod native { include!("native.rs"); }
+        pub mod guest { include!("guest.rs"); }
+        pub unsafe fn check(n: &native::Library, g: &guest::Library<'_, impl Fn(&[u64]) -> Result<guest::Wow64Reply, i32>>) {
+            n.__load(); n.__load_();
+            g.__load().unwrap(); g.__load_().unwrap();
+        }
+    "#,
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn one_source_selects_the_windows_abi_not_the_build_host() {
     let dir = env::temp_dir().join(format!("winelib-rust-abi-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -77,6 +134,7 @@ fn one_source_selects_the_windows_abi_not_the_build_host() {
         &dir,
         r#"
         include!("api.rs");
+        const _: unsafe fn(&str) -> winelib_error::Result<Library> = Library::load_resident;
         const _: unsafe fn(&Library, u64, u32) -> Option<i64> = Library::scale_v2;
         const _: unsafe fn(&Library, *const Row, Option<Observe>, *mut core::ffi::c_void) -> i32 = Library::visit_v1;
         const _: () = assert!(core::mem::size_of::<Row>() == 32);

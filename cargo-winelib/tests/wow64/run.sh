@@ -58,6 +58,8 @@ cc=(i686-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror)
 if $mixed; then cc+=(-DMIXED); fi
 if $dll; then
     cc+=(-DCUSTOM_DLL)
+    # A separate, loadable module without the required visit_v1 export.
+    "${cc[@]}" -shared -x c - -o "$pe/missing.dll" <<< 'int unrelated(void) { return 0; }'
     mapfile -t dll_libs < "$build/wow64.pe32.libs"
     pe_libs+=("${dll_libs[@]}")
 fi
@@ -89,6 +91,7 @@ probe() {
     grep -Fxq 'clean-exit' "$log"
     if $dll; then
         grep -Fxq 'WoW64 DLL: rejected, returned and unknown distinguished for 0xc000000d' "$log"
+        grep -Fxq 'WoW64 DLL: resident close, stale ID and partial load verified' "$log"
         grep -Fxq 'WoW64 DLL: 64 nested callbacks, dynamic exports and unload verified' "$log"
         if [[ $1 == laa ]]; then
             grep -Eq '^WoW64 DLL: row=0x[89a-f][0-9a-f]{7}$' "$log"

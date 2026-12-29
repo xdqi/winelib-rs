@@ -338,14 +338,17 @@ impl Contract {
             max_callback: 0,
         };
         let open = pair.tag("open")?;
+        let resident = pair.tag("open_resident")?;
         let close = pair.tag("close")?;
         let mut methods = Vec::<syn::ImplItemFn>::new();
         let mut names = String::new();
         let mut exports = String::new();
         for (index, (symbol, alias)) in self.exports.iter().enumerate() {
             let probe = format!("has_{symbol}");
-            if matches!(symbol.as_str(), "load" | "close" | "__release")
-                || (optional.contains(symbol) && self.exports.contains_key(&probe))
+            if matches!(
+                symbol.as_str(),
+                "load" | "load_resident" | "close" | "__release"
+            ) || (optional.contains(symbol) && self.exports.contains_key(&probe))
             {
                 return Err(format!("export {symbol} conflicts with a generated method"));
             }
@@ -353,7 +356,7 @@ impl Contract {
                 let mask = 1u32 << bit;
                 let probe = ident(&probe)?;
                 methods.push(
-                    parse_quote!(pub fn #probe(&self) -> bool { self.available & #mask != 0 }),
+                    parse_quote!(pub fn #probe(&self) -> ::core::primitive::bool { self.available & #mask != 0 }),
                 );
                 mask
             } else {
@@ -371,6 +374,7 @@ impl Contract {
         }
         let mut callbacks = String::new();
         let count = self.exports.len();
+        let load_helper = self.load_helper();
         let mut code = self.guest()?;
         code.push_str(&prettyplease::unparse(&calls::transport(vec![], app_slot)));
         if !pair.callbacks.is_empty() {
@@ -403,7 +407,9 @@ impl Contract {
         };
         let host = host
             .replace("@API@", name)
+            .replace("@LOAD_HELPER@", &load_helper)
             .replace("@OPEN@", &open.to_string())
+            .replace("@RESIDENT@", &resident.to_string())
             .replace("@CLOSE@", &close.to_string())
             .replace("@NAMES@", &names)
             .replace("@METHODS@", &prettyplease::unparse(&methods));
@@ -413,6 +419,7 @@ impl Contract {
         let header = include_str!("dll.h.in")
             .replace("@REPLY@", include_str!("../reply.h.in"))
             .replace("@OPEN@", &format!("{open}u"))
+            .replace("@RESIDENT@", &format!("{resident}u"))
             .replace("@CLOSE@", &format!("{close}u"))
             .replace("@COUNT@", &count.to_string())
             .replace("@WORDS@", &(pair.max_args + 3).to_string())

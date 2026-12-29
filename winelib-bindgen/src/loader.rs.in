@@ -1,10 +1,13 @@
 use super::winelib_error::{Error, Result, Win32Error};
 
 // HMODULE is a raw pointer: the owner and its API stay on the Wine thread.
-pub(super) struct Module(HMODULE);
+pub(super) struct Module {
+    handle: HMODULE,
+    resident: bool,
+}
 
 impl Module {
-    pub(super) unsafe fn open(path: &str) -> Result<Self> {
+    pub(super) unsafe fn open(path: &str, resident: bool) -> Result<Self> {
         if path.contains('\0') || path.is_empty() {
             return Err(Error::InvalidPath);
         }
@@ -13,7 +16,7 @@ impl Module {
         if handle.is_null() {
             return Err(Error::Module(Win32Error(unsafe { GetLastError() })));
         }
-        Ok(Self(handle))
+        Ok(Self { handle, resident })
     }
 
     pub(super) fn lookup(
@@ -21,7 +24,7 @@ impl Module {
         name: &'static str,
         symbol: &core::ffi::CStr,
     ) -> Result<*const ()> {
-        match unsafe { GetProcAddress(self.0, symbol.as_ptr().cast()) } {
+        match unsafe { GetProcAddress(self.handle, symbol.as_ptr().cast()) } {
             Some(f) => Ok(f as *const ()),
             None => Err(Error::MissingExport {
                 name,
@@ -33,7 +36,9 @@ impl Module {
 
 impl Drop for Module {
     fn drop(&mut self) {
-        // Also releases the reference on partial initialization failure.
-        unsafe { FreeLibrary(self.0) };
+        // Policy applies even when export resolution fails.
+        if !self.resident {
+            unsafe { FreeLibrary(self.handle) };
+        }
     }
 }

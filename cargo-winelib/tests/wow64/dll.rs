@@ -228,6 +228,42 @@ pub(super) fn check(startup: &Startup, arena: &Arena<'_>, tid: i32) -> Result<()
         if loaded()? {
             return Err(STATUS_UNSUCCESSFUL);
         }
+
+        // Use a separate DLL to observe rollback and retention on the same lookup error.
+        let missing = r"Z:\app\i386-windows\missing.dll";
+        let mut missing_name = WowBox::new_in([0u16; 12], arena)?;
+        for (unit, slot) in "missing.dll".encode_utf16().zip(missing_name.iter_mut()) {
+            *slot = unit;
+        }
+        let missing_name = super::Ptr32::try_from_slice(&mut missing_name[..])?;
+        let missing_loaded = || {
+            startup
+                .api()
+                .GetModuleHandleW(missing_name)
+                .map(|r| !r.value.is_null())
+        };
+        let expected = Error::MissingExport {
+            name: "visit_v1",
+            code: Win32Error(127),
+        };
+        if missing_loaded()?
+            || Sample::load(&wine, missing).err() != Some(expected)
+            || missing_loaded()?
+            || Sample::load_resident(&wine, missing).err() != Some(expected)
+            || !missing_loaded()?
+        {
+            return Err(STATUS_UNSUCCESSFUL);
+        }
+        let resident = Sample::load_resident(&wine, PATH)?;
+        if resident.visit_v1(ptr, None, Ptr32::null())?.value != 17 {
+            return Err(STATUS_UNSUCCESSFUL);
+        }
+        let retired = last_call.get();
+        resident.close()?;
+        if !loaded()? || !rejected(&retired) {
+            return Err(STATUS_UNSUCCESSFUL);
+        }
+        println!("WoW64 DLL: resident close, stale ID and partial load verified");
     }
     println!("WoW64 DLL: 64 nested callbacks, dynamic exports and unload verified");
     Ok(())

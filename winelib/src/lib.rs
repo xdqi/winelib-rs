@@ -8,4 +8,4 @@ pub use winelib_macros::main;
 #[cfg(feature = "wow64")]
 pub mod wow64;
 #[cfg(feature = "wow64")]
-pub use wow64::{Arena, Block, Ptr32, Wow64, WowBox};
+pub use wow64::{Arena, Block, Ptr32, Wow64, WowBox, WowSlice};

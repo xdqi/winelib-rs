@@ -14,6 +14,18 @@ impl<'a@GENERIC@> @API@<'a@ARG@> {
     /// The path, dependency search path, DLL and any custom transport must be trusted.
     /// Use matching generated halves. No asynchronous work or borrows may outlive the DLL.
     pub unsafe fn load(wine: @CONTEXT@, path: &str) -> winelib_error::Result<Self> {
+        unsafe { Self::@LOAD_HELPER@(wine, path, @OPEN@) }
+    }
+
+    /// Retain the module reference from LoadLibraryW until process exit, even on
+    /// export lookup failure. Closing the binding still retires its instance ID.
+    /// # Safety
+    /// As for `load`. Residency does not extend callback or guest data lifetimes.
+    pub unsafe fn load_resident(wine: @CONTEXT@, path: &str) -> winelib_error::Result<Self> {
+        unsafe { Self::@LOAD_HELPER@(wine, path, @RESIDENT@) }
+    }
+
+    unsafe fn @LOAD_HELPER@(wine: @CONTEXT@, path: &str, tag: u32) -> winelib_error::Result<Self> {
         if path.is_empty() || path.contains('\0') || path.len() > 3 * 32767 {
             return Err(winelib_error::Error::InvalidPath);
         }
@@ -26,7 +38,7 @@ impl<'a@GENERIC@> @API@<'a@ARG@> {
             words[3 + i / 4] |= u64::from(unit) << (16 * (i % 4));
         }
         @BIND@
-        let reply = unsafe { wine.__winelib_exchange(@OPEN@, None, &mut words) }?;
+        let reply = unsafe { wine.__winelib_exchange(tag, None, &mut words) }?;
         let module = reply.value as u32;
         let high = (reply.value >> 32) as u32;
         if module == 0 {
@@ -52,7 +64,7 @@ impl<'a@GENERIC@> @API@<'a@ARG@> {
         Ok(())
     }
 
-    /// Release exactly once and report transport or unload failure. Drop is best-effort.
+    /// Retire this binding once. Resident modules stay loaded. Drop is best-effort.
     pub fn close(mut self) -> winelib_error::Result<()> { self.__release() }
 
     @METHODS@

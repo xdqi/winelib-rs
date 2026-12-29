@@ -9,6 +9,8 @@
 mod arena;
 #[path = "../../winelib/src/wow64/ptr32.rs"]
 mod guest;
+#[path = "../../winelib/src/wow64/sequence.rs"]
+mod sequence;
 #[path = "../../winelib/src/wow64/typed.rs"]
 mod typed;
 #[allow(dead_code)]
@@ -79,18 +81,39 @@ fn storage_address_is_high(arena: &Arena<'_>) -> bool {
 
 // Test fixture only: Linux MAP_32BIT is not used to allocate Wine guest memory.
 fn with_low_page(test: impl FnOnce(&Arena<'_>)) {
+    with_low_mapping(4096, test);
+}
+
+fn with_low_mapping(len: usize, test: impl FnOnce(&Arena<'_>)) {
     unsafe extern "C" {
         fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
         fn munmap(addr: *mut u8, len: usize) -> i32;
     }
-    const LEN: usize = 4096;
     const PRIVATE_ANON_32BIT: i32 = 0x02 | 0x20 | 0x40;
-    let base = unsafe { mmap(ptr::null_mut(), LEN, 3, PRIVATE_ANON_32BIT, -1, 0) };
+    let base = unsafe { mmap(ptr::null_mut(), len, 3, PRIVATE_ANON_32BIT, -1, 0) };
     assert!(!base.is_null() && base.addr() < 1 << 31);
     // SAFETY: this is a fresh, exclusive RW mapping kept alive for the closure.
-    let storage = unsafe { slice::from_raw_parts_mut(base.cast(), LEN) };
+    let storage = unsafe { slice::from_raw_parts_mut(base.cast(), len) };
     test(&Arena::new(storage));
-    assert_eq!(unsafe { munmap(base, LEN) }, 0);
+    assert_eq!(unsafe { munmap(base, len) }, 0);
+}
+
+#[test]
+fn slice_copy_does_not_stage_an_element_on_the_stack() {
+    const SIZE: usize = 256 * 1024;
+    static SOURCE: [[u8; SIZE]; 1] = [[7; SIZE]];
+    std::thread::Builder::new()
+        .stack_size(SIZE / 2)
+        .spawn(|| {
+            with_low_mapping(SIZE, |arena| {
+                let copy = arena.slice_copy(&SOURCE).unwrap();
+                assert_eq!(copy.len(), 1);
+                assert!(copy[0].iter().all(|&byte| byte == 7));
+            });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]
@@ -150,5 +173,125 @@ fn drop_runs_before_reuse_and_padding_can_be_zeroed_again() {
         let page = arena.alloc_zeroed(Layout::new::<[u8; 4096]>()).unwrap();
         assert_eq!(page.as_ptr().addr(), address as usize);
         assert!(page.iter().all(|b| *b == 0));
+    });
+}
+
+#[test]
+fn guest_arrays_are_aligned_initialized_and_reusable() {
+    use winelib_error::Error;
+    #[repr(align(64))]
+    #[derive(Copy, Clone)]
+    struct Entry(u32);
+    impl Default for Entry {
+        fn default() -> Self {
+            Self(42)
+        }
+    }
+    with_low_page(|arena| {
+        let one = arena.alloc(7u8).unwrap();
+        let mut entries = arena.alloc_slice::<Entry>(3).unwrap();
+        let ptr = entries.as_mut_ptr32();
+        assert_eq!(ptr.addr() % 64, 0);
+        assert!(entries.iter().all(|item| item.0 == 42));
+        // SAFETY: this guest write targets the second live entry with no outstanding borrows.
+        unsafe {
+            (*ptr.as_ptr().add(1)).0 = 100;
+        }
+        let copy = arena.slice_copy(&entries).unwrap();
+        entries[1].0 = 0;
+        assert_eq!(copy[1].0, 100);
+        assert_eq!(arena.alloc_slice::<()>(1).err(), Some(Error::InvalidLayout));
+        assert_eq!(
+            arena.alloc_slice::<u64>(usize::MAX).err(),
+            Some(Error::InvalidLayout)
+        );
+        assert_eq!(
+            arena.alloc_slice::<u8>(1 << 32).err(),
+            Some(Error::InvalidLayout)
+        );
+        assert_eq!(
+            arena.alloc_slice::<u8>(4096).err(),
+            Some(Error::ArenaExhausted)
+        );
+        assert_eq!(*one, 7);
+        drop(entries);
+        assert_eq!(
+            arena.alloc_slice::<Entry>(3).unwrap().as_ptr32().addr(),
+            ptr.addr()
+        );
+    });
+}
+
+#[test]
+fn text_views_count_units_and_keep_empty_distinct_from_absent() {
+    struct Text(Ptr32<u8>, u32);
+    impl From<(Ptr32<u8>, u32)> for Text {
+        fn from((ptr, len): (Ptr32<u8>, u32)) -> Self {
+            Self(ptr, len)
+        }
+    }
+    with_low_page(|arena| {
+        let utf8 = arena.str("文🌟").unwrap();
+        let Text(ptr, len) = utf8.view();
+        assert_eq!(len, 7);
+        assert_eq!(ptr.as_ptr().cast_const(), utf8.as_ptr());
+        assert_eq!(&*utf8, "文🌟".as_bytes());
+        let narrow = arena.cstr("文🌟").unwrap();
+        let wide = arena.wstr_z("文🌟").unwrap();
+        assert_eq!(&*wide, &[0x6587, 0xd83c, 0xdf1f]);
+        let (p, n): (Ptr32<u16>, u32) = wide.view();
+        assert_eq!(n, 3);
+        // SAFETY: both terminated owners reserve an extra initialized unit.
+        unsafe {
+            assert_eq!(*p.as_ptr().add(n as usize), 0);
+            assert_eq!(*narrow.as_ptr32().as_ptr().add(narrow.len()), 0);
+        }
+        assert_eq!(
+            arena.cstr("a\0b").err(),
+            Some(winelib_error::Error::InteriorNul)
+        );
+        assert_eq!(
+            arena.wstr_z("x\0").err(),
+            Some(winelib_error::Error::InteriorNul)
+        );
+        assert_eq!(&*arena.str("\0").unwrap(), &[0]);
+        assert_eq!(&*arena.wstr("x\0").unwrap(), &[120, 0]);
+        let empty = arena.str("").unwrap();
+        let empty_z = arena.wstr_z("").unwrap();
+        let Text(ptr, len) = empty.view();
+        assert!(!ptr.is_null() && len == 0);
+        assert!(empty_z.is_empty() && !empty_z.as_ptr32().is_null());
+        assert_ne!(empty_z.as_ptr32().addr(), ptr.addr());
+        // SAFETY: the allocation still contains the terminator for an empty string.
+        assert_eq!(unsafe { *empty_z.as_ptr32().as_ptr() }, 0);
+    });
+}
+
+#[test]
+fn partial_default_initialization_drops_only_the_live_prefix() {
+    thread_local! { static LIVE: Cell<u32> = const { Cell::new(0) }; }
+    struct Item(u8);
+    impl Default for Item {
+        fn default() -> Self {
+            assert!(LIVE.get() < 2, "third initializer fails");
+            LIVE.set(LIVE.get() + 1);
+            Self(9)
+        }
+    }
+    impl Drop for Item {
+        fn drop(&mut self) {
+            assert_eq!(self.0, 9);
+            LIVE.set(LIVE.get() - 1);
+        }
+    }
+    with_low_page(|arena| {
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = arena.alloc_slice::<Item>(3);
+        }));
+        assert!(panic.is_err());
+        assert_eq!(LIVE.get(), 0);
+        drop(arena.alloc_slice::<Item>(2).unwrap());
+        assert_eq!(LIVE.get(), 0);
+        assert!(arena.alloc_slice::<u8>(4096).is_ok());
     });
 }

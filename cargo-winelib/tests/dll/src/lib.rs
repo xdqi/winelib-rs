@@ -74,6 +74,20 @@ pub extern "C" fn main(_: i32, _: *mut *mut core::ffi::c_char) -> i32 {
         assert_eq!(calls, 1);
         drop(api);
         assert!(!loaded());
+        let resident = Sample::load_resident(path).unwrap();
+        assert_eq!(resident.scale_v1(14, 3), Some(42));
+        drop(resident);
+        assert!(loaded());
+        let other: Vec<_> = "sample_strict.dll\0".encode_utf16().collect();
+        assert!(windows::GetModuleHandleW(other.as_ptr()).is_null());
+        assert!(matches!(
+            strict::Strict::load_resident(r"Z:\app\sample_strict.dll"),
+            Err(Error::MissingExport {
+                name: "scale_v2",
+                code: Win32Error(127)
+            })
+        ));
+        assert!(!windows::GetModuleHandleW(other.as_ptr()).is_null());
         println!("dynamic DLL checks passed ({}-bit)", usize::BITS);
         0
     })

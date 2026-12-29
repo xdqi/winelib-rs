@@ -302,6 +302,32 @@ mod tests {
     }
 
     #[test]
+    fn reject_loader_method_collisions_on_both_backends() {
+        let dir = env::temp_dir().join(format!("winelib-load-names-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for name in ["load", "load_resident"] {
+            let contract = format!(
+                r#"pub type F = unsafe extern "system" fn();
+                   pub mod exports {{ pub use super::F as {name}; }}"#
+            );
+            let mut bindings = builder();
+            bindings
+                .target(Target::X86_64)
+                .output(dir.join("api.rs"))
+                .abi(&contract)
+                .dynamic_library_name("Sample");
+            for result in [bindings.try_write(), bindings.wow64().try_write()] {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains(&format!("export {name} conflicts")),
+                    "{error}"
+                );
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn reject_bad_contracts_before_writing() {
         let mut bindings = builder();
         bindings

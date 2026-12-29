@@ -43,6 +43,7 @@ pub enum Execution {
 #[non_exhaustive]
 pub enum Error {
     InvalidPath,
+    InteriorNul,
     Module(Win32Error),
     MissingExport {
         name: &'static str,
@@ -83,6 +84,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidPath => f.write_str("invalid DLL path"),
+            Self::InteriorNul => f.write_str("NUL inside a terminated guest string"),
             Self::Module(e) => write!(f, "DLL load failed: {e}"),
             Self::MissingExport { name, code } => write!(f, "cannot resolve export {name}: {code}"),
             Self::Unload(e) => write!(f, "FreeLibrary failed: {e}"),
