@@ -25,9 +25,34 @@ pub struct Bindgen {
     output: Option<PathBuf>,
     guest32: bool,
     wow64: bool,
+    abi: Option<String>,
+    dynamic: Option<String>,
+    optional: BTreeSet<String>,
 }
 
 impl Bindgen {
+    /// Encode a shared Rust Windows ABI module as WinMD. A `no_std` build
+    /// dependency can expose the very file it compiles as `include_str!(...)`.
+    /// Use `dynamic_library_name` for native calls or `guest32` for PE32 data.
+    pub fn abi(&mut self, declarations: &str) -> &mut Self {
+        self.abi = Some(declarations.to_owned());
+        self
+    }
+
+    /// Name the generated native API struct, not the DLL. The path is supplied
+    /// to its unsafe `load` method on the Wine thread at run time.
+    pub fn dynamic_library_name(&mut self, name: &str) -> &mut Self {
+        self.dynamic = Some(name.to_owned());
+        self
+    }
+
+    /// Allow a selected export to be absent. Its method returns `Option<T>`
+    /// and a `has_<name>()` probe is generated. Other exports are required.
+    pub fn optional(&mut self, name: &str) -> &mut Self {
+        self.optional.insert(name.to_owned());
+        self
+    }
+
     /// Generate PE32 data layouts for a Linux x86-64 consumer, without imports.
     /// Filters can name types directly or select a function's signature dependencies.
     pub fn guest32(&mut self) -> &mut Self {
@@ -42,7 +67,8 @@ impl Bindgen {
         self
     }
 
-    /// Select a native Win32 function (including its A/W suffix), or a guest type.
+    /// Select a native Win32 function (including its A/W suffix), a WinMD guest
+    /// type, or an export from a dynamic Rust ABI. Omit for all ABI exports.
     /// Signature dependencies are included automatically.
     pub fn filter(&mut self, name: &str) -> &mut Self {
         self.filters([name])
@@ -92,6 +118,55 @@ impl Bindgen {
         }
         if (self.guest32 || self.wow64) && target != Target::X86_64 {
             return Err("Win32 guest bindings require a Linux x86-64 consumer".into());
+        }
+        if let Some(source) = &self.abi {
+            if self.wow64 {
+                return Err("custom WoW64 calls are not supported; use guest32 for layouts".into());
+            }
+            if self.guest32
+                && (self.dynamic.is_some() || !self.optional.is_empty() || !self.filters.is_empty())
+            {
+                return Err("guest32 generates the entire ABI layout without exports".into());
+            }
+            if !self.guest32 && self.dynamic.is_none() {
+                return Err("ABI requires dynamic_library_name or guest32".into());
+            }
+            let metadata = crate::rust_abi::Metadata::parse(source)?;
+            let contract = metadata.project(
+                &output.with_extension("raw.rs"),
+                &self.filters,
+                &self.optional,
+            )?;
+            let (code, libraries) = if let Some(name) = &self.dynamic {
+                let code = contract.native(target, name, &self.optional)?;
+                let (_, raw) = windows_bindgen::builder()
+                    .sys()
+                    .filters([
+                        "LoadLibraryW",
+                        "GetProcAddress",
+                        "FreeLibrary",
+                        "GetLastError",
+                    ])
+                    .output(output.with_extension("loader.raw.rs"))
+                    .write_diff();
+                let loader = lower(&raw, target)?;
+                (
+                    crate::rust_abi::with_loader(code, loader.code),
+                    loader
+                        .libraries
+                        .iter()
+                        .map(|lib| format!("-l{lib}\n"))
+                        .collect(),
+                )
+            } else {
+                (contract.guest()?, String::new())
+            };
+            write_changed(&output.with_extension("imports.txt"), &libraries)?;
+            let changed = write_changed(&output.with_extension("winmd"), &metadata.bytes)?;
+            return Ok(write_changed(&output, &code)? || changed);
+        }
+        if self.dynamic.is_some() || !self.optional.is_empty() {
+            return Err("dynamic_library_name and optional require a Rust ABI".into());
         }
         if self.filters.is_empty() {
             return Err("no Win32 names requested".into());
@@ -151,10 +226,51 @@ fn short_name(filter: &str) -> &str {
     filter.strip_prefix("Windows.Win32.").unwrap_or(filter)
 }
 
-fn write_changed(path: &Path, content: &str) -> io::Result<bool> {
-    if fs::read_to_string(path).as_deref().ok() == Some(content) {
+fn write_changed(path: &Path, content: impl AsRef<[u8]>) -> io::Result<bool> {
+    let content = content.as_ref();
+    if fs::read(path).as_deref().ok() == Some(content) {
         return Ok(false);
     }
     fs::write(path, content)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_bad_contracts_before_writing() {
+        let mut bindings = builder();
+        bindings
+            .target(Target::X86_64)
+            .output("unused.rs")
+            .dynamic_library_name("Api");
+        for (source, expected) in [
+            ("pub struct Record { pub n: usize }", "#[repr(C)]"),
+            ("#[repr(C)] pub struct S { #[cfg(windows)] pub p: u32 }", "unconditional"),
+            ("pub type Bad = unsafe extern \"C\" fn();", "unsupported ABI"),
+            ("pub type Bad = Option<u64>;", "unsupported ABI"),
+            ("pub type Bad = [u32; usize::BITS];", "unsupported ABI"),
+            ("pub type X = u32; pub mod exports { pub use super::X as f; }", "function pointer"),
+            ("pub mod exports { pub use other::X as f; }", "pub use super"),
+            ("#[repr(C)] pub struct S { pub size: u32 } pub type Bad = unsafe extern \"system\" fn(S);", "unsupported ABI"),
+        ] {
+            let error = bindings.abi(source).try_write().unwrap_err().to_string();
+            assert!(error.contains(expected), "{source}: {error}");
+        }
+        bindings.abi("pub type F = unsafe extern \"system\" fn(); pub mod exports { pub use super::F as f; }");
+        bindings.optional("typo");
+        assert!(bindings
+            .try_write()
+            .unwrap_err()
+            .to_string()
+            .contains("typo"));
+        assert!(bindings
+            .wow64()
+            .try_write()
+            .unwrap_err()
+            .to_string()
+            .contains("custom WoW64"));
+    }
 }

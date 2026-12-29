@@ -94,4 +94,5 @@ dependencies = [
  "prettyplease",
  "syn",
  "windows-bindgen",
+ "windows-metadata",
 ]

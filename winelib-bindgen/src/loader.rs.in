@@ -1,0 +1,45 @@
+// Included inside the generated loader module alongside the WinMD imports.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoadError {
+    InvalidPath,
+    Module(u32),
+    MissingExport { name: &'static str, code: u32 },
+}
+
+// HMODULE is a raw pointer: the owner and its API stay on the Wine thread.
+pub(super) struct Module(HMODULE);
+
+impl Module {
+    pub(super) unsafe fn open(path: &str) -> Result<Self, LoadError> {
+        if path.contains('\0') || path.is_empty() {
+            return Err(LoadError::InvalidPath);
+        }
+        let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let handle = unsafe { LoadLibraryW(path.as_ptr()) };
+        if handle.is_null() {
+            return Err(LoadError::Module(unsafe { GetLastError() }));
+        }
+        Ok(Self(handle))
+    }
+
+    pub(super) fn lookup(
+        &self,
+        name: &'static str,
+        symbol: &core::ffi::CStr,
+    ) -> Result<*const (), LoadError> {
+        match unsafe { GetProcAddress(self.0, symbol.as_ptr().cast()) } {
+            Some(f) => Ok(f as *const ()),
+            None => Err(LoadError::MissingExport {
+                name,
+                code: unsafe { GetLastError() },
+            }),
+        }
+    }
+}
+
+impl Drop for Module {
+    fn drop(&mut self) {
+        // Also releases the reference on partial initialization failure.
+        unsafe { FreeLibrary(self.0) };
+    }
+}

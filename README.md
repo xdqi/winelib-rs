@@ -92,6 +92,60 @@ cargo run --locked -p winelib-bindgen -- --target i386 --out target/example-i386
 
 The generator uses Microsoft's `windows-bindgen` and its bundled metadata. Alongside `bindings.rs` it writes the original `bindings.raw.rs` and a diagnostic list of libraries in `bindings.imports.txt` (using the selected output stem). **Do not pass that list to the final linker.** The adapter filters declarations by the application architecture and pointer width before validating imports. It rewrites Windows `extern "system"` imports and function pointer types, including callbacks, to `extern "win64"` on x86-64 or `extern "stdcall"` on i386. The DLL names come from the metadata. On i386 the `Get`/`Set` variants of `WindowLongPtr` and `ClassLongPtr` (A/W) use their WinMD aliases, e.g. `GetWindowLongPtrW` links to `GetWindowLongW`. Other renamed imports, ordinals, variadic functions and unfamiliar import forms are rejected rather than guessed.
 
+### Binding a custom DLL from a Rust ABI
+
+For a **same-bitness** DLL, share a small `no_std` crate between the Windows implementation and the Winelib application's **build dependencies**. For a third-party DLL you can instead supply the declarations yourself. No C header, import library for the custom DLL, or source tree discovery is needed. See the [complete example](cargo-winelib/tests/dll/).
+
+```rust
+// sample-abi/src/lib.rs
+#![no_std]
+include!("contract.rs");
+pub const ABI: &str = include_str!("contract.rs");
+```
+
+```rust
+// sample-abi/src/contract.rs
+pub type Scale = unsafe extern "system" fn(u64, u32) -> i64;
+
+pub mod exports {
+    pub use super::Scale as scale_v1;
+    pub use super::Scale as scale_v2;
+}
+```
+
+The DLL can type-check an implementation with `const _: sample_abi::exports::scale_v1 = scale_v1;`. This checks the Rust signature, **not** the PE export table. The build script sees the same declarations as source, not the build host's evaluated pointer widths or calling conventions.
+
+`winelib-bindgen` encodes the entire contract as Win32 metadata, then projects it with `windows-bindgen` before applying Winelib's target-specific rules. Both native and guest layouts use the same WinMD. The generated `bindings.winmd` is a build diagnostic, not a runtime dependency. It uses a logical DLL name, `winelib_dynamic.dll`, a Rust alias attribute and reserved `__WinelibNullable_` typedefs to distinguish nullable and required callbacks. Do not link against the logical name or treat this internal encoding as a third-party metadata format. `bindings.raw.rs` shows the intermediate projection; `bindings.loader.raw.rs` contains the native loader's system imports. Include only `bindings.rs`.
+
+```rust
+// application build.rs
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    winelib_bindgen::builder()
+        .abi(sample_abi::ABI)
+        .dynamic_library_name("Sample")
+        .optional("scale_v2")
+        .write();
+}
+```
+
+```rust
+mod dll {
+    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+}
+
+// On the Wine thread, with a trusted DLL matching the declared ABI:
+let api = unsafe { dll::Sample::load(r"Z:\app\sample_provider.dll")? };
+let value: i64 = unsafe { api.scale_v1(20, 3) };
+let newer: Option<i64> = unsafe { api.scale_v2(20, 3) };
+```
+
+`dynamic_library_name` names the Rust type. All exports are selected unless `.filter()` / `.filters()` selects a subset. `load` uses `LoadLibraryW` and resolves symbols immediately. A missing required symbol fails the load. An optional symbol missing with `ERROR_PROC_NOT_FOUND` yields `None`; `has_scale_v2()` tests availability without calling it. Other loader errors are not treated as absent exports. The object is thread-bound and calls `FreeLibrary` on drop. Use trusted absolute Windows paths and a trusted dependency search path. Ensure that the DLL can be unloaded, including after partial initialization, and never outlive it with outstanding calls, callbacks, or borrowed data.
+
+This experimental input accepts public named `#[repr(C)]` structs, public type aliases, and an inline `exports` module containing individual `pub use super::Type as symbol;` declarations. Use fixed-width scalars, `usize`/`isize`, raw pointers, `core::ffi::c_void`, literal-length arrays in records, and `unsafe extern "system" fn` aliases. Pass records by pointer. `Option<CallbackAlias>` describes a nullable callback argument, not an optional export. Use `#[winelib::callback]` on native callback implementations. Keep helpers, conditional compilation, and macros outside the declaration file. The generator does not expand arbitrary Rust or resolve external types.
+
+Use a separate builder and output path for WinMD imports. `.abi(sample_abi::ABI).guest32()` emits all PE32 data layouts for an ELF64 consumer, with no callable imports. Custom `.wow64()` calls are not implemented.
+
 ### Win32 guest data layouts on Linux x86-64
 
 Use `.guest32()` to select PE32 **types**, not callable imports. The Rust target stays `x86_64-unknown-linux-gnu`; `--target i386` still means an ELF32 application. Select Win32 types by name or use function names to pull in their signature dependencies:
@@ -221,6 +275,10 @@ cargo test --locked -p cargo-winelib --test imports -- --ignored
 ```
 
 The regression checks pointer width, a Windows callback, `GetWindowLongPtrW`, and `UnixDatagram` alongside Winsock `socket` before and after `WSAStartup`, without sending any network traffic.
+
+### Custom DLL integration
+
+`cargo test --locked -p cargo-winelib --test dll -- --ignored` builds the [sample provider](cargo-winelib/tests/dll/provider/) as a Windows GNU DLL and the caller as a Linux Winelib application. This requires the corresponding Windows GNU Rust targets and MinGW linkers in addition to the native runner prerequisites. Select `native_x64` or `native_i386` after `--ignored` for just one pair. Each runs in an isolated prefix and checks required and optional exports, a wide return value, nested data, synchronous callbacks and module release.
 
 ### Experimental WoW64 round trip
 

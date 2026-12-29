@@ -3,6 +3,7 @@ mod builder;
 mod calls;
 mod guest;
 mod layout;
+mod rust_abi;
 mod target;
 pub use builder::{builder, Bindgen};
 pub use target::Target;

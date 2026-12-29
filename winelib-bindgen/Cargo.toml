@@ -8,5 +8,6 @@ description = "Generate raw Windows imports for Linux x86 and x86-64 Winelib"
 
 [dependencies]
 windows-bindgen = "=0.104.0"
+windows-metadata = { version = "=0.102.0", features = ["writer"] }
 syn = { version = "2", features = ["full", "visit-mut", "extra-traits"] }
 prettyplease = "0.2"
