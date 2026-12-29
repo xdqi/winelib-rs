@@ -17,12 +17,31 @@ fn i386_winmd_layout() {
         .target(Target::I386)
         .output(dir.join("bindings.rs"))
         .write();
+    // A zero-length alignment field still participates in derive bounds.
+    builder()
+        .target(Target::I386)
+        .standalone()
+        .abi(
+            r#"
+            #[repr(C)]
+            #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+            pub struct Entry { pub tag: u32, pub value: u64 }
+            pub type Read = unsafe extern "system" fn(*const Entry) -> u32;
+            pub mod exports { pub use super::Read as read_v1; }
+        "#,
+        )
+        .dynamic_library_name("Library")
+        .output(dir.join("contract.rs"))
+        .write();
     fs::write(
         dir.join("check.rs"),
         r#"
         #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
         use core::mem::{align_of, offset_of, size_of};
         include!("bindings.rs");
+        pub mod contract { include!("contract.rs"); }
+        const _: () = assert!(offset_of!(contract::Entry, value) == 8);
+        const _: () = assert!(size_of::<contract::Entry>() == 16);
         const _: () = assert!(offset_of!(MIB_IF_ROW2, TransmitLinkSpeed) == 1192);
         const _: () = assert!(size_of::<MIB_IF_ROW2>() == 1352);
         const _: () = assert!(align_of::<MIB_IF_ROW2>() == 8);
