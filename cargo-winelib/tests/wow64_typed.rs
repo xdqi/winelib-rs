@@ -5,11 +5,11 @@
     target_pointer_width = "64"
 ))]
 
-#[path = "wow64/arena.rs"]
+#[path = "../../winelib/src/wow64/arena.rs"]
 mod arena;
-#[path = "../../winelib-bindgen/src/ptr32.rs"]
+#[path = "../../winelib/src/wow64/ptr32.rs"]
 mod guest;
-#[path = "wow64/typed.rs"]
+#[path = "../../winelib/src/wow64/typed.rs"]
 mod typed;
 
 use arena::Arena;

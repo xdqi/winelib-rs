@@ -72,8 +72,8 @@ rustc "${rustflags[@]}" --edition 2021 --crate-type cdylib -O -C panic=abort -C 
 if $mixed; then
     bash mixed/build.sh "$wine_src" "$build" "$libdir"
 else
-    "${cc[@]}" -Wl,--disable-large-address-aware main.c "$build/bridge.a" -o "$pe/normal.exe"
-    "${cc[@]}" -Wl,--large-address-aware main.c "$build/bridge.a" -o "$pe/laa.exe"
+    "${cc[@]}" -Wl,--disable-large-address-aware ../../src/wow64/main.c "$build/bridge.a" -o "$pe/normal.exe"
+    "${cc[@]}" -Wl,--large-address-aware ../../src/wow64/main.c "$build/bridge.a" -o "$pe/laa.exe"
 fi
 
 probe() {

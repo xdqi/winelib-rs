@@ -384,6 +384,7 @@ impl Contract {
             calls::Pe {
                 header,
                 libraries: "-lkernel32\n".into(),
+                callbacks: !pair.callbacks.is_empty(),
             },
         ))
     }

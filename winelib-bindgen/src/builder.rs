@@ -1,4 +1,6 @@
+mod app;
 use crate::{calls, guest, lower, valid_name, Target};
+pub use app::{wow64_app, Wow64App};
 use std::{
     collections::BTreeSet,
     env, fs, io,
@@ -18,7 +20,7 @@ pub fn builder() -> Bindgen {
 }
 
 /// A `windows-bindgen`-style builder for raw Linux Winelib bindings.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Bindgen {
     filters: BTreeSet<String>,
     target: Option<Target>,
@@ -106,6 +108,10 @@ impl Bindgen {
     }
 
     fn try_write(&self) -> Result<bool, Box<dyn std::error::Error>> {
+        self.generate(None)
+    }
+
+    fn generate(&self, app: Option<&mut app::Pairing>) -> Result<bool, Box<dyn std::error::Error>> {
         let target = match self.target {
             Some(target) => target,
             None => env::var("TARGET")
@@ -145,10 +151,7 @@ impl Bindgen {
                     &metadata.bytes,
                 )?;
                 let mut changed = write_changed(&output.with_extension("winmd"), &metadata.bytes)?;
-                changed |= write_changed(&output.with_extension("pe32.h"), &pe.header)?;
-                changed |= write_changed(&output.with_extension("pe32.libs"), &pe.libraries)?;
-                changed |= write_changed(&output.with_extension("imports.txt"), "")?;
-                changed |= write_changed(&output, &code)?;
+                changed |= write_pair(&output, code, pe, app)?;
                 return Ok(changed);
             }
             let (code, libraries) = if let Some(name) = &self.dynamic {
@@ -173,7 +176,9 @@ impl Bindgen {
                         .collect(),
                 )
             } else {
-                (contract.guest()?, String::new())
+                let mut code = contract.guest()?;
+                guest::add_pointer(&mut code, false);
+                (code, String::new())
             };
             write_changed(&output.with_extension("imports.txt"), &libraries)?;
             let changed = write_changed(&output.with_extension("winmd"), &metadata.bytes)?;
@@ -202,17 +207,14 @@ impl Bindgen {
                     return Err(format!("missing {name} for Win32 x86 guest").into());
                 }
             }
-            let mut changed = false;
             if self.wow64 {
                 let requested = self.filters.iter().map(|s| short_name(s)).collect();
                 let pe = calls::generate(&mut guest, &requested)?;
-                changed |= write_changed(&output.with_extension("pe32.h"), &pe.header)?;
-                changed |= write_changed(&output.with_extension("pe32.libs"), &pe.libraries)?;
+                return write_pair(&output, guest.code, pe, app);
             }
-            // Do not leave stale native import diagnostics if an output is reused.
+            guest::add_pointer(&mut guest.code, false);
             write_changed(&output.with_extension("imports.txt"), "")?;
-            changed |= write_changed(&output, &guest.code)?;
-            return Ok(changed);
+            return Ok(write_changed(&output, &guest.code)?);
         }
         let result = lower(&raw, target)?;
         for name in &self.filters {
@@ -234,6 +236,23 @@ impl Bindgen {
         );
         Ok(write_changed(&output, &result.code)?)
     }
+}
+
+fn write_pair(
+    output: &Path,
+    mut code: String,
+    pe: calls::Pe,
+    app: Option<&mut app::Pairing>,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    guest::add_pointer(&mut code, app.is_some());
+    if let Some(app) = app {
+        app.register(&pe, &mut code);
+    }
+    let mut changed = write_changed(&output.with_extension("pe32.h"), pe.header)?;
+    changed |= write_changed(&output.with_extension("pe32.libs"), pe.libraries)?;
+    changed |= write_changed(&output.with_extension("imports.txt"), "")?;
+    changed |= write_changed(output, code)?;
+    Ok(changed)
 }
 
 fn short_name(filter: &str) -> &str {

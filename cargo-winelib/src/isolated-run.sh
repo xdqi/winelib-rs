@@ -33,15 +33,17 @@ timeout -k 3s 60s bwrap --unshare-all --die-with-parent --new-session --clearenv
     export LANG=C.UTF-8
     locale charmap | grep -Fxq UTF-8
     "${WINELOADER%/*}/wineboot" -u; timeout 8s "$WINESERVER" -w
+    status=0
     if [[ $WINEARCH == wow64 ]]; then
-        # The probe uses a private user32 dispatch index, not a stable Windows ABI.
+        # The bridge uses a private user32 dispatch index, not a stable Windows ABI.
         case $("$WINELOADER" --version) in
             wine-10.*|wine-11.*|wine-12.*) ;;
             *) echo "Unknown WoW64 callback protocol" >&2; exit 6 ;;
         esac
-        WINEDLLPATH=/app timeout 15s "$WINELOADER" "/app/$1"
+        WINEDLLPATH=/app timeout 15s "$WINELOADER" "/app/$1" || status=$?
     else
         timeout 15s "/app/$1"
     fi
     timeout 8s "$WINESERVER" -w
+    if (( status != 0 )); then exit "$status"; fi
     echo clean-exit' -- "$exe"

@@ -35,12 +35,13 @@ fn require_tool(root: &Path, path: &Path) -> Result<()> {
 }
 
 impl Wine {
-    pub fn discover(run: bool) -> Result<Self> {
+    pub fn discover(run: bool, wow64: bool) -> Result<Self> {
         Self::select(
             env::var_os(ROOT).as_deref(),
             &env::var_os("PATH").unwrap_or_default(),
             env::var_os("WINEBUILD").as_deref(),
             run,
+            if wow64 { "winebuild" } else { "winegcc" },
         )
     }
 
@@ -49,32 +50,33 @@ impl Wine {
         path: &OsStr,
         builder: Option<&OsStr>,
         run: bool,
+        tool: &str,
     ) -> Result<Self> {
-        let gcc = match prefix {
+        let candidate = match prefix {
             Some(p) if p.is_empty() => return Err(format!("{ROOT} is empty").into()),
-            Some(p) => Path::new(p).join("bin/winegcc"),
+            Some(p) => Path::new(p).join("bin").join(tool),
             None => env::split_paths(path)
-                .map(|dir| dir.join("winegcc"))
+                .map(|dir| dir.join(tool))
                 .find(|p| executable(p))
                 .ok_or_else(|| {
-                    format!("winegcc not found on PATH; set {ROOT} to a Wine installation prefix")
+                    format!("{tool} not found on PATH; set {ROOT} to a Wine installation prefix")
                 })?,
         };
         // Follow alternatives such as /usr/bin/winegcc -> /opt/wine-staging/bin/winegcc.
         // Keep the public bin directory for distro wrappers under libexec.
-        let real = gcc
+        let real = candidate
             .canonicalize()
-            .map_err(|e| format!("{}: {e} (check {ROOT})", gcc.display()))?;
-        let bin = if real.ends_with("bin/winegcc") {
+            .map_err(|e| format!("{}: {e} (check {ROOT})", candidate.display()))?;
+        let bin = if real.ends_with(Path::new("bin").join(tool)) {
             real.parent().unwrap().to_owned()
         } else {
-            gcc.parent().unwrap().canonicalize()?
+            candidate.parent().unwrap().canonicalize()?
         };
         if !bin.ends_with("bin") {
-            return Err(format!("expected <prefix>/bin/winegcc; set {ROOT}").into());
+            return Err(format!("expected <prefix>/bin/{tool}; set {ROOT}").into());
         }
         let root = bin.parent().unwrap().to_owned();
-        require_tool(&root, &bin.join("winegcc"))?;
+        require_tool(&root, &bin.join(tool))?;
         let winebuild = bin.join(builder.unwrap_or_else(|| OsStr::new("winebuild")));
         require_tool(&root, &winebuild)?;
         if run {
@@ -127,24 +129,44 @@ mod tests {
         }
         symlink(first.join("bin/winegcc"), aliases.join("winegcc")).unwrap();
         let path = env::join_paths([aliases, second.join("bin")]).unwrap();
-        let selected = Wine::select(None, &path, None, false).unwrap();
+        let selected = Wine::select(None, &path, None, false, "winegcc").unwrap();
         assert_eq!(selected.root, first);
         assert_eq!(selected.winebuild, first.join("bin/winebuild"));
         let explicit = Some(second.as_os_str());
         assert_eq!(
-            Wine::select(explicit, &path, None, false).unwrap().root,
+            Wine::select(explicit, &path, None, false, "winegcc")
+                .unwrap()
+                .root,
             second
         );
-        assert!(
-            Wine::select(explicit, &path, Some(selected.winebuild.as_os_str()), false).is_err()
-        );
-        assert!(Wine::select(None, &path, None, true).is_err());
+        assert!(Wine::select(
+            explicit,
+            &path,
+            Some(selected.winebuild.as_os_str()),
+            false,
+            "winegcc"
+        )
+        .is_err());
+        assert!(Wine::select(None, &path, None, true, "winegcc").is_err());
         for name in ["wine", "wineboot", "wineserver"] {
             symlink("winegcc", first.join("bin").join(name)).unwrap();
         }
-        assert_eq!(Wine::select(None, &path, None, true).unwrap().root, first);
+        assert_eq!(
+            Wine::select(None, &path, None, true, "winegcc")
+                .unwrap()
+                .root,
+            first
+        );
+        fs::remove_file(second.join("bin/winegcc")).unwrap();
+        assert_eq!(
+            Wine::select(explicit, &path, None, false, "winebuild")
+                .unwrap()
+                .root,
+            second
+        );
+        assert!(Wine::select(explicit, &path, None, false, "winegcc").is_err());
         fs::remove_file(&selected.winebuild).unwrap();
-        assert!(Wine::select(None, &path, None, false).is_err());
+        assert!(Wine::select(None, &path, None, false, "winegcc").is_err());
 
         let lib = first.join("lib/wine/i386-unix");
         fs::create_dir_all(&lib).unwrap();

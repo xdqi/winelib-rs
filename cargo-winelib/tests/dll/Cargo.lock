@@ -95,8 +95,7 @@ checksum = "c2273170091edfe338bd42860f569d8714e59c25dade78e8a8e586a062aa8fe3"
 name = "winelib"
 version = "0.1.0"
 dependencies = [
- "quote",
- "syn",
+ "winelib-macros",
 ]
 
 [[package]]
@@ -107,4 +106,12 @@ dependencies = [
  "syn",
  "windows-bindgen",
  "windows-metadata",
+]
+
+[[package]]
+name = "winelib-macros"
+version = "0.1.0"
+dependencies = [
+ "quote",
+ "syn",
 ]

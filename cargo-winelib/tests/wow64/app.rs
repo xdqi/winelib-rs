@@ -16,7 +16,7 @@ pub fn run(windows: &Startup, tid: i32) -> Result<i32, i32> {
     if !stack::contains(&frame) {
         return Err(STATUS_UNSUCCESSFUL);
     }
-    lowmem::with_arena(CAPACITY, |arena| {
+    lowmem::with_arena(CAPACITY, true, |arena| {
         super::calls::check(windows, arena)?;
         #[cfg(dll)]
         super::dll::check(windows, arena, tid)?;

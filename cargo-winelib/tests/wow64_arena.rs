@@ -1,5 +1,5 @@
 //! Test the allocator against ordinary storage, without Wine or a PE compiler.
-#[path = "wow64/arena.rs"]
+#[path = "../../winelib/src/wow64/arena.rs"]
 mod arena;
 
 use arena::Arena;

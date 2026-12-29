@@ -19,3 +19,8 @@ fn check(path: &str) {
         .unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn wow64_runtime_checks_without_wine_or_mingw() {
+    check("../hello-wow64");
+}

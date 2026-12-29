@@ -126,19 +126,26 @@ pub(super) fn lower(raw: &str) -> Result<Guest, String> {
         names.insert(name.to_string());
         file.items.push(item);
     }
-    // Natural i64/f64 alignment on x86-64 already matches Windows x86. Only
-    // inject the helper after rewriting, so its own host pointers stay native.
-    let helper = include_str!("ptr32.rs");
-    let mut code = render(file, Target::X86_64);
-    code.push_str("\n#[allow(dead_code)]\nmod __winelib_guest {\n");
-    code.push_str(helper);
-    code.push_str("}\n#[allow(unused_imports)]\npub use self::__winelib_guest::Ptr32;\n");
+    // Natural i64/f64 alignment on x86-64 already matches Windows x86.
+    let code = render(file, Target::X86_64);
     Ok(Guest {
         code,
         names,
         imports,
         aliases,
     })
+}
+
+// Standalone output stays self-contained. Application bindings instead share
+// the runtime's nominal pointer type across all modules and arena owners.
+pub(super) fn add_pointer(code: &mut String, runtime: bool) {
+    if runtime {
+        code.push_str("\n#[allow(unused_imports)] pub use ::winelib::Ptr32;\n");
+    } else {
+        code.push_str("\n#[allow(dead_code)]\nmod __winelib_guest {\n");
+        code.push_str(include_str!("../../winelib/src/wow64/ptr32.rs"));
+        code.push_str("}\n#[allow(unused_imports)]\npub use self::__winelib_guest::Ptr32;\n");
+    }
 }
 
 #[cfg(test)]

@@ -4,11 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Windows callback entry points for Linux x86 and x86-64 Winelib"
+description = "Native Winelib callbacks and an optional Linux x86-64 WoW64 runtime"
 
-[lib]
-proc-macro = true
+[features]
+wow64 = []
 
 [dependencies]
-quote = "1"
-syn = { version = "2", features = ["full"] }
+winelib-macros = { path = "../winelib-macros" }

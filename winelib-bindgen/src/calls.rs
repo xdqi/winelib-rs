@@ -7,6 +7,7 @@ use syn::{parse_quote, Expr, FnArg, ImplItemFn, Pat, ReturnType, Type};
 pub(super) struct Pe {
     pub header: String,
     pub libraries: String,
+    pub callbacks: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -209,6 +210,7 @@ pub(super) fn generate(guest: &mut guest::Guest, requested: &BTreeSet<&str>) -> 
     Ok(Pe {
         header,
         libraries: flags,
+        callbacks: false,
     })
 }
 

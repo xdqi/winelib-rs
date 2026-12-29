@@ -65,12 +65,14 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-fn release(base: *mut u8) -> i32 {
+fn release(base: *mut u8, verify: bool) -> i32 {
     stack::on_wine(|| unsafe {
         let mut address = base;
         let mut size = 0;
         let status = NtFreeVirtualMemory(CURRENT_PROCESS, &mut address, &mut size, MEM_RELEASE);
-        if status != 0 {
+        // Only the isolated probe expects the region to stay free after
+        // release. A concurrent allocator could immediately reuse the address.
+        if status != 0 || !verify {
             return status;
         }
         // Query by address only; never dereference the released pointer.
@@ -95,10 +97,11 @@ fn release(base: *mut u8) -> i32 {
 }
 
 /// The arena and all its blocks borrow the mapping. The closure cannot return them.
-pub fn with_arena(
+pub fn with_arena<T>(
     len: u32,
-    use_arena: impl FnOnce(&super::arena::Arena<'_>) -> Result<(), i32>,
-) -> Result<(), i32> {
+    trace: bool,
+    use_arena: impl FnOnce(&super::arena::Arena<'_>) -> Result<T, i32>,
+) -> Result<T, i32> {
     let mut info = SystemBasicInfo::default();
     let mut base = ptr::null_mut();
     let mut size = len as usize;
@@ -139,10 +142,12 @@ pub fn with_arena(
             .checked_add(size - 1)
             .is_some_and(|last| last <= info.highest)
     {
-        println!(
-            "WoW64 buffer: base={base:p} limit={:#x} bytes={len} mapped={size}",
-            info.highest
-        );
+        if trace {
+            println!(
+                "WoW64 buffer: base={base:p} limit={:#x} bytes={len} mapped={size}",
+                info.highest
+            );
+        }
         // The arena owns the exclusive borrow until every guest call has returned.
         let storage = unsafe { slice::from_raw_parts_mut(base.cast(), len as usize) };
         use_arena(&super::arena::Arena::new(storage))
@@ -150,11 +155,13 @@ pub fn with_arena(
         Err(STATUS_UNSUCCESSFUL)
     };
     // Even a failed callback must release the allocation before leaving the Wine thread.
-    let status = release(base);
+    let status = release(base, trace);
     if status != 0 {
         eprintln!("WoW64 buffer release or verification failed: {status:#x}");
         return Err(status);
     }
-    println!("WoW64 buffer: MEM_FREE verified");
+    if trace {
+        println!("WoW64 buffer: MEM_FREE verified");
+    }
     result
 }

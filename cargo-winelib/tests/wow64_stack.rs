@@ -5,7 +5,7 @@
     target_pointer_width = "64"
 ))]
 
-#[path = "wow64/stack.rs"]
+#[path = "../../winelib/src/wow64/stack.rs"]
 mod stack;
 
 use stack::STATUS_UNSUCCESSFUL;

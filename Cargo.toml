@@ -1,6 +1,6 @@
 [workspace]
-members = ["cargo-winelib", "winelib", "winelib-bindgen"]
-exclude = ["hello-wine"]
+members = ["cargo-winelib", "winelib", "winelib-macros", "winelib-bindgen"]
+exclude = ["hello-wine", "hello-wow64"]
 resolver = "2"
 
 [workspace.package]

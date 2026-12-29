@@ -5,7 +5,7 @@ mod guest;
 mod layout;
 mod rust_abi;
 mod target;
-pub use builder::{builder, Bindgen};
+pub use builder::{builder, wow64_app, Bindgen, Wow64App};
 pub use target::Target;
 
 use std::collections::BTreeSet;
