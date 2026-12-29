@@ -126,9 +126,13 @@ fn typed_pointer_aliases_the_owned_object_and_nested_bytes() {
     with_low_page(|arena| {
         let mut bytes = arena.alloc_zeroed(Layout::new::<[u8; 7]>()).unwrap();
         let data = Ptr32::try_from_slice(&mut bytes).unwrap();
-        let mut record = WowBox::new_in(Record { count: 1, data }, arena).unwrap();
+        let record = WowBox::new_in(Record { count: 1, data }, arena).unwrap();
+        let input = record.as_ptr32();
+        assert_eq!(input.as_ptr().cast_const(), ptr::from_ref(&*record));
+        let mut record = record;
         record.count += 1;
         let raw = record.as_mut_ptr32().as_ptr();
+        assert_eq!(raw, input.as_ptr());
         // SAFETY: neither owner is accessed or dropped during this simulated guest call.
         unsafe {
             (*raw).count += 3;

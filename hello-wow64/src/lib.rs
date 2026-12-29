@@ -42,12 +42,12 @@ fn main(wine: &Wow64) -> winelib::Result<()> {
     assert!(!dll.has_scale_v2());
     wine.with_arena(65536, |arena| {
         let text = arena.str("abc")?;
-        let mut row = arena.alloc(sample::Row {
+        let row = arena.alloc(sample::Row {
             tag: 9,
             score: 1.5,
             name: text.view(),
         })?;
-        let ptr = row.as_mut_ptr32();
+        let ptr = row.as_ptr32();
         println!("WoW64 row={:#x}", ptr.addr());
         // SAFETY: the DLL borrows the row, its text and both observers only
         // for the duration of each synchronous call. The cookie is unused.

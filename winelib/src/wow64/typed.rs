@@ -30,11 +30,16 @@ impl<'a, T> WowBox<'a, T> {
         })
     }
 
+    /// A non-owning address for foreign reads while this owner remains alive.
+    pub fn as_ptr32(&self) -> Ptr32<T> {
+        // Re-expose the live pointer, never reconstruct a Rust reference from an integer.
+        Ptr32::try_from_ptr(self.value.as_ptr()).expect("address checked at construction")
+    }
+
     /// The address is valid only while the owner lives. Foreign writes must
     /// preserve T's validity and must not overlap any Rust references to T.
     pub fn as_mut_ptr32(&mut self) -> Ptr32<T> {
-        // Re-expose the live pointer, never reconstruct a Rust reference from an integer.
-        Ptr32::try_from_ptr(self.value.as_ptr()).expect("address checked at construction")
+        self.as_ptr32()
     }
 }
 

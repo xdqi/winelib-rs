@@ -141,9 +141,9 @@ impl From<(Ptr32<u8>, u32)> for sample::Text {
 // With a loaded sample DLL on the Wine thread:
 wine.with_arena(65536, |arena| {
     let text = arena.str("abc")?;
-    let mut row = arena.alloc(sample::Row { tag: 9, score: 1.5, name: text.view() })?;
+    let row = arena.alloc(sample::Row { tag: 9, score: 1.5, name: text.view() })?;
     // SAFETY: the provider only reads the live records during this call.
-    unsafe { dll.visit_v1(row.as_mut_ptr32(), None, Ptr32::null()) }?;
+    unsafe { dll.visit_v1(row.as_ptr32(), None, Ptr32::null()) }?;
     Ok(())
 })?;
 ```
@@ -152,9 +152,11 @@ wine.with_arena(65536, |arena| {
 
 - `slice_copy(&items)` copies `Copy` elements. `alloc_slice::<T>(len)` initializes each element with `T::default()`. Neither converts layouts or follows pointers. Zero-sized elements are invalid.
 - `str` and `wstr` preserve embedded NULs in UTF-8 and UTF-16 respectively. `cstr` and `wstr_z` reject embedded NULs with `Error::InteriorNul` and append one zero unit **outside** the visible slice. `len()` and `view()` exclude that unit. Empty sequences still have a non-null address; use `Ptr32::null()` for an absent value.
-- Use `as_ptr32()` for input and `as_mut_ptr32()` for writable arrays. `view()` converts the address and `u32` element count using `From`, as above. Foreign writes must preserve valid elements and cannot overlap Rust borrows.
+- `WowSlice::view()` converts the address and `u32` element count using `From`, as above.
 
-All application modules share `winelib::Ptr32`. **Keep each owner alive**, not just its view: dropping an owner allows immediate reuse of its range, even before `with_arena` releases the mapping. Callbacks must finish on the same thread before the DLL call returns.
+For both `WowBox` and `WowSlice`, use `as_ptr32()` for input and `as_mut_ptr32()` for writable storage. All application modules share the same non-owning `winelib::Ptr32<T>` type. The address itself does not enforce read-only access. Foreign writes must preserve valid values and cannot overlap Rust borrows.
+
+**Keep each owner alive**, not just its view: dropping an owner allows immediate reuse of its range, even before the arena releases the mapping. Callbacks must finish on the same thread before the DLL call returns.
 
 ### Errors and execution state
 
@@ -384,7 +386,7 @@ Use the outputs from the **same generation**:
 // `api` is the initialized client; both owners live in the low-memory arena.
 let scaled = unsafe { api.MulDiv(-21, 4, 2)? }.value;
 let result = unsafe {
-    api.FileTimeToSystemTime(file.as_mut_ptr32(), time.as_mut_ptr32())?
+    api.FileTimeToSystemTime(file.as_ptr32(), time.as_mut_ptr32())?
 };
 if result.value == 0 {
     eprintln!("FileTimeToSystemTime failed: {}", result.last_error);
