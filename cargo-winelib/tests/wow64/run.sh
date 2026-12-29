@@ -88,6 +88,7 @@ probe() {
     grep -Fxq 'WoW64 buffer: MEM_FREE verified' "$log"
     grep -Fxq 'clean-exit' "$log"
     if $dll; then
+        grep -Fxq 'WoW64 DLL: rejected, returned and unknown distinguished for 0xc000000d' "$log"
         grep -Fxq 'WoW64 DLL: 64 nested callbacks, dynamic exports and unload verified' "$log"
         if [[ $1 == laa ]]; then
             grep -Eq '^WoW64 DLL: row=0x[89a-f][0-9a-f]{7}$' "$log"

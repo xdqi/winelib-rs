@@ -1,4 +1,5 @@
 //! Scoped, single-threaded suballocation. Only the payload lives in guest memory.
+use super::winelib_error::{Error, Result};
 use std::alloc::Layout;
 use std::cell::RefCell;
 use std::marker::PhantomData;
@@ -36,7 +37,7 @@ impl<'mem> Arena<'mem> {
         }
     }
 
-    pub fn alloc_zeroed(&self, layout: Layout) -> Option<Block<'_>> {
+    pub fn alloc_zeroed(&self, layout: Layout) -> Result<Block<'_>> {
         let (pointer, lease) = self.reserve(layout)?;
         // SAFETY: the lease keeps this range exclusive. Initialize every byte
         // before creating a slice, including any previous object's padding.
@@ -44,27 +45,33 @@ impl<'mem> Arena<'mem> {
             pointer.as_ptr().write_bytes(0, layout.size());
             slice::from_raw_parts_mut(pointer.as_ptr(), layout.size())
         };
-        Some(Block {
+        Ok(Block {
             bytes,
             _lease: lease,
         })
     }
 
     /// First fit among sorted live ranges. Empty requests have no guest pointer.
-    pub(super) fn reserve(&self, layout: Layout) -> Option<(NonNull<u8>, Lease<'_>)> {
-        if layout.size() == 0 || layout.size() > self.capacity {
-            return None;
+    pub(super) fn reserve(&self, layout: Layout) -> Result<(NonNull<u8>, Lease<'_>)> {
+        if layout.size() == 0 {
+            return Err(Error::InvalidLayout);
         }
         let mut live = self.live.borrow_mut();
         let mut cursor = 0;
         for index in 0..=live.len() {
             // Align the actual address, not the offset into a possibly unaligned slice.
-            let addr = self.base.addr().checked_add(cursor)?;
+            let addr = self
+                .base
+                .addr()
+                .checked_add(cursor)
+                .ok_or(Error::InvalidPointer)?;
             let padding = addr.wrapping_neg() & (layout.align() - 1);
-            let start = cursor.checked_add(padding)?;
-            let end = start.checked_add(layout.size())?;
+            let start = cursor.checked_add(padding).ok_or(Error::InvalidLayout)?;
+            let end = start
+                .checked_add(layout.size())
+                .ok_or(Error::InvalidLayout)?;
             if end > self.capacity {
-                return None;
+                return Err(Error::ArenaExhausted);
             }
             if let Some(next) = live.get(index) {
                 if end > next.start {
@@ -72,10 +79,11 @@ impl<'mem> Arena<'mem> {
                     continue;
                 }
             }
-            let pointer = NonNull::new(self.base.wrapping_add(start))?;
-            live.try_reserve(1).ok()?;
+            let pointer =
+                NonNull::new(self.base.wrapping_add(start)).ok_or(Error::InvalidPointer)?;
+            live.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
             live.insert(index, start..end);
-            return Some((
+            return Ok((
                 pointer,
                 Lease {
                     live: &self.live,
@@ -83,7 +91,7 @@ impl<'mem> Arena<'mem> {
                 },
             ));
         }
-        None
+        Err(Error::ArenaExhausted)
     }
 }
 

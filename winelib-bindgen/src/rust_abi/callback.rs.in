@@ -3,7 +3,7 @@
 mod __winelib_scope {
     use std::cell::Cell;
     use core::ffi::c_void;
-    type Handler<'a> = dyn Fn(u32, &[u64]) -> Result<u64, i32> + 'a;
+    type Handler<'a> = dyn Fn(u32, &[u64]) -> ::core::result::Result<u64, i32> + 'a;
     struct Frame<'a>(&'a Handler<'a>);
     std::thread_local! {
         static CURRENT: Cell<*const ()> = const { Cell::new(core::ptr::null()) };

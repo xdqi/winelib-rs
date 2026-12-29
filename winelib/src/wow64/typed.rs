@@ -1,6 +1,7 @@
 //! Typed ownership for the guest pointers emitted by winelib-bindgen.
 use super::arena::{Arena, Lease};
 use super::guest::Ptr32;
+use super::winelib_error::Result;
 use std::alloc::Layout;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
@@ -15,14 +16,14 @@ pub struct WowBox<'a, T> {
 }
 
 impl<'a, T> WowBox<'a, T> {
-    pub fn new_in(value: T, arena: &'a Arena<'_>) -> Option<Self> {
+    pub fn new_in(value: T, arena: &'a Arena<'_>) -> Result<Self> {
         let (storage, lease) = arena.reserve(Layout::new::<T>())?;
         let pointer = storage.cast::<T>();
         Ptr32::try_from_ptr(pointer.as_ptr())?;
         // SAFETY: the live lease reserves disjoint storage with T's size and
         // alignment. Initialize it exactly once before exposing references.
         unsafe { pointer.as_ptr().write(value) };
-        Some(Self {
+        Ok(Self {
             value: pointer,
             _lease: lease,
             _owns: PhantomData,

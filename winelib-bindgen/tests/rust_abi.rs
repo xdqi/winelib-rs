@@ -28,6 +28,7 @@ fn one_source_selects_the_windows_abi_not_the_build_host() {
     let out = dir.join("api.rs");
     let mut native = builder();
     native
+        .standalone()
         .abi(SAMPLE)
         .dynamic_library_name("Library")
         .output(&out)
@@ -141,6 +142,7 @@ fn winmd_preserves_required_and_nullable_callbacks_at_each_use() {
     "#;
     let mut native = builder();
     native
+        .standalone()
         .target(Target::X86_64)
         .abi(contract)
         .dynamic_library_name("Api")
@@ -290,24 +292,103 @@ fn wow64_export_subset_does_not_require_callback_transport() {
                     _ => panic!("unexpected extra dispatch"),
                 };
                 stage.set(stage.get()+1);
-                Ok(Wow64Reply { value, tag, last_error: 123 })
+                Ok(Wow64Reply { value, tag, last_error: 123, ..Default::default() })
             });
             unsafe {
                 let dll = Scalar::load(&api, "Z:\\sample-\u{1f31f}.dll").unwrap();
                 let reply = dll.wide(-5, u64::MAX).unwrap();
                 assert_eq!((reply.value,reply.last_error), (u64::MAX,123));
                 assert_eq!(dll.borrow(Ptr32::from_addr(0xff11_2200),4).unwrap().value.addr(),0xff11_2201);
-                assert_eq!(dll.borrow(Ptr32::null(),0).err(),Some(0xc000000d_u32 as i32));
+                assert_eq!(dll.borrow(Ptr32::null(),0).err(),Some(winelib_error::Error::ProtocolMismatch));
                 dll.reset().unwrap();
-                assert_eq!(dll.close(), Err(-7));
+                assert_eq!(dll.close(), Err(winelib_error::Error::Transport(winelib_error::NtStatus(-7))));
             }
             assert_eq!(stage.get(), 6);
+
+            // FreeLibrary failure is a Win32 diagnostic, not transport loss.
+            // Consuming close must not cause a second attempt during drop.
+            let calls = Cell::new(0);
+            let api = Wow64::new(1, 37, |w| {
+                calls.set(calls.get() + 1);
+                Ok(Wow64Reply {
+                    tag: (w[1] >> 32) as u32,
+                    value: if calls.get() == 1 { 75 } else { 0 },
+                    last_error: 6,
+                    ..Default::default()
+                })
+            });
+            let dll = unsafe { Scalar::load(&api, "sample.dll").unwrap() };
+            assert_eq!(dll.close(), Err(winelib_error::Error::Unload(winelib_error::Win32Error(6))));
+            assert_eq!(calls.get(), 2);
         }
     "#).unwrap();
     let exe = dir.join("check");
     assert!(
         Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
             .args(["--edition=2021", "-Dwarnings"])
+            .arg(check)
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(Command::new(exe).status().unwrap().success());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn callback_failure_requires_a_valid_return_slot() {
+    let dir = env::temp_dir().join(format!("winelib-callback-result-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let out = dir.join("api.rs");
+    let contract = r#"
+        pub type Probe = unsafe extern "system" fn(*mut u8) -> i32;
+        pub type Visit = unsafe extern "system" fn(Probe) -> *const u8;
+        pub mod exports { pub use super::Visit as visit; }
+    "#;
+    builder()
+        .abi(contract)
+        .wow64()
+        .target(Target::X86_64)
+        .dynamic_library_name("Sample")
+        .output(&out)
+        .write();
+    let check = dir.join("check.rs");
+    fs::write(
+        &check,
+        r#"
+        include!("api.rs");
+        use winelib_error::{Error, Execution, NtStatus, Result};
+        const _: Result<()> = Ok(());
+        fn main() {
+            let value = std::cell::Cell::new(0x1_0000_0000);
+            let wine = Wow64::new(1, 2, |w| {
+                let tag = (w[1] >> 32) as u32;
+                if w.len() == 4 && w[3] == 1 {
+                    Ok(Wow64Reply { tag, outcome: 3, status: 0xc000000d_u32 as i32,
+                        value: value.get(), last_error: 87 })
+                } else {
+                    Ok(Wow64Reply { tag, value: 1, ..Default::default() })
+                }
+            });
+            let api = unsafe { Sample::load(&wine, "sample.dll").unwrap() };
+            let call = || unsafe { api.visit(&|_| 0).err().unwrap() };
+            let invalid = call();
+            assert_eq!(invalid, Error::ProtocolMismatch);
+            assert_eq!(invalid.execution(), Execution::Unknown);
+            value.set(0xffff_ffff);
+            assert_eq!(call(), Error::CallbackFailed { status: NtStatus(0xc000000d_u32 as i32),
+                value: 0xffff_ffff, last_error: 87 });
+            api.close().unwrap();
+        }
+    "#,
+    )
+    .unwrap();
+    let exe = dir.join("check");
+    assert!(
+        Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .args(["--edition=2018", "-Dwarnings"])
             .arg(check)
             .arg("-o")
             .arg(&exe)

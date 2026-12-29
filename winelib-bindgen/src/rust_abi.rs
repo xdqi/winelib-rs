@@ -149,7 +149,7 @@ impl Metadata {
             if metadata::primitive(&name).is_some()
                 || name.starts_with(metadata::NULLABLE)
                 || !valid_name(&name)
-                || matches!(name.as_str(), "Option" | "Ptr32" | "LoadError" | "core")
+                || matches!(name.as_str(), "Option" | "Ptr32" | "winelib_error" | "core")
                 || !names.insert(name.clone())
             {
                 return Err(format!("reserved or duplicate ABI type {name}"));
@@ -183,7 +183,7 @@ impl Contract {
     fn api_name(&self, name: &str) -> Result<Ident, String> {
         let api = ident(name)?;
         if !valid_name(name)
-            || name == "LoadError"
+            || name == "winelib_error"
             || self.types.items.iter().any(|i| match i {
                 Item::Type(t) => t.ident == api,
                 Item::Struct(s) => s.ident == api,
@@ -248,7 +248,7 @@ impl Contract {
                 fields.push(parse_quote!(#id: Option<#alias>));
                 init.push(parse_quote!(#id: match #lookup {
                     Ok(ptr) => Some(unsafe { ::core::mem::transmute::<*const (), #alias>(ptr) }),
-                    Err(LoadError::MissingExport { code: 127, .. }) => None,
+                    Err(winelib_error::Error::MissingExport { code: winelib_error::Win32Error(127), .. }) => None,
                     Err(e) => return Err(e),
                 }));
                 methods.push(parse_quote!(pub fn #probe(&self) -> bool { self.#id.is_some() }));
@@ -272,7 +272,7 @@ impl Contract {
                     /// Use a trusted DLL and search path. Exports must match the declared
                     /// Windows ABI. All outstanding work, callbacks and references into the
                     /// module must end before dropping this object, which calls FreeLibrary.
-                    pub unsafe fn load(path: &str) -> Result<Self, LoadError> {
+                    pub unsafe fn load(path: &str) -> winelib_error::Result<Self> {
                         let module = unsafe { __winelib_loader::Module::open(path)? };
                         Ok(Self { #(#init,)* __module: module })
                     }
@@ -316,5 +316,5 @@ fn method(name: &Ident, fun: &TypeBareFn, optional: bool) -> Result<syn::ImplIte
 
 pub(super) fn with_loader(code: String, imports: String) -> String {
     let loader = include_str!("loader.rs.in");
-    format!("{code}\n#[allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]\nmod __winelib_loader {{\n{imports}\n{loader}\n}}\npub use self::__winelib_loader::LoadError;\n")
+    format!("{code}\n#[allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]\nmod __winelib_loader {{\n{imports}\n{loader}\n}}\n")
 }

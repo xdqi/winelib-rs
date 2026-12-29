@@ -13,6 +13,7 @@ mod windows {
 
 use core::ffi::c_void;
 use sample::{Row, Sample, Text};
+use winelib::{Error, Win32Error};
 
 #[winelib::callback]
 unsafe fn observe(cookie: *mut c_void, row: *const Row) -> i32 {
@@ -31,19 +32,19 @@ pub extern "C" fn main(_: i32, _: *mut *mut core::ffi::c_char) -> i32 {
         assert!(!loaded());
         assert!(matches!(
             strict::Strict::load(path),
-            Err(strict::LoadError::MissingExport {
+            Err(Error::MissingExport {
                 name: "scale_v2",
-                code: 127
+                code: Win32Error(127)
             })
         ));
         assert!(!loaded());
         assert!(matches!(
             Sample::load(r"Z:\app\not-present.dll"),
-            Err(sample::LoadError::Module(126))
+            Err(Error::Module(Win32Error(126)))
         ));
         assert!(matches!(
             Sample::load("invalid\0path"),
-            Err(sample::LoadError::InvalidPath)
+            Err(Error::InvalidPath)
         ));
         let api = Sample::load(path).unwrap();
         assert!(loaded());

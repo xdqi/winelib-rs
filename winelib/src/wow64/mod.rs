@@ -11,12 +11,16 @@ mod arena;
 #[path = "ptr32.rs"]
 mod guest;
 mod lowmem;
+mod reply;
 mod stack;
 mod transport;
 mod typed;
 
+use crate::error as winelib_error;
 pub use arena::{Arena, Block};
 pub use guest::Ptr32;
+#[doc(hidden)]
+pub use reply::Wow64Reply as Reply;
 use stack::STATUS_UNSUCCESSFUL;
 use std::{ffi::c_void, fmt::Debug, marker::PhantomData};
 pub use typed::WowBox;
@@ -46,13 +50,13 @@ impl Wow64 {
     }
 
     /// Reserve guest-addressable memory for this call. Owners and borrows may
-    /// not escape; copied `Ptr32` values become invalid on release. Errors are
-    /// NTSTATUS values, including errors returned by the closure.
+    /// not escape; copied `Ptr32` values become invalid on release. Closure errors
+    /// take precedence over cleanup failures.
     pub fn with_arena<T>(
         &self,
         bytes: u32,
-        f: impl FnOnce(&Arena<'_>) -> Result<T, i32>,
-    ) -> Result<T, i32> {
+        f: impl FnOnce(&Arena<'_>) -> crate::Result<T>,
+    ) -> crate::Result<T> {
         lowmem::with_arena(bytes, false, f)
     }
 
@@ -68,15 +72,6 @@ impl Wow64 {
     pub unsafe fn invoke(&self, words: &[u64]) -> Result<Reply, i32> {
         unsafe { transport::invoke(words) }
     }
-}
-
-#[doc(hidden)]
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Reply {
-    pub value: u64,
-    pub last_error: u32,
-    pub tag: u32,
 }
 
 #[doc(hidden)]
@@ -115,7 +110,7 @@ struct Startup {
     windows_tid: u32,
     exit_code: i32,
 }
-const _: () = assert!(size_of::<Startup>() == 20 && size_of::<Reply>() == 16);
+const _: () = assert!(size_of::<Startup>() == 20);
 const INVALID: i32 = 0xc000000d_u32 as i32;
 
 /// # Safety
@@ -132,7 +127,7 @@ pub unsafe fn start<T: MainResult>(
         return INVALID;
     }
     let header = unsafe { args.read_unaligned() };
-    if header.version != 1 || header.tag != tag || header.count != count || header.windows_tid == 0
+    if header.version != 2 || header.tag != tag || header.count != count || header.windows_tid == 0
     {
         return INVALID;
     }
@@ -196,8 +191,8 @@ mod tests {
                 })
             }
         }
-        let valid = [1, 42, 2, 123, 1, 0xffff_1234, 0x4567];
-        for (index, wrong) in [(0, 2), (1, 41), (2, u32::MAX), (3, 0), (5, 0), (6, 0)] {
+        let valid = [2, 42, 2, 123, 1, 0xffff_1234, 0x4567];
+        for (index, wrong) in [(0, 1), (1, 41), (2, u32::MAX), (3, 0), (5, 0), (6, 0)] {
             let mut packet = valid;
             packet[index] = wrong;
             assert_eq!(run(&mut packet), INVALID);

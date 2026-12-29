@@ -1,0 +1,18 @@
+#ifndef WINELIB_WOW64_REPLY_V2
+#define WINELIB_WOW64_REPLY_V2
+/* Mirrors wow64/reply.rs. All outcomes travel on a successful transport. */
+struct winelib_reply {
+    uint64_t value;
+    DWORD last_error;
+    uint32_t tag, outcome;
+    LONG status;
+};
+_Static_assert(sizeof(void *) == 4 && sizeof(struct winelib_reply) == 24, "PE32 reply v2");
+enum { WINELIB_REJECTED = 1, WINELIB_WRONG_THREAD = 2, WINELIB_CALLBACK_FAILED = 3 };
+
+static LONG winelib_reject(uint32_t tag, uint32_t outcome)
+{
+    struct winelib_reply reply = {0, 0, tag, outcome, (LONG)0xc000000d};
+    return NtCallbackReturn(&reply, sizeof(reply), 0);
+}
+#endif

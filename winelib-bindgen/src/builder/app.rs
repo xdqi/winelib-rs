@@ -18,8 +18,8 @@ pub fn wow64_app() -> Wow64App {
 pub struct Wow64App(Vec<(String, Bindgen)>);
 
 impl Wow64App {
-    /// Add a Rust module with a `bind(&winelib::Wow64)` constructor. The
-    /// application owns target, output and dispatcher selection.
+    /// Register a module on this application thread. System bindings expose
+    /// `bind(wine)`; dynamic DLLs expose `Api::load(wine, path)` directly.
     pub fn bindings(&mut self, module: &str, bindings: &Bindgen) -> &mut Self {
         self.0.push((module.to_owned(), bindings.clone()));
         self
@@ -52,7 +52,11 @@ impl Wow64App {
                     return Err(format!("duplicate WoW64 API {api}").into());
                 }
             }
-            if binding.guest32 || binding.target.is_some() || binding.output.is_some() {
+            if binding.standalone
+                || binding.guest32
+                || binding.target.is_some()
+                || binding.output.is_some()
+            {
                 return Err("wow64_app sets its own mode, target and output".into());
             }
         }
@@ -97,7 +101,7 @@ pub mod {name} {{ include!("winelib/slot{slot}.rs"); }}"#
         }
         // Include ordering, ABI layouts, callbacks and export policy in the
         // pairing key. It detects accidental mixups, not malicious input.
-        let tag = calls::tag(format!("app-v1:{rust}:{header}:{:?}", pair.keys));
+        let tag = calls::tag(format!("app-v2:{rust}:{header}:{:?}", pair.keys));
         writeln!(
             rust,
             "const __WINELIB_TAG: u32 = {tag};\nconst __WINELIB_COUNT: u32 = {count};"
@@ -108,7 +112,7 @@ pub mod {name} {{ include!("winelib/slot{slot}.rs"); }}"#
 {routes}    0xc000000d_u32 as i32
 }}"#
         )?;
-        writeln!(header, "#define WINELIB_TAG {tag}u\n#define WINELIB_COUNT {count}u\n#define WINELIB_DISPATCHERS {}", table.join(", "))?;
+        writeln!(header, "#define WINELIB_BRIDGE_VERSION 2u\n#define WINELIB_TAG {tag}u\n#define WINELIB_COUNT {count}u\n#define WINELIB_DISPATCHERS {}", table.join(", "))?;
         write_changed(&dir.join("bridge.h"), header)?;
         write_changed(
             &dir.join("bridge.libs"),
@@ -121,31 +125,18 @@ pub mod {name} {{ include!("winelib/slot{slot}.rs"); }}"#
 
 #[derive(Default)]
 pub(super) struct Pairing {
-    slot: usize,
+    pub(super) slot: usize,
     callbacks: bool,
     libraries: BTreeSet<String>,
     keys: Vec<(u32, u32)>,
 }
 
 impl Pairing {
-    pub(super) fn register(&mut self, pe: &calls::Pe, code: &mut String) {
+    pub(super) fn register(&mut self, pe: &calls::Pe, code: &str) {
         self.callbacks = pe.callbacks;
         self.libraries
             .extend(pe.libraries.split_inclusive('\n').map(str::to_owned));
-        self.keys.push((calls::tag(&pe.header), calls::tag(&*code)));
-        writeln!(
-            code,
-            r#"
-/// Bind this module to the current WoW64 application thread.
-pub fn bind(wine: &::winelib::Wow64) -> Wow64<impl Fn(&[u64]) -> Result<Wow64Reply, i32> + '_> {{
-    Wow64::new(wine.dispatcher({}), wine.current_thread_id(), move |words| {{
-        let reply = unsafe {{ wine.invoke(words) }}?;
-        Ok(Wow64Reply {{ value: reply.value, last_error: reply.last_error, tag: reply.tag }})
-    }})
-}}"#,
-            self.slot
-        )
-        .unwrap();
+        self.keys.push((calls::tag(&pe.header), calls::tag(code)));
     }
 }
 

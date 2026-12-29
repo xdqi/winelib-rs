@@ -142,11 +142,10 @@ impl Encoder<'_> {
         if f.unsafety.is_none()
             || f.variadic.is_some()
             || f.lifetimes.is_some()
-            || !f
-                .abi
+            || f.abi
                 .as_ref()
                 .and_then(|a| a.name.as_ref())
-                .is_some_and(|s| s.value() == "system")
+                .is_none_or(|s| s.value() != "system")
         {
             return Err("unsupported ABI signature: expected unsafe extern \"system\" fn".into());
         }

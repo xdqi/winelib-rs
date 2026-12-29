@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <string.h>
 NTSYSAPI LONG NTAPI NtCallbackReturn(void *, ULONG, LONG);
+@REPLY@
 
 /* An opaque, non-recycled instance id crosses the boundary, never an HMODULE
  * or FARPROC. Never hold the registry lock in the loader or during a call. */
@@ -99,18 +100,20 @@ static void wd_leave(struct wd_frame *frame)
 static LONG WINAPI wd_dispatch(void *data, ULONG size)
 {
     uint64_t words[@WORDS@];
-    struct { uint64_t value; DWORD last_error; uint32_t tag; } reply = {0};
+    struct winelib_reply reply = {0};
     struct wd_frame frame;
-    _Static_assert(sizeof(void *) == 4 && sizeof(reply) == 16, "PE32 DLL call ABI");
-    if (!data || size < 24) goto invalid;
-    memcpy(words, data, 24);
-    if ((uint32_t)words[1] != GetCurrentThreadId()) goto invalid;
+    if (!data || size < 16) return NtCallbackReturn(NULL, 0, (LONG)0xc000000d);
+    memcpy(words, data, 16);
     reply.tag = (uint32_t)(words[1] >> 32);
+    if ((uint32_t)words[1] != GetCurrentThreadId())
+        return winelib_reject(reply.tag, WINELIB_WRONG_THREAD);
+    if (size < 24) goto invalid;
+    memcpy(words + 2, (const char *)data + 16, 8);
     if (reply.tag == @OPEN@) {
         uint64_t n = words[2];
         if (n < 2 || n > 32768 || size != 24 + ((n + 3) / 4) * 8) goto invalid;
         WCHAR *path = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)n * sizeof(WCHAR));
-        if (!path) return NtCallbackReturn(NULL, 0, (LONG)0xc0000017);
+        if (!path) { reply.last_error = ERROR_NOT_ENOUGH_MEMORY; goto done; }
         memcpy(path, (const char *)data + 24, (size_t)n * sizeof(WCHAR));
         unsigned i = 0;
         while (i < n && path[i]) ++i;
@@ -124,9 +127,9 @@ static LONG WINAPI wd_dispatch(void *data, ULONG size)
         if (size != 24) goto invalid;
         struct wd_module *m = wd_enter((uint32_t)words[2], NULL);
         if (!m) goto invalid;
-        BOOL ok = FreeLibrary(m->handle);
+        reply.value = FreeLibrary(m->handle) != 0;
+        if (!reply.value) reply.last_error = GetLastError();
         HeapFree(GetProcessHeap(), 0, m);
-        if (!ok) return NtCallbackReturn(NULL, 0, (LONG)0xc0000001);
         goto done;
     }
     memcpy(words, data, size);
@@ -139,11 +142,14 @@ static LONG WINAPI wd_dispatch(void *data, ULONG size)
     }
     reply.last_error = GetLastError();
     wd_leave(&frame);
-    if (frame.status) return NtCallbackReturn(NULL, 0, frame.status);
+    if (frame.status) {
+        reply.outcome = WINELIB_CALLBACK_FAILED;
+        reply.status = frame.status;
+    }
 done:
     return NtCallbackReturn(&reply, sizeof(reply), 0);
 reject:
     wd_leave(&frame);
 invalid:
-    return NtCallbackReturn(NULL, 0, (LONG)0xc000000d);
+    return winelib_reject(reply.tag, WINELIB_REJECTED);
 }

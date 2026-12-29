@@ -1,13 +1,21 @@
 //! Use the same PE32 Rust DLL and contract as the native i386 check.
 use super::{gettid, invoke, stack, Arena, Startup, WowBox};
-use stack::{STATUS_NO_MEMORY, STATUS_UNSUCCESSFUL};
+use stack::STATUS_UNSUCCESSFUL;
 use std::{cell::Cell, ffi::c_void};
 
 #[allow(dead_code, non_camel_case_types, non_snake_case)]
 mod binding {
     include!(env!("WINELIB_DLL_BINDINGS"));
 }
-use binding::{LoadError, Ptr32, Row, Sample, Text, Wow64, Wow64Reply};
+use binding::winelib_error::{Error, Execution, NtStatus, Win32Error};
+use binding::{Ptr32, Row, Sample, Text, Wow64, Wow64Reply};
+
+impl From<Error> for i32 {
+    fn from(error: Error) -> Self {
+        eprintln!("DLL probe failed: {error}");
+        STATUS_UNSUCCESSFUL
+    }
+}
 
 pub(super) unsafe extern "C" fn callback(data: *mut c_void) -> i32 {
     stack::on_app(|| unsafe { binding::dispatch_callback(data) })
@@ -17,9 +25,9 @@ pub(super) fn check(startup: &Startup, arena: &Arena<'_>, tid: i32) -> Result<()
     const PATH: &str = r"Z:\app\i386-windows\sample_provider.dll";
     const INVALID: i32 = 0xc000000d_u32 as i32;
     let name = "sample_provider.dll\0".encode_utf16().collect::<Vec<_>>();
-    let mut wide = WowBox::new_in([0u16; 32], arena).ok_or(STATUS_NO_MEMORY)?;
+    let mut wide = WowBox::new_in([0u16; 32], arena)?;
     wide[..name.len()].copy_from_slice(&name);
-    let name = super::Ptr32::try_from_slice(&mut wide[..]).ok_or(STATUS_UNSUCCESSFUL)?;
+    let name = super::Ptr32::try_from_slice(&mut wide[..])?;
     let loaded = || unsafe {
         startup
             .api()
@@ -32,6 +40,7 @@ pub(super) fn check(startup: &Startup, arena: &Arena<'_>, tid: i32) -> Result<()
     let close = Cell::new([0u64; 3]);
     let last_call = Cell::new([0u64; 6]);
     let wrong_callback = Cell::new(false);
+    let lose_reply = Cell::new(false);
     let wine = Wow64::new(startup.dll_callback, startup.windows_tid, |words| unsafe {
         if words.len() == 3 {
             close.set(words.try_into().unwrap());
@@ -51,25 +60,26 @@ pub(super) fn check(startup: &Startup, arena: &Arena<'_>, tid: i32) -> Result<()
             bad[3] |= 1 << 32;
             return invoke::<Wow64Reply, _>(&bad[..]);
         }
+        if lose_reply.replace(false) {
+            let _: Wow64Reply = invoke(words)?;
+            return Err(INVALID);
+        }
         invoke(words)
     });
     // SAFETY: all DLL calls are synchronous. The path points at the staged
     // fixture, and all data remains in live, disjoint guest allocations.
     unsafe {
         if loaded()?
-            || !matches!(
-                Sample::load(&wine, "bad\0path"),
-                Err(LoadError::InvalidPath)
-            )
+            || !matches!(Sample::load(&wine, "bad\0path"), Err(Error::InvalidPath))
             || !matches!(
                 Sample::load(&wine, r"Z:\app\absent.dll"),
-                Err(LoadError::Module(126))
+                Err(Error::Module(Win32Error(126)))
             )
             || !matches!(
                 Sample::load(&wine, "kernel32.dll"),
-                Err(LoadError::MissingExport {
+                Err(Error::MissingExport {
                     name: "visit_v1",
-                    code: 127
+                    code: Win32Error(127)
                 })
             )
         {
@@ -89,34 +99,73 @@ pub(super) fn check(startup: &Startup, arena: &Arena<'_>, tid: i32) -> Result<()
         {
             return Err(STATUS_UNSUCCESSFUL);
         }
-        let mut text = WowBox::new_in(*b"abc", arena).ok_or(STATUS_NO_MEMORY)?;
+        let mut text = WowBox::new_in(*b"abc", arena)?;
         let mut row = WowBox::new_in(
             Row {
                 tag: 9,
                 score: 1.5,
                 name: Text {
-                    data: Ptr32::try_from_slice(&mut text[..]).ok_or(STATUS_UNSUCCESSFUL)?,
+                    data: Ptr32::try_from_slice(&mut text[..])?,
                     len: 3,
                 },
             },
             arena,
-        )
-        .ok_or(STATUS_NO_MEMORY)?;
-        let ptr = Ptr32::try_from_ptr(&raw mut *row).ok_or(STATUS_UNSUCCESSFUL)?;
-        let mut cookie = WowBox::new_in(0u32, arena).ok_or(STATUS_NO_MEMORY)?;
+        )?;
+        let ptr = Ptr32::try_from_ptr(&raw mut *row)?;
+        let mut cookie = WowBox::new_in(0u32, arena)?;
         let cookie_ptr = Ptr32::from_addr(cookie.as_mut_ptr32().addr());
         println!("WoW64 DLL: row={:#x}", ptr.addr());
         corrupt.set(true);
-        if !matches!(api.visit_v1(ptr, None, Ptr32::null()), Err(INVALID))
+        let rejected = api.visit_v1(ptr, None, Ptr32::null()).err();
+        if rejected != Some(Error::Rejected(NtStatus(INVALID)))
+            || rejected.unwrap().execution() != Execution::NotExecuted
             || api.visit_v1(ptr, None, Ptr32::null())?.value != 17
         {
             return Err(STATUS_UNSUCCESSFUL);
         }
         wrong_callback.set(true);
-        if !matches!(api.visit_v1(ptr, None, Ptr32::null()), Err(INVALID)) {
+        let failed = api.visit_v1(ptr, None, Ptr32::null()).err();
+        // The PE32 trampoline returned zero and the real provider added one.
+        if !matches!(
+            failed,
+            Some(Error::CallbackFailed {
+                status: NtStatus(INVALID),
+                value: 1,
+                last_error: 0x1234_abcd,
+            })
+        ) || failed.unwrap().execution() != Execution::Returned
+        {
             return Err(STATUS_UNSUCCESSFUL);
         }
         let good = last_call.get();
+        // Simulate losing the reply after the DLL ran the observer. The client
+        // cannot use the status to claim rejection or silently retry the call.
+        let visits = Cell::new(0);
+        let visit = |_, _| {
+            visits.set(visits.get() + 1);
+            12
+        };
+        lose_reply.set(true);
+        let lost = api.visit_v1(ptr, Some(&visit), Ptr32::null()).err();
+        if lost != Some(Error::Transport(NtStatus(INVALID)))
+            || lost.unwrap().execution() != Execution::Unknown
+            || visits.get() != 1
+        {
+            return Err(STATUS_UNSUCCESSFUL);
+        }
+        println!("WoW64 DLL: rejected, returned and unknown distinguished for 0xc000000d");
+        let rejected = |words: &[u64]| {
+            let tag = (words[1] >> 32) as u32;
+            let expected = if words[1] as u32 != startup.windows_tid {
+                Error::WrongThread(NtStatus(INVALID))
+            } else {
+                Error::Rejected(NtStatus(INVALID))
+            };
+            invoke::<Wow64Reply, _>(words)
+                .ok()
+                .and_then(|r| r.checked(tag, false).err())
+                == Some(expected)
+        };
         for word in [1, 2, 4] {
             let mut bad = good;
             bad[word] = match word {
@@ -124,15 +173,13 @@ pub(super) fn check(startup: &Startup, arena: &Arena<'_>, tid: i32) -> Result<()
                 2 => close.get()[2], // already closed instance
                 _ => 2,              // invalid callback marker
             };
-            if !matches!(invoke::<Wow64Reply, _>(&bad), Err(INVALID)) {
+            if !rejected(&bad) {
                 return Err(STATUS_UNSUCCESSFUL);
             }
         }
         let mut in_flight_close = close.get();
         in_flight_close[2] = good[2];
-        if in_flight_close[2] == close.get()[2]
-            || !matches!(invoke::<Wow64Reply, _>(&good[..5]), Err(INVALID))
-        {
+        if in_flight_close[2] == close.get()[2] || !rejected(&good[..5]) {
             return Err(STATUS_UNSUCCESSFUL);
         }
         let count = Cell::new(0);
@@ -146,9 +193,7 @@ pub(super) fn check(startup: &Startup, arena: &Arena<'_>, tid: i32) -> Result<()
             {
                 return -1;
             }
-            if count.get() == 0
-                && !matches!(invoke::<Wow64Reply, _>(&in_flight_close), Err(INVALID))
-            {
+            if count.get() == 0 && !rejected(&in_flight_close) {
                 return -4;
             }
             let scaled = api.scale_v1(0x4000_0000_0000_0001, 3);
@@ -156,7 +201,7 @@ pub(super) fn check(startup: &Startup, arena: &Arena<'_>, tid: i32) -> Result<()
                 return -2;
             }
             let inner = api.visit_v1(view, Some(&|_, _| -8), Ptr32::null());
-            if inner.map(|r| r.value) != Ok(-7) {
+            if inner.map(|r| (r.value, r.last_error)) != Ok((-7, 0x1234_abcd)) {
                 return -3;
             }
             count.set(count.get() + 1);
@@ -176,9 +221,7 @@ pub(super) fn check(startup: &Startup, arena: &Arena<'_>, tid: i32) -> Result<()
             return Err(STATUS_UNSUCCESSFUL);
         }
         let next = load()?;
-        if !matches!(invoke::<Wow64Reply, _>(&good), Err(INVALID))
-            || next.visit_v1(ptr, None, Ptr32::null())?.value != 17
-        {
+        if !rejected(&good) || next.visit_v1(ptr, None, Ptr32::null())?.value != 17 {
             return Err(STATUS_UNSUCCESSFUL);
         }
         drop(next);

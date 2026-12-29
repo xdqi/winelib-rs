@@ -160,3 +160,34 @@ fn main(wine: &winelib::Wow64) -> i32 {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[ignore = "requires i686 MinGW"]
+fn reject_missing_or_stale_generated_protocol() {
+    let dir = env::temp_dir().join(format!("winelib-protocol-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let bridge = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/wow64/bridge.c");
+    for version in [
+        "",
+        "#define WINELIB_BRIDGE_VERSION 1u",
+        "#define WINELIB_BRIDGE_VERSION 2u",
+    ] {
+        fs::write(dir.join("bridge.h"), format!("{version}\n#define WINELIB_TAG 1u\n#define WINELIB_COUNT 1u\n#define WINELIB_DISPATCHERS 1u\n")).unwrap();
+        let out = Command::new("i686-w64-mingw32-gcc")
+            .args(["-std=c11", "-fsyntax-only", "-I"])
+            .arg(&dir)
+            .arg(&bridge)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if version.ends_with("2u") {
+            assert!(out.status.success(), "{stderr}");
+        } else {
+            assert!(
+                !out.status.success() && stderr.contains("WoW64 protocol mismatch"),
+                "{stderr}"
+            );
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

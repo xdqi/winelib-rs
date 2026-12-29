@@ -42,8 +42,10 @@ fn generates_paired_calls_and_marshals_guest_values() {
         r#"
         #![allow(nonstandard_style)]
         include!("api.rs");
+        use winelib_error::Result;
+        const _: Result<()> = Ok(());
         fn main() {
-            assert_eq!(core::mem::size_of::<Wow64Reply>(), 16);
+            assert_eq!(core::mem::size_of::<Wow64Reply>(), 24);
             let api = Wow64::new(0xff001234, 37, |words| {
                 assert_eq!(words[0], 0xff001234);
                 assert_eq!(words[1] as u32, 37);
@@ -55,9 +57,9 @@ fn generates_paired_calls_and_marshals_guest_values() {
                     [0xf0001234, 0xff000008] => 1,
                     [a, 4, 2] if *a == (-21i64) as u64 => (-42i64) as u64,
                     [0x8100_0000_0000_0000, 1, 1] => 0x8100_0000_0000_0001,
-                    other => panic!("bad arguments: {other:x?}"),
+                    other => panic!("bad arguments: {:x?}", other),
                 };
-                Ok(Wow64Reply { tag, value, last_error: 87 })
+                Ok(Wow64Reply { tag, value, last_error: 87, ..Default::default() })
             });
             unsafe {
                 assert_eq!(api.GetCurrentProcess().unwrap().value.addr(), u32::MAX);
@@ -72,11 +74,11 @@ fn generates_paired_calls_and_marshals_guest_values() {
                 let high = 0x8100_0000_0000_0000;
                 assert_eq!(api.VerSetConditionMask(high, 1, 1).unwrap().value, high | 1);
                 let wrong = Wow64::new(1, 2, |w| Ok(Wow64Reply {
-                    tag: (w[1] >> 32) as u32 ^ 1, value: 1, last_error: 0,
+                    tag: (w[1] >> 32) as u32 ^ 1, value: 1, ..Default::default()
                 }));
-                assert_eq!(wrong.MulDiv(1, 1, 1).err(), Some(0xc000000d_u32 as i32));
+                assert_eq!(wrong.MulDiv(1, 1, 1).err(), Some(winelib_error::Error::ProtocolMismatch));
                 let failed = Wow64::new(1, 2, |_| Err(-42));
-                assert_eq!(failed.MulDiv(1, 1, 1).err(), Some(-42));
+                assert_eq!(failed.MulDiv(1, 1, 1).err(), Some(winelib_error::Error::Transport(winelib_error::NtStatus(-42))));
             }
         }
     "#,
@@ -85,7 +87,7 @@ fn generates_paired_calls_and_marshals_guest_values() {
     let exe = dir.join("check");
     let status = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
         .args([
-            "--edition=2021",
+            "--edition=2018",
             "-Dwarnings",
             "--target",
             Target::X86_64.triple(),

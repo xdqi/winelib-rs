@@ -2,8 +2,22 @@
 //! `--dll` to exercise a scoped PE32 callback and a nested call on this thread.
 use winelib::{Ptr32, Wow64, WowBox};
 
+struct Host<'a> {
+    windows: windows::Binding<'a>,
+    dll: sample::Sample<'a>,
+}
+
+fn load_sample(wine: &Wow64) -> winelib::Result<Host<'_>> {
+    // SAFETY: load only the matching, trusted PE32 test provider staged with --dll.
+    let dll = unsafe { sample::Sample::load(wine, r"Z:\app\i386-windows\sample_provider.dll") }?;
+    Ok(Host {
+        windows: windows::bind(wine),
+        dll,
+    })
+}
+
 #[winelib::main(wow64)]
-fn main(wine: &Wow64) -> Result<(), i32> {
+fn main(wine: &Wow64) -> winelib::Result<()> {
     let windows = windows::bind(wine);
     let thread = std::thread::current().id();
     // SAFETY: the two system calls use only integer arguments.
@@ -18,28 +32,21 @@ fn main(wine: &Wow64) -> Result<(), i32> {
     if !std::path::Path::new("/app/i386-windows/sample_provider.dll").is_file() {
         return Ok(());
     }
-    let binding = sample::bind(wine);
-    // SAFETY: load only the matching, trusted PE32 test provider staged with --dll.
-    let dll = unsafe { sample::Sample::load(&binding, r"Z:\app\i386-windows\sample_provider.dll") }
-        .map_err(|error| {
-            eprintln!("sample provider: {error:?}");
-            1
-        })?;
+    let Host { windows, dll } = load_sample(wine)?;
     assert!(!dll.has_scale_v2());
     wine.with_arena(65536, |arena| {
-        let mut text = WowBox::new_in(*b"abc", arena).ok_or(1)?;
+        let mut text = WowBox::new_in(*b"abc", arena)?;
         let mut row = WowBox::new_in(
             sample::Row {
                 tag: 9,
                 score: 1.5,
                 name: sample::Text {
-                    data: Ptr32::try_from_slice(&mut text[..]).ok_or(1)?,
+                    data: Ptr32::try_from_slice(&mut text[..])?,
                     len: 3,
                 },
             },
             arena,
-        )
-        .ok_or(1)?;
+        )?;
         let ptr = row.as_mut_ptr32();
         println!("WoW64 row={:#x}", ptr.addr());
         // SAFETY: the DLL borrows the row, its text and both observers only

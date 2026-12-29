@@ -11,6 +11,9 @@ mod arena;
 mod guest;
 #[path = "../../winelib/src/wow64/typed.rs"]
 mod typed;
+#[allow(dead_code)]
+#[path = "../../winelib/src/error.rs"]
+mod winelib_error;
 
 use arena::Arena;
 use guest::Ptr32;
@@ -38,23 +41,35 @@ fn pointer_is_nullable_copyable_and_zero_extended() {
 
 #[test]
 fn checks_alignment_and_the_entire_object_before_narrowing() {
-    assert!(Ptr32::<u32>::try_from_ptr(ptr::without_provenance_mut(3)).is_none());
-    assert!(Ptr32::<u8>::try_from_ptr(ptr::without_provenance_mut(1 << 32)).is_none());
-    assert!(Ptr32::<[u8; 2]>::try_from_ptr(ptr::without_provenance_mut(0xffff_ffff)).is_none());
-    assert!(Ptr32::<[u8; 2]>::try_from_ptr(ptr::without_provenance_mut(usize::MAX)).is_none());
-    assert!(Ptr32::<u8>::try_from_slice(&mut []).is_none());
+    assert!(Ptr32::<u32>::try_from_ptr(ptr::without_provenance_mut(3)).is_err());
+    assert!(Ptr32::<u8>::try_from_ptr(ptr::without_provenance_mut(1 << 32)).is_err());
+    assert!(Ptr32::<[u8; 2]>::try_from_ptr(ptr::without_provenance_mut(0xffff_ffff)).is_err());
+    assert!(Ptr32::<[u8; 2]>::try_from_ptr(ptr::without_provenance_mut(usize::MAX)).is_err());
+    assert_eq!(
+        Ptr32::<u8>::try_from_slice(&mut []).err(),
+        Some(winelib_error::Error::InvalidLayout)
+    );
 }
 
 #[test]
 fn failed_construction_returns_the_reservation() {
     let mut storage = [MaybeUninit::uninit(); 32];
     let arena = Arena::new(&mut storage);
-    assert!(WowBox::new_in((), &arena).is_none());
-    assert!(WowBox::new_in([1u8; 33], &arena).is_none());
+    assert_eq!(
+        WowBox::new_in((), &arena).err(),
+        Some(winelib_error::Error::InvalidLayout)
+    );
+    assert_eq!(
+        WowBox::new_in([1u8; 33], &arena).err(),
+        Some(winelib_error::Error::ArenaExhausted)
+    );
     if storage_address_is_high(&arena) {
-        assert!(WowBox::new_in(1u8, &arena).is_none());
+        assert_eq!(
+            WowBox::new_in(1u8, &arena).err(),
+            Some(winelib_error::Error::InvalidPointer)
+        );
     }
-    assert!(arena.alloc_zeroed(Layout::new::<[u8; 32]>()).is_some());
+    assert!(arena.alloc_zeroed(Layout::new::<[u8; 32]>()).is_ok());
 }
 
 fn storage_address_is_high(arena: &Arena<'_>) -> bool {
@@ -113,7 +128,7 @@ fn drop_runs_before_reuse_and_padding_can_be_zeroed_again() {
             assert!(self
                 .arena
                 .alloc_zeroed(Layout::new::<[u8; 4096]>())
-                .is_none());
+                .is_err());
             self.drops.set(self.drops.get() + 1);
         }
     }

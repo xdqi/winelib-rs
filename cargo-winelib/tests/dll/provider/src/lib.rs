@@ -22,7 +22,19 @@ pub unsafe extern "system" fn visit_v1(
         return -1;
     }
     match observer {
-        Some(f) => unsafe { f(cookie, row) + 1 },
+        Some(f) => {
+            let observed = unsafe { f(cookie, row) };
+            // Stamp the result after re-entry to detect stale or lost last-error snapshots.
+            #[cfg(windows)]
+            unsafe {
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn SetLastError(code: u32);
+                }
+                SetLastError(0x1234_abcd);
+            }
+            observed + 1
+        }
         None => 17,
     }
 }

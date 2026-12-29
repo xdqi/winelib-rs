@@ -1,6 +1,9 @@
 //! Test the allocator against ordinary storage, without Wine or a PE compiler.
 #[path = "../../winelib/src/wow64/arena.rs"]
 mod arena;
+#[allow(dead_code)]
+#[path = "../../winelib/src/error.rs"]
+mod winelib_error;
 
 use arena::Arena;
 use std::alloc::Layout;
@@ -23,7 +26,7 @@ fn aligns_absolute_addresses_and_reuses_padding() {
     let gap = arena.alloc_zeroed(layout(4095, 1)).unwrap();
     assert_eq!(gap.as_ptr().addr(), start + 1);
     assert!(gap.iter().chain(page.iter()).all(|b| *b == 0));
-    assert!(arena.alloc_zeroed(layout(1, 1)).is_none());
+    assert!(arena.alloc_zeroed(layout(1, 1)).is_err());
 }
 
 #[test]
@@ -40,7 +43,7 @@ fn reclaims_holes_in_any_order_without_touching_live_neighbors() {
     last.fill(4);
     let hole = second.as_ptr().addr();
     drop(second);
-    assert!(arena.alloc_zeroed(layout(25, 1)).is_none());
+    assert!(arena.alloc_zeroed(layout(25, 1)).is_err());
     drop(third);
     let combined = arena.alloc_zeroed(layout(48, 1)).unwrap();
     assert_eq!(combined.as_ptr().addr(), hole);
@@ -56,9 +59,9 @@ fn invalid_or_oversized_requests_leave_the_pool_usable() {
     let mut storage = [MaybeUninit::uninit(); 32];
     let arena = Arena::new(&mut storage);
     for request in [layout(0, 8), layout(33, 1), layout(isize::MAX as usize, 1)] {
-        assert!(arena.alloc_zeroed(request).is_none());
+        assert!(arena.alloc_zeroed(request).is_err());
     }
-    assert!(arena.alloc_zeroed(layout(32, 1)).is_some());
+    assert!(arena.alloc_zeroed(layout(32, 1)).is_ok());
 }
 
 #[test]

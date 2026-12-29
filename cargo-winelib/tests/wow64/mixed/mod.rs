@@ -4,7 +4,7 @@ mod native;
 
 use super::{gettid, invoke, stack, Arena, Ptr32, Startup, WowBox, FILETIME, SYSTEMTIME};
 use native::Plan;
-use stack::{STATUS_NO_MEMORY, STATUS_UNSUCCESSFUL as FAILED};
+use stack::STATUS_UNSUCCESSFUL as FAILED;
 use std::ffi::CStr;
 
 #[repr(C)]
@@ -65,9 +65,9 @@ pub fn initialize(windows: &Startup) -> Result<Ready<'_>, i32> {
 impl Ready<'_> {
     pub fn check(&self, arena: &Arena<'_>, tid: i32, round: u32) -> Result<(), i32> {
         let api = self.0.api();
-        let mut stamp = WowBox::new_in(u64::MAX, arena).ok_or(STATUS_NO_MEMORY)?;
-        let mut time = WowBox::new_in(SYSTEMTIME::default(), arena).ok_or(STATUS_NO_MEMORY)?;
-        let mut back = WowBox::new_in(FILETIME::default(), arena).ok_or(STATUS_NO_MEMORY)?;
+        let mut stamp = WowBox::new_in(u64::MAX, arena)?;
+        let mut time = WowBox::new_in(SYSTEMTIME::default(), arena)?;
+        let mut back = WowBox::new_in(FILETIME::default(), arena)?;
         let address = stamp.as_mut_ptr32().addr();
         if round == 0 {
             println!("WoW64 mixed: shared FILETIME={address:#x}");

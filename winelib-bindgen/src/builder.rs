@@ -27,6 +27,7 @@ pub struct Bindgen {
     output: Option<PathBuf>,
     guest32: bool,
     wow64: bool,
+    standalone: bool,
     abi: Option<String>,
     dynamic: Option<String>,
     optional: BTreeSet<String>,
@@ -49,8 +50,15 @@ impl Bindgen {
         self
     }
 
+    /// Embed error types for a native dynamic loader without a `winelib` dependency.
+    /// Hand-wired `.wow64()` and `.guest32()` already use embedded types.
+    pub fn standalone(&mut self) -> &mut Self {
+        self.standalone = true;
+        self
+    }
+
     /// Allow a selected export to be absent and add a `has_<name>()` probe.
-    /// Returns `Option<T>` natively or `Result<Option<Wow64Result<T>>, i32>`
+    /// Returns `Option<T>` natively or `winelib_error::Result<Option<Wow64Result<T>>>`
     /// across WoW64. Other exports are required.
     pub fn optional(&mut self, name: &str) -> &mut Self {
         self.optional.insert(name.to_owned());
@@ -129,6 +137,7 @@ impl Bindgen {
         if (self.guest32 || self.wow64) && target != Target::X86_64 {
             return Err("Win32 guest bindings require a Linux x86-64 consumer".into());
         }
+        let app_slot = app.as_ref().map(|pair| pair.slot);
         if let Some(source) = &self.abi {
             if self.guest32
                 && (self.dynamic.is_some() || !self.optional.is_empty() || !self.filters.is_empty())
@@ -149,13 +158,15 @@ impl Bindgen {
                     self.dynamic.as_deref().unwrap(),
                     &self.optional,
                     &metadata.bytes,
+                    app_slot,
                 )?;
                 let mut changed = write_changed(&output.with_extension("winmd"), &metadata.bytes)?;
                 changed |= write_pair(&output, code, pe, app)?;
                 return Ok(changed);
             }
             let (code, libraries) = if let Some(name) = &self.dynamic {
-                let code = contract.native(target, name, &self.optional)?;
+                let mut code = contract.native(target, name, &self.optional)?;
+                guest::add_errors(&mut code, !self.standalone);
                 let (_, raw) = windows_bindgen::builder()
                     .sys()
                     .filters([
@@ -209,7 +220,7 @@ impl Bindgen {
             }
             if self.wow64 {
                 let requested = self.filters.iter().map(|s| short_name(s)).collect();
-                let pe = calls::generate(&mut guest, &requested)?;
+                let pe = calls::generate(&mut guest, &requested, app_slot)?;
                 return write_pair(&output, guest.code, pe, app);
             }
             guest::add_pointer(&mut guest.code, false);
@@ -246,7 +257,12 @@ fn write_pair(
 ) -> Result<bool, Box<dyn std::error::Error>> {
     guest::add_pointer(&mut code, app.is_some());
     if let Some(app) = app {
-        app.register(&pe, &mut code);
+        code.push_str("\nuse ::winelib::wow64::Reply as Wow64Reply;\n");
+        app.register(&pe, &code);
+    } else {
+        code.push_str("\nmod __winelib_reply {\n");
+        code.push_str(include_str!("../../winelib/src/wow64/reply.rs"));
+        code.push_str("}\npub use self::__winelib_reply::Wow64Reply;\n");
     }
     let mut changed = write_changed(&output.with_extension("pe32.h"), pe.header)?;
     changed |= write_changed(&output.with_extension("pe32.libs"), pe.libraries)?;
@@ -271,6 +287,19 @@ fn write_changed(path: &Path, content: impl AsRef<[u8]>) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_reply_module_as_a_dynamic_api_name() {
+        let dir = env::temp_dir().join(format!("winelib-reply-name-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let err = builder().target(Target::X86_64).output(dir.join("api.rs"))
+            .abi(r#"pub type F = unsafe extern "system" fn(); pub mod exports { pub use super::F as f; }"#)
+            .dynamic_library_name("__winelib_reply").wow64().try_write().unwrap_err();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(err
+            .to_string()
+            .contains("reserved WoW64 binding name __winelib_reply"));
+    }
 
     #[test]
     fn reject_bad_contracts_before_writing() {

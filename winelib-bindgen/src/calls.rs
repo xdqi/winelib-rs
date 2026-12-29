@@ -140,7 +140,10 @@ fn method(import: Import, aliases: &BTreeMap<String, Type>) -> Result<Method, St
                 Slot::Integer("uint64_t") => (parse_quote!(__reply.value), ""),
                 Slot::Integer(_) => (parse_quote!(__reply.value as #ty), "(uint64_t)"),
                 Slot::Pointer => (
-                    parse_quote!(Ptr32::from_addr(__reply.value as u32)),
+                    parse_quote!(Ptr32::from_addr(
+                        <u32 as ::core::convert::TryFrom<u64>>::try_from(__reply.value)
+                            .map_err(|_| winelib_error::Error::ProtocolMismatch)?
+                    )),
                     "(uintptr_t)",
                 ),
             };
@@ -154,7 +157,7 @@ fn method(import: Import, aliases: &BTreeMap<String, Type>) -> Result<Method, St
     };
     let signature = encodings.join(",");
     let tag = tag(format!(
-        "wow64-v1:{name}:{lib}!{export}({signature})->{encoding}"
+        "wow64-v2:{name}:{lib}!{export}({signature})->{encoding}"
     ));
     let size = 8 * (2 + inputs.len());
     let case = format!("    case 0x{tag:08x}u:\n        if (size != {size}) goto invalid;\n{checks}        {assignment}\n        break;\n");
@@ -162,8 +165,8 @@ fn method(import: Import, aliases: &BTreeMap<String, Type>) -> Result<Method, St
         /// # Safety
         /// Use the matching PE32 dispatcher on the active Wine thread. Uphold the
         /// Windows API contract, including validity and lifetimes of guest memory.
-        pub unsafe fn #name(&self, #inputs) -> Result<Wow64Result<#ret>, i32> {
-            let __reply = self.__winelib_invoke(#tag, [0, 0, #(#packed),*])?;
+        pub unsafe fn #name(&self, #inputs) -> winelib_error::Result<Wow64Result<#ret>> {
+            let __reply = unsafe { self.__winelib_invoke(#tag, None, [0, 0, #(#packed),*]) }?;
             Ok(Wow64Result { value: #value, last_error: __reply.last_error })
         }
     };
@@ -175,7 +178,11 @@ fn method(import: Import, aliases: &BTreeMap<String, Type>) -> Result<Method, St
     })
 }
 
-pub(super) fn generate(guest: &mut guest::Guest, requested: &BTreeSet<&str>) -> Result<Pe, String> {
+pub(super) fn generate(
+    guest: &mut guest::Guest,
+    requested: &BTreeSet<&str>,
+    app_slot: Option<usize>,
+) -> Result<Pe, String> {
     let mut methods = Vec::new();
     let mut cases = String::new();
     let mut libraries = BTreeSet::new();
@@ -198,9 +205,10 @@ pub(super) fn generate(guest: &mut guest::Guest, requested: &BTreeSet<&str>) -> 
     if methods.is_empty() {
         return Err("wow64 requires at least one Win32 function".into());
     }
-    let host = transport(methods);
+    let host = transport(methods, app_slot);
     guest.code.push_str(&prettyplease::unparse(&host));
     let header = include_str!("dispatch.h.in")
+        .replace("@REPLY@", include_str!("reply.h.in"))
         .replace("@WORDS@", &words.to_string())
         .replace("@CASES@", &cases);
     let mut flags = String::new();
@@ -214,50 +222,80 @@ pub(super) fn generate(guest: &mut guest::Guest, requested: &BTreeSet<&str>) -> 
     })
 }
 
-pub(crate) fn transport(methods: Vec<ImplItemFn>) -> syn::File {
-    let host: syn::File = parse_quote! {
-        /// Reply copied out of the PE32 callback stack by the synchronous transport.
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        pub struct Wow64Reply {
-            pub value: u64,
-            pub last_error: u32,
-            pub tag: u32,
-        }
+/// Application bindings own a runtime borrow; only standalone output accepts
+/// a user-provided transport. Both paths use the same packet and reply checks.
+pub(crate) fn transport(methods: Vec<ImplItemFn>, app_slot: Option<usize>) -> syn::File {
+    let (mut host, mut implementation, send): (syn::File, syn::ItemImpl, syn::Block) =
+        if let Some(slot) = app_slot {
+            let (types, implementation) = if methods.is_empty() {
+                // A dynamic DLL stores this by value; no second lifetime or public bind().
+                (
+                    parse_quote! { struct __WinelibBinding<'a> { wine: &'a ::winelib::Wow64 } },
+                    parse_quote! { impl __WinelibBinding<'_> {} },
+                )
+            } else {
+                (
+                    parse_quote! {
+                        pub struct Binding<'a> { wine: &'a ::winelib::Wow64 }
+                        pub fn bind(wine: &::winelib::Wow64) -> Binding<'_> { Binding { wine } }
+                    },
+                    parse_quote! { impl Binding<'_> {} },
+                )
+            };
+            (
+                types,
+                implementation,
+                parse_quote! {{
+                    words[0] = self.wine.dispatcher(#slot);
+                    words[1] = (u64::from(tag) << 32) | u64::from(self.wine.current_thread_id());
+                    unsafe { self.wine.invoke(words) }
+                }},
+            )
+        } else {
+            (
+                parse_quote! {
+                    /// The callback is the PE32 address of the matching generated dispatcher.
+                    pub struct Wow64<F> { callback: u64, windows_tid: u32, invoke: F }
+                },
+                parse_quote! {
+                    impl<F: Fn(&[u64]) -> ::core::result::Result<Wow64Reply, i32>> Wow64<F> {
+                        /// The transport must copy the reply before re-entering Wine.
+                        pub fn new(callback: u64, windows_tid: u32, invoke: F) -> Self {
+                            Self { callback, windows_tid, invoke }
+                        }
+                    }
+                },
+                parse_quote! {{
+                    words[0] = self.callback;
+                    words[1] = (u64::from(tag) << 32) | u64::from(self.windows_tid);
+                    (self.invoke)(words)
+                }},
+            )
+        };
+    host.items.push(parse_quote! {
         /// Transport success does not imply Windows API success.
         pub struct Wow64Result<T> {
             pub value: T,
             pub last_error: u32,
         }
-        /// The callback is the PE32 address of the matching generated dispatcher.
-        pub struct Wow64<F> {
-            callback: u64,
-            windows_tid: u32,
-            invoke: F,
+    });
+    implementation
+        .attrs
+        .push(parse_quote!(#[allow(non_snake_case, clippy::too_many_arguments)]));
+    implementation.items.push(parse_quote! {
+        unsafe fn __winelib_invoke<const N: usize>(&self, tag: u32, callback_max: Option<u64>, mut words: [u64; N]) -> winelib_error::Result<Wow64Reply> {
+            unsafe { self.__winelib_exchange(tag, callback_max, &mut words) }
         }
-        #[allow(non_snake_case, clippy::too_many_arguments)]
-        impl<F: Fn(&[u64]) -> Result<Wow64Reply, i32>> Wow64<F> {
-            /// The transport must synchronously copy the reply before re-entering Wine.
-            pub fn new(callback: u64, windows_tid: u32, invoke: F) -> Self {
-                Self { callback, windows_tid, invoke }
-            }
-
-            // Wine consumes the first word as dispatch_callback_params.callback.
-            fn __winelib_invoke<const N: usize>(&self, tag: u32, mut words: [u64; N]) -> Result<Wow64Reply, i32> {
-                self.__winelib_exchange(tag, &mut words)
-            }
-
-            fn __winelib_exchange(&self, tag: u32, words: &mut [u64]) -> Result<Wow64Reply, i32> {
-                words[0] = self.callback;
-                words[1] = (u64::from(tag) << 32) | u64::from(self.windows_tid);
-                let reply = (self.invoke)(words)?;
-                if reply.tag != tag {
-                    return Err(0xc000000d_u32 as i32);
-                }
-                Ok(reply)
-            }
-            #(#methods)*
+    });
+    implementation.items.push(parse_quote! {
+        unsafe fn __winelib_exchange(&self, tag: u32, callback_max: Option<u64>, words: &mut [u64]) -> winelib_error::Result<Wow64Reply> {
+            let reply = #send.map_err(|status| winelib_error::Error::Transport(winelib_error::NtStatus(status)))?;
+            reply.checked(tag, callback_max.is_some_and(|max| reply.value <= max))
         }
-    };
+    });
+    implementation
+        .items
+        .extend(methods.into_iter().map(syn::ImplItem::Fn));
+    host.items.push(syn::Item::Impl(implementation));
     host
 }

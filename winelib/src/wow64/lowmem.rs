@@ -1,4 +1,5 @@
 //! One Wine-managed allocation, borrowed synchronously by PE32.
+use super::winelib_error::{Error, NtStatus};
 use super::{stack, STATUS_UNSUCCESSFUL};
 use std::{mem::size_of, ptr, slice};
 
@@ -97,11 +98,14 @@ fn release(base: *mut u8, verify: bool) -> i32 {
 }
 
 /// The arena and all its blocks borrow the mapping. The closure cannot return them.
-pub fn with_arena<T>(
+pub fn with_arena<T, E: From<Error>>(
     len: u32,
     trace: bool,
-    use_arena: impl FnOnce(&super::arena::Arena<'_>) -> Result<T, i32>,
-) -> Result<T, i32> {
+    use_arena: impl FnOnce(&super::arena::Arena<'_>) -> Result<T, E>,
+) -> Result<T, E> {
+    if len == 0 {
+        return Err(Error::InvalidLayout.into());
+    }
     let mut info = SystemBasicInfo::default();
     let mut base = ptr::null_mut();
     let mut size = len as usize;
@@ -115,7 +119,7 @@ pub fn with_arena<T>(
         if status != 0 {
             return status;
         }
-        if len == 0 || info.highest == 0 || info.highest > u32::MAX as usize {
+        if info.highest == 0 || info.highest > u32::MAX as usize {
             return STATUS_UNSUCCESSFUL;
         }
         // Match Wine's WoW64 mask. Top-down placement exercises bit 31 on LAA images.
@@ -130,7 +134,7 @@ pub fn with_arena<T>(
         )
     });
     if status != 0 {
-        return Err(status);
+        return Err(Error::Map(NtStatus(status)).into());
     }
 
     // Check the entire page-rounded mapping, not just the address we narrow to u32.
@@ -152,13 +156,16 @@ pub fn with_arena<T>(
         let storage = unsafe { slice::from_raw_parts_mut(base.cast(), len as usize) };
         use_arena(&super::arena::Arena::new(storage))
     } else {
-        Err(STATUS_UNSUCCESSFUL)
+        Err(Error::InvalidPointer.into())
     };
     // Even a failed callback must release the allocation before leaving the Wine thread.
     let status = release(base, trace);
     if status != 0 {
-        eprintln!("WoW64 buffer release or verification failed: {status:#x}");
-        return Err(status);
+        let cleanup = Error::Release(NtStatus(status));
+        if result.is_err() {
+            eprintln!("{cleanup}");
+        }
+        return result.and(Err(cleanup.into()));
     }
     if trace {
         println!("WoW64 buffer: MEM_FREE verified");

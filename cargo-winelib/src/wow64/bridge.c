@@ -10,6 +10,10 @@ extern uint64_t __wine_unixlib_handle;
 extern LONG (WINAPI *__wine_unix_call_dispatcher)(uint64_t, unsigned int, void *);
 #include "bridge.h"
 
+#if !defined(WINELIB_BRIDGE_VERSION) || WINELIB_BRIDGE_VERSION != 2
+#error "WoW64 protocol mismatch: rebuild with a matching winelib-bindgen"
+#endif
+
 struct startup {
     uint32_t version, tag, count, windows_tid;
     int32_t exit_code;
@@ -26,7 +30,8 @@ __declspec(dllexport) int start_rust(void)
         return 1;
     }
     struct startup args = {
-        1, WINELIB_TAG, WINELIB_COUNT, GetCurrentThreadId(), 1, { WINELIB_DISPATCHERS }
+        WINELIB_BRIDGE_VERSION, WINELIB_TAG, WINELIB_COUNT, GetCurrentThreadId(), 1,
+        { WINELIB_DISPATCHERS }
     };
     status = __wine_unix_call_dispatcher(__wine_unixlib_handle, 0, &args);
     if (status || GetCurrentThreadId() != args.windows_tid) {

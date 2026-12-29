@@ -44,10 +44,10 @@ fn pack(slot: Slot, value: Expr) -> Expr {
     }
 }
 
-fn unpack(slot: Slot, ty: &Type, value: Expr) -> Expr {
+fn unpack(slot: Slot, ty: &Type, value: Expr, invalid: Expr) -> Expr {
     match slot {
         Slot::Pointer => {
-            parse_quote!(Ptr32::from_addr(u32::try_from(#value).map_err(|_| 0xc000000d_u32 as i32)?))
+            parse_quote!(Ptr32::from_addr(<u32 as ::core::convert::TryFrom<u64>>::try_from(#value).map_err(|_| #invalid)?))
         }
         Slot::Integer("uint64_t") => value,
         Slot::Integer(_) => parse_quote!((#value) as #ty),
@@ -117,7 +117,12 @@ impl Pair {
             let slot = calls::slot(&a.ty, &self.aliases)?;
             let mut ty = a.ty.clone();
             guest::rewrite(&mut ty)?;
-            args.push(unpack(slot, &ty, parse_quote!(args[#i])));
+            args.push(unpack(
+                slot,
+                &ty,
+                parse_quote!(args[#i]),
+                parse_quote!(0xc000000d_u32 as i32),
+            ));
             types.push(ty);
             params.push(format!("{} x{i}", c_type(Some(slot))));
             let cast = if matches!(slot, Slot::Pointer) {
@@ -225,7 +230,15 @@ impl Pair {
         let c_ret = c_type(slot);
         let c_types = c_arguments(c_types);
         writeln!(self.cases,"    case {tag}u: {{\n        if (size != {size} || !m->symbols[{index}]) goto reject;\n{checks}        {c_ret} (WINAPI *fn)({c_types});\n        memcpy(&fn, &m->symbols[{index}], sizeof(fn));\n        {statement}\n        break;\n    }}").unwrap();
-        let call: Expr = parse_quote!(self.wine.__winelib_invoke(#tag, [0, 0, u64::from(self.module), #(#packed),*]));
+        // Callback errors bypass normal result unpacking. A pointer must still
+        // fit in PE32, and a void export never writes its return slot.
+        let callback_max: Expr = match (callbacks.is_empty(), slot) {
+            (true, _) => parse_quote!(None),
+            (_, None) => parse_quote!(Some(0)),
+            (_, Some(Slot::Pointer)) => parse_quote!(Some(u64::from(u32::MAX))),
+            (_, Some(Slot::Integer(_))) => parse_quote!(Some(u64::MAX)),
+        };
+        let call: Expr = parse_quote!(unsafe { self.wine.__winelib_invoke(#tag, #callback_max, [0, 0, u64::from(self.module), #(#packed),*]) });
         let call: Expr = if callbacks.is_empty() {
             call
         } else {
@@ -235,7 +248,12 @@ impl Pair {
             }, || #call))
         };
         let value: Expr = if let Some(slot) = slot {
-            unpack(slot, &ret, parse_quote!(reply.value))
+            unpack(
+                slot,
+                &ret,
+                parse_quote!(reply.value),
+                parse_quote!(winelib_error::Error::ProtocolMismatch),
+            )
         } else {
             parse_quote!(())
         };
@@ -254,7 +272,7 @@ impl Pair {
             /// # Safety
             /// Uphold the DLL ABI. Keep guest memory live, aligned and accessible.
             /// Callbacks must be synchronous on this thread and must not unwind.
-            pub unsafe fn #name(&self, #(#params),*) -> Result<#output, i32> {
+            pub unsafe fn #name(&self, #(#params),*) -> winelib_error::Result<#output> {
                 #check
                 let reply = #call?;
                 Ok(#result)
@@ -269,6 +287,7 @@ impl Contract {
         name: &str,
         optional: &BTreeSet<String>,
         metadata: &[u8],
+        app_slot: Option<usize>,
     ) -> Result<(String, calls::Pe), String> {
         self.api_name(name)?;
         for reserved in [
@@ -277,6 +296,8 @@ impl Contract {
             "Wow64Result",
             "dispatch_callback",
             "__winelib_scope",
+            "__winelib_reply",
+            "__WinelibBinding",
         ] {
             if name == reserved
                 || self.types.items.iter().any(|item| match item {
@@ -303,7 +324,7 @@ impl Contract {
         // Include type layouts and symbol policy in every dispatch key. A stale
         // client must not silently use a table with different slot assignments.
         let fingerprint = calls::tag(metadata);
-        let mut key = format!("dll-v1:{name}:{fingerprint}");
+        let mut key = format!("dll-v2:{name}:{fingerprint}");
         for symbol in self.exports.keys() {
             write!(key, ":{symbol}:{}", u8::from(optional.contains(symbol))).unwrap();
         }
@@ -351,7 +372,7 @@ impl Contract {
         let mut callbacks = String::new();
         let count = self.exports.len();
         let mut code = self.guest()?;
-        code.push_str(&prettyplease::unparse(&calls::transport(vec![])));
+        code.push_str(&prettyplease::unparse(&calls::transport(vec![], app_slot)));
         if !pair.callbacks.is_empty() {
             callbacks.push_str(CALLBACK);
             callbacks.push_str(&pair.callbacks);
@@ -361,7 +382,26 @@ impl Contract {
             );
         }
         let methods: syn::File = parse_quote! { #(#methods)* };
-        let host = include_str!("dll.rs.in")
+        let template = include_str!("dll.rs.in");
+        let host = if app_slot.is_some() {
+            template
+                .replace("@GENERIC@", "")
+                .replace("@ARG@", "")
+                .replace("@BINDING@", "__WinelibBinding<'a>")
+                .replace("@CONTEXT@", "&'a ::winelib::Wow64")
+                .replace("@BIND@", "let wine = __WinelibBinding { wine };")
+        } else {
+            template
+                .replace(
+                    "@GENERIC@",
+                    ", F: Fn(&[u64]) -> ::core::result::Result<Wow64Reply, i32>",
+                )
+                .replace("@ARG@", ", F")
+                .replace("@BINDING@", "&'a Wow64<F>")
+                .replace("@CONTEXT@", "&'a Wow64<F>")
+                .replace("@BIND@", "")
+        };
+        let host = host
             .replace("@API@", name)
             .replace("@OPEN@", &open.to_string())
             .replace("@CLOSE@", &close.to_string())
@@ -371,6 +411,7 @@ impl Contract {
             &syn::parse_file(&host).map_err(|e| e.to_string())?,
         ));
         let header = include_str!("dll.h.in")
+            .replace("@REPLY@", include_str!("../reply.h.in"))
             .replace("@OPEN@", &format!("{open}u"))
             .replace("@CLOSE@", &format!("{close}u"))
             .replace("@COUNT@", &count.to_string())

@@ -1,4 +1,5 @@
 // Embedded in guest bindings. Keep this helper independent of the generator.
+use super::winelib_error::{Error, Result};
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of, size_of_val};
 use core::ptr;
@@ -44,25 +45,26 @@ impl<T> Ptr32<T> {
     }
 
     /// Check numeric representability only, not whether the memory is mapped.
-    pub fn try_from_ptr(pointer: *mut T) -> Option<Self> {
+    pub fn try_from_ptr(pointer: *mut T) -> Result<Self> {
         if pointer.is_null() {
-            return Some(Self::null());
+            return Ok(Self::null());
         }
         Self::from_range(pointer, size_of::<T>())
     }
 
-    pub fn try_from_slice(slice: &mut [T]) -> Option<Self> {
+    pub fn try_from_slice(slice: &mut [T]) -> Result<Self> {
         let size = size_of_val(slice);
         Self::from_range(slice.as_mut_ptr(), size)
     }
 
-    fn from_range(pointer: *mut T, bytes: usize) -> Option<Self> {
+    fn from_range(pointer: *mut T, bytes: usize) -> Result<Self> {
         let address = pointer.expose_provenance();
-        let last = address.checked_add(bytes.checked_sub(1)?)?;
+        let offset = bytes.checked_sub(1).ok_or(Error::InvalidLayout)?;
+        let last = address.checked_add(offset).ok_or(Error::InvalidPointer)?;
         if last > u32::MAX as usize || !address.is_multiple_of(align_of::<T>()) {
-            return None;
+            return Err(Error::InvalidPointer);
         }
-        Some(Self(address as u32, PhantomData))
+        Ok(Self(address as u32, PhantomData))
     }
 }
 

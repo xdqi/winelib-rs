@@ -98,7 +98,7 @@ fn main() {
 ```rust
 // src/lib.rs
 #[winelib::main(wow64)]
-fn main(wine: &winelib::Wow64) -> Result<(), i32> {
+fn main(wine: &winelib::Wow64) -> winelib::Result<()> {
     let windows = windows::bind(wine);
     let answer = unsafe { windows.MulDiv(14, 9, 3)? };
     assert_eq!(answer.value, 42);
@@ -108,7 +108,53 @@ fn main(wine: &winelib::Wow64) -> Result<(), i32> {
 
 Register each binding once in [build.rs](hello-wow64/build.rs), using distinct Rust module and dynamic API names. The entry macro includes those modules and exports the Unix call table. Return `()`, an `i32` exit code, or a `Result` with a debug-printable error. An error is printed and exits with status 1. The context is neither `Send` nor `Sync` and cannot outlive `main`.
 
-For a [shared DLL ABI](#binding-a-custom-dll-from-a-rust-abi), pass `builder().abi(sample_abi::ABI).dynamic_library_name("Sample").optional("scale_v2")` to `.bindings("sample", ...)`. Use `sample::bind(wine)` and `unsafe { sample::Sample::load(&binding, path) }`. The [example application](hello-wow64/src/lib.rs) passes a nested record allocated by `WowBox::new_in` inside `wine.with_arena(...)`. All modules share `winelib::Ptr32`. The arena releases its guest mapping when the closure returns; a copied address does **not** keep it alive. Callbacks must finish on the same thread before the DLL call returns. See [supported slots and error handling](#dynamic-pe32-dlls-from-elf64).
+For a [shared DLL ABI](#binding-a-custom-dll-from-a-rust-abi), pass `builder().abi(sample_abi::ABI).dynamic_library_name("Sample").optional("scale_v2")` to `.bindings("sample", ...)`. Load the DLL directly from the runtime. Only system modules use `bind(wine)`:
+
+```rust
+struct Host<'a> {
+    windows: windows::Binding<'a>,
+    dll: sample::Sample<'a>,
+}
+
+fn load_sample(wine: &winelib::Wow64) -> winelib::Result<Host<'_>> {
+    // SAFETY: the bundle contains the trusted, matching provider.
+    let dll = unsafe { sample::Sample::load(wine, r"Z:\app\i386-windows\sample_provider.dll") }?;
+    Ok(Host { windows: windows::bind(wine), dll })
+}
+```
+
+Both fields borrow the runtime, not a local binding or the DLL path. They stay on the Wine thread. When migrating from `Sample<'a, F>`, remove the transport parameter and the dynamic module's `bind` step. For a custom transport, use [standalone generation](#dynamic-pe32-dlls-from-elf64) instead.
+
+The [example application](hello-wow64/src/lib.rs) passes a nested record allocated by `WowBox::new_in` inside `wine.with_arena(...)`. All modules share `winelib::Ptr32`. The arena releases its guest mapping when the closure returns; a copied address does **not** keep it alive. Callbacks must finish on the same thread before the DLL call returns.
+
+### Errors and execution state
+
+Use `winelib::Result<T>` and `?` across `wow64_app()` modules, native dynamic
+loaders and guest memory operations. `winelib::Error` implements `Display` and
+`std::error::Error`. `NtStatus(i32)` and `Win32Error(u32)` retain the original
+codes. A successful bridge reply is **not** a decision about the DLL's own
+return value. In particular, `last_error` can be nonzero even on success.
+
+For a failed WoW64 call, inspect `error.execution()` **before** considering a
+fallback. The library never retries a call:
+
+- `Execution::NotExecuted`: `Rejected` or `WrongThread` arrived in a matching
+  reply. The dispatcher did not enter the target.
+- `Execution::Returned`: `CallbackFailed { status, value, last_error }` means
+  the DLL returned after a callback transport failure. `value` is the raw
+  64-bit return slot. An ordinary negative callback result is not this error.
+- `Execution::Unknown`: the transport failed or the reply could not be trusted.
+  The target may already have run. Other errors unrelated to dispatch also
+  report `Unknown`; this is not a transaction over multiple calls.
+
+**Migration from v1:** replace per-binding `LoadError` and call-site `i32`
+errors with `winelib::Error`. Remove `.ok_or(...)` from `WowBox::new_in`,
+`Arena::alloc_zeroed` and checked `Ptr32` conversions: these now return
+`Result`. Empty layouts, exhausted arenas and out-of-range pointers are
+separate errors. Mapping and release failures retain the NTSTATUS; a cleanup
+failure does not replace the closure's primary error. Rebuild the generated
+Rust **and** PE32 sides together. Startup and call keys are versioned; a v1
+reply is not a v2 reply. A startup mismatch fails before Rust main runs.
 
 ## Using native Winelib from another package
 
@@ -158,6 +204,12 @@ cargo run --locked -p winelib-bindgen -- --target i386 --out target/example-i386
 The generator uses Microsoft's `windows-bindgen` and its bundled metadata. Alongside `bindings.rs` it writes the original `bindings.raw.rs` and a diagnostic list of libraries in `bindings.imports.txt` (using the selected output stem). **Do not pass that list to the final linker.** The adapter filters declarations by the application architecture and pointer width before validating imports. It rewrites Windows `extern "system"` imports and function pointer types, including callbacks, to `extern "win64"` on x86-64 or `extern "stdcall"` on i386. The DLL names come from the metadata. On i386 the `Get`/`Set` variants of `WindowLongPtr` and `ClassLongPtr` (A/W) use their WinMD aliases, e.g. `GetWindowLongPtrW` links to `GetWindowLongW`. Other renamed imports, ordinals, variadic functions and unfamiliar import forms are rejected rather than guessed.
 
 ### Binding a custom DLL from a Rust ABI
+
+For a native dynamic loader, add `winelib` as an application dependency
+(no `wow64` feature required). If the loader must compile without `winelib`,
+use `builder().standalone()` to embed the same error definitions. Standalone
+`.guest32()` and `.wow64()` already embed them. In standalone output, refer to
+`<module>::winelib_error::Error` and `Result`; each file owns its types.
 
 For a **same-bitness** DLL, share a small `no_std` crate between the Windows implementation and the Winelib application's **build dependencies**. For a third-party DLL you can instead supply the declarations yourself. No C header, import library for the custom DLL, or source tree discovery is needed. See the [complete example](cargo-winelib/tests/dll/).
 
@@ -238,7 +290,7 @@ dll.close()?;
 
 Include the header after `windows.h`. Pass the PE32 address of `winelib_Sample_dispatch` and the Wine thread ID to the generated `Wow64::new`, with the same synchronous transport used for Win32 calls below. Keep each binding in its own Rust module. The PE32 side resolves names with `GetProcAddress` once and holds the function table. Only a thread-bound instance ID and availability bits return to Rust. Selection and optionality participate in the dispatch tags; use matching generated halves. The tags detect accidental mixups, not hostile input.
 
-`load` returns `LoadError`, separating transport failures, invalid paths, module errors and missing exports. Calls return `Result<Wow64Result<T>, i32>` or `Result<Option<Wow64Result<T>>, i32>` for optional symbols (up to 32 per binding). `None` means unavailable and skips dispatch. `close()` reports unload errors; dropping the object attempts release once. A transport failure is not proof that a call did not run. Do not retry side effects blindly.
+`load`, calls and `close()` use the [shared errors](#errors-and-execution-state). Calls return `Result<Wow64Result<T>>` or `Result<Option<Wow64Result<T>>>` for optional symbols (up to 32 per binding). `Ok(None)` means unavailable and skips dispatch. `close()` reports transport or unload errors; dropping the object attempts release once.
 
 For a callback parameter the generator emits a real PE32 trampoline. Pass a borrowed `&dyn Fn(...) -> T` or `Option<&dyn Fn(...) -> T>` in Rust. For each callback-enabled binding, route `static LONG winelib_Sample_callback(void *packet)` through the Unix call table to `dispatch_callback(packet)` on the resumed application stack. This hook is shared by all the binding's callbacks. See [PE32 wiring](cargo-winelib/tests/wow64/bridge.c) and [Rust re-entry and calls](cargo-winelib/tests/wow64/dll.rs). The DLL must invoke callbacks only synchronously on this thread, never retain them, and never unwind across the boundary. Nested calls restore the suspended closure. Callback transport errors are reported after the DLL returns, not as a rollback of its effects.
 
@@ -282,7 +334,7 @@ Use the outputs from the **same generation**:
 
 - Include `api.rs` in the ELF64 Rust library. It contains guest layouts, `Ptr32` and typed `unsafe` methods on `Wow64`. No Win32 DLL imports are linked into ELF64.
 - Include `api.pe32.h` after the relevant MinGW SDK headers in the [PE32 bridge](cargo-winelib/tests/wow64/bridge.c). Link the PE32 DLL with the flags in `api.pe32.libs` plus the bridge's own dependencies. Pass the address of `winelib_wow64_dispatch` and the Windows thread ID to Rust at startup.
-- Construct `Wow64::new(callback, windows_tid, invoke)` with a synchronous transport. The [runtime transport](winelib/src/wow64/transport.rs) switches to the Wine stack, passes the supplied word slice to `KeUserModeCallback` as bytes and immediately copies a `Wow64Reply` out of the guest stack.
+- Construct `Wow64::new(callback, windows_tid, invoke)` with a synchronous transport. The [runtime transport](winelib/src/wow64/transport.rs) switches to the Wine stack, passes the supplied word slice to `KeUserModeCallback` as bytes and immediately copies a `Wow64Reply` out of the guest stack. The raw transport still returns `Result<Wow64Reply, i32>`. The 24-byte v2 reply carries the return bits, last-error, tag, outcome and status. Return a complete matching reply unchanged, including rejections and callback failures. Only transport loss uses raw `Err(status)`.
 
 ```rust
 // `api` is the initialized client; both owners live in the low-memory arena.
@@ -295,7 +347,7 @@ if result.value == 0 {
 }
 ```
 
-`Err(i32)` reports a transport or protocol failure. `Ok` preserves the API's raw return value and the immediately sampled `GetLastError()`; interpret both according to that API's contract. The generator marshals integers up to 64 bits, guest addresses and handles, and supports void returns. It does **not** copy arbitrary host objects, infer buffer lengths or extend lifetimes. Supply guest-layout pointees in PE32-accessible memory, pass explicit lengths and keep the storage alive for as long as Windows uses it. By-value aggregates, floating-point arguments or results, variadics and callback parameters are not supported. The dispatcher checks the thread, call tag, request size and pointer width, not the validity of pointed-to memory.
+`Err` reports a [library failure](#errors-and-execution-state). `Ok` preserves the API's raw return value and the immediately sampled `GetLastError()`; interpret both according to that API's contract. The generator marshals integers up to 64 bits, guest addresses and handles, and supports void returns. It does **not** copy arbitrary host objects, infer buffer lengths or extend lifetimes. Supply guest-layout pointees in PE32-accessible memory, pass explicit lengths and keep the storage alive for as long as Windows uses it. By-value aggregates, floating-point arguments or results, variadics and callback parameters are not supported. The dispatcher checks the thread, call tag, request size and pointer width, not the validity of pointed-to memory.
 
 ### Windows callbacks
 

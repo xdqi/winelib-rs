@@ -1,13 +1,5 @@
-#[derive(Debug, PartialEq, Eq)]
-pub enum LoadError {
-    InvalidPath,
-    Transport(i32),
-    Module(u32),
-    MissingExport { name: &'static str, code: u32 },
-}
-
-pub struct @API@<'a, F: Fn(&[u64]) -> Result<Wow64Reply, i32>> {
-    wine: &'a Wow64<F>,
+pub struct @API@<'a@GENERIC@> {
+    wine: @BINDING@,
     module: u32,
     // A required-only contract has no presence probes.
     #[allow(dead_code)]
@@ -16,49 +8,56 @@ pub struct @API@<'a, F: Fn(&[u64]) -> Result<Wow64Reply, i32>> {
 }
 
 #[allow(non_snake_case, clippy::too_many_arguments, clippy::type_complexity)]
-impl<'a, F: Fn(&[u64]) -> Result<Wow64Reply, i32>> @API@<'a, F> {
+impl<'a@GENERIC@> @API@<'a@ARG@> {
     /// Load a matching PE32 DLL and resolve the selected exports on this Wine thread.
     /// # Safety
-    /// The path, dependency search path, DLL and synchronous transport must be trusted.
+    /// The path, dependency search path, DLL and any custom transport must be trusted.
     /// Use matching generated halves. No asynchronous work or borrows may outlive the DLL.
-    pub unsafe fn load(wine: &'a Wow64<F>, path: &str) -> Result<Self, LoadError> {
+    pub unsafe fn load(wine: @CONTEXT@, path: &str) -> winelib_error::Result<Self> {
         if path.is_empty() || path.contains('\0') || path.len() > 3 * 32767 {
-            return Err(LoadError::InvalidPath);
+            return Err(winelib_error::Error::InvalidPath);
         }
         let len = path.encode_utf16().count() + 1;
-        if len > 32768 { return Err(LoadError::InvalidPath); }
+        if len > 32768 { return Err(winelib_error::Error::InvalidPath); }
         // Wine copies this self-contained little-endian path into the guest stack.
         let mut words = vec![0u64; 3 + len.div_ceil(4)];
         words[2] = len as u64;
         for (i, unit) in path.encode_utf16().enumerate() {
             words[3 + i / 4] |= u64::from(unit) << (16 * (i % 4));
         }
-        let reply = wine.__winelib_exchange(@OPEN@, &mut words).map_err(LoadError::Transport)?;
+        @BIND@
+        let reply = unsafe { wine.__winelib_exchange(@OPEN@, None, &mut words) }?;
         let module = reply.value as u32;
         let high = (reply.value >> 32) as u32;
         if module == 0 {
-            if high == 0 { return Err(LoadError::Module(reply.last_error)); }
+            if high == 0 { return Err(winelib_error::Error::Module(winelib_error::Win32Error(reply.last_error))); }
             let exports = [@NAMES@];
-            let name = *exports.get((high - 1) as usize).ok_or(LoadError::Transport(0xc000000d_u32 as i32))?;
-            return Err(LoadError::MissingExport { name, code: reply.last_error });
+            let name = *exports.get((high - 1) as usize).ok_or(winelib_error::Error::ProtocolMismatch)?;
+            return Err(winelib_error::Error::MissingExport { name, code: winelib_error::Win32Error(reply.last_error) });
         }
         Ok(Self { wine, module, available: high, thread: ::core::marker::PhantomData })
     }
 
-    fn __release(&mut self) -> Result<(), i32> {
+    fn __release(&mut self) -> winelib_error::Result<()> {
         let id = ::core::mem::take(&mut self.module);
         if id != 0 {
-            self.wine.__winelib_invoke(@CLOSE@, [0, 0, u64::from(id)])?;
+            // SAFETY: the live owner retains the original binding and instance ID.
+            let reply = unsafe { self.wine.__winelib_invoke(@CLOSE@, None, [0, 0, u64::from(id)]) }?;
+            match (reply.value, reply.last_error) {
+                (1, 0) => (),
+                (0, code) => return Err(winelib_error::Error::Unload(winelib_error::Win32Error(code))),
+                _ => return Err(winelib_error::Error::ProtocolMismatch),
+            }
         }
         Ok(())
     }
 
     /// Release exactly once and report transport or unload failure. Drop is best-effort.
-    pub fn close(mut self) -> Result<(), i32> { self.__release() }
+    pub fn close(mut self) -> winelib_error::Result<()> { self.__release() }
 
     @METHODS@
 }
 
-impl<F: Fn(&[u64]) -> Result<Wow64Reply, i32>> Drop for @API@<'_, F> {
+impl<'a@GENERIC@> Drop for @API@<'a@ARG@> {
     fn drop(&mut self) { let _ = self.__release(); }
 }

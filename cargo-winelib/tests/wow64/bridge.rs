@@ -33,7 +33,15 @@ mod guest {
     include!(env!("WINELIB_GUEST_LAYOUTS"));
 }
 use arena::Arena;
-use guest::{Ptr32, BLOB, FILETIME, SYSTEMTIME};
+use guest::{winelib_error, Ptr32, BLOB, FILETIME, SYSTEMTIME};
+
+// Only the standalone probe exits through a raw Unix-call status.
+impl From<winelib_error::Error> for i32 {
+    fn from(error: winelib_error::Error) -> Self {
+        eprintln!("probe failed: {error}");
+        STATUS_UNSUCCESSFUL
+    }
+}
 use stack::STATUS_UNSUCCESSFUL;
 use typed::WowBox;
 
@@ -73,7 +81,7 @@ struct Reply {
 }
 
 const _: () = {
-    assert!(size_of::<guest::Wow64Reply>() == 16);
+    assert!(size_of::<guest::Wow64Reply>() == 24);
     assert!(size_of::<Startup>() == if cfg!(any(mixed, dll)) { 32 } else { 24 });
     assert!(size_of::<Call>() == 16 && size_of::<Reply>() == 8);
     assert!(std::mem::offset_of!(Call, packet) == 8);
@@ -132,7 +140,7 @@ impl Startup {
         bytes: &mut [u8],
     ) -> Result<u32, i32> {
         let length = u32::try_from(bytes.len()).map_err(|_| STATUS_UNSUCCESSFUL)?;
-        let buffer = Ptr32::try_from_slice(bytes).ok_or(STATUS_UNSUCCESSFUL)?;
+        let buffer = Ptr32::try_from_slice(bytes)?;
         // Start with an impossible time so an omitted or partial write cannot pass.
         let sentinel = SYSTEMTIME {
             wYear: u16::MAX,
@@ -144,7 +152,7 @@ impl Startup {
             wSecond: u16::MAX,
             wMilliseconds: u16::MAX,
         };
-        let mut time = WowBox::new_in(sentinel, arena).ok_or(stack::STATUS_NO_MEMORY)?;
+        let mut time = WowBox::new_in(sentinel, arena)?;
         let time_ptr = time.as_mut_ptr32();
         // FILETIME counts 100 ns ticks. Advance 1001 ms per unit from 1970 UTC.
         let ticks = 116444736000000000u64 + 10010000 * u64::from(value);
@@ -154,8 +162,7 @@ impl Startup {
                 dwHighDateTime: (ticks >> 32) as u32,
             },
             arena,
-        )
-        .ok_or(stack::STATUS_NO_MEMORY)?;
+        )?;
         let api = self.api();
         let product = unsafe { api.MulDiv(value as i32, 3, 1)? }.value;
         if product != value as i32 * 3 {
@@ -172,8 +179,7 @@ impl Startup {
                 time: time_ptr,
             },
             arena,
-        )
-        .ok_or(stack::STATUS_NO_MEMORY)?;
+        )?;
         // Both directions use generated wrappers and live, disjoint low-memory objects.
         let converted = unsafe { api.FileTimeToSystemTime(file.as_mut_ptr32(), packet.time)? };
         if converted.value == 0 {

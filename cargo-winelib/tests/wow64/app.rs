@@ -1,5 +1,4 @@
 //! The application owns the loop, the callback implementation and the exit code.
-use super::stack::STATUS_NO_MEMORY;
 use super::{lowmem, stack, Startup, STATUS_UNSUCCESSFUL};
 use std::alloc::Layout;
 use std::hint::black_box;
@@ -26,9 +25,9 @@ pub fn run(windows: &Startup, tid: i32) -> Result<i32, i32> {
         let guard = Layout::new::<[u8; 64]>();
         let payload = Layout::from_size_align(8193, 64).unwrap();
         let whole = Layout::array::<u8>(CAPACITY as usize).unwrap();
-        let mut left = arena.alloc_zeroed(guard).ok_or(STATUS_NO_MEMORY)?;
-        let slot = arena.alloc_zeroed(payload).ok_or(STATUS_NO_MEMORY)?;
-        let mut right = arena.alloc_zeroed(guard).ok_or(STATUS_NO_MEMORY)?;
+        let mut left = arena.alloc_zeroed(guard)?;
+        let slot = arena.alloc_zeroed(payload)?;
+        let mut right = arena.alloc_zeroed(guard)?;
         let address = slot.as_ptr().addr();
         if address != left.as_ptr().addr() + left.len()
             || address % payload.align() != 0
@@ -39,13 +38,13 @@ pub fn run(windows: &Startup, tid: i32) -> Result<i32, i32> {
         left.fill(0x1b);
         right.fill(0x2c);
         drop(slot);
-        if arena.alloc_zeroed(whole).is_some() {
+        if arena.alloc_zeroed(whole).is_ok() {
             return Err(STATUS_UNSUCCESSFUL);
         }
 
         for i in 0..ROUNDS {
             black_box(&mut frame);
-            let mut bytes = arena.alloc_zeroed(payload).ok_or(STATUS_NO_MEMORY)?;
+            let mut bytes = arena.alloc_zeroed(payload)?;
             if bytes.as_ptr().addr() != address || bytes.iter().any(|&b| b != 0) {
                 eprintln!("Round {i} failed: allocation was not reused and cleared");
                 return Err(STATUS_UNSUCCESSFUL);
@@ -79,7 +78,7 @@ pub fn run(windows: &Startup, tid: i32) -> Result<i32, i32> {
             }
         }
         drop((left, right));
-        let full = arena.alloc_zeroed(whole).ok_or(STATUS_NO_MEMORY)?;
+        let full = arena.alloc_zeroed(whole)?;
         if full.iter().any(|&b| b != 0) {
             return Err(STATUS_UNSUCCESSFUL);
         }

@@ -138,7 +138,18 @@ pub(super) fn lower(raw: &str) -> Result<Guest, String> {
 
 // Standalone output stays self-contained. Application bindings instead share
 // the runtime's nominal pointer type across all modules and arena owners.
+pub(super) fn add_errors(code: &mut String, runtime: bool) {
+    if runtime {
+        code.push_str("\npub use ::winelib::error as winelib_error;\n");
+    } else {
+        code.push_str("\n#[allow(dead_code)]\npub mod winelib_error {\n");
+        code.push_str(include_str!("../../winelib/src/error.rs"));
+        code.push_str("}\n");
+    }
+}
+
 pub(super) fn add_pointer(code: &mut String, runtime: bool) {
+    add_errors(code, runtime);
     if runtime {
         code.push_str("\n#[allow(unused_imports)] pub use ::winelib::Ptr32;\n");
     } else {

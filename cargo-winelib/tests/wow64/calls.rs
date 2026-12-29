@@ -1,8 +1,9 @@
 //! Exercise the generated methods, including failed calls, on the real PE32 thread.
 use super::arena::Arena;
 use super::guest::{Ptr32, Wow64, Wow64Reply};
-use super::stack::{STATUS_NO_MEMORY, STATUS_UNSUCCESSFUL};
+use super::stack::STATUS_UNSUCCESSFUL;
 use super::typed::WowBox;
+use super::winelib_error::{Error, NtStatus};
 use super::{invoke, Startup};
 
 const INVALID_PARAMETER: i32 = 0xc000000d_u32 as i32;
@@ -19,15 +20,23 @@ pub fn check(startup: &Startup, arena: &Arena<'_>) -> Result<(), i32> {
         })
     };
     let process = unsafe { api.GetCurrentProcess()?.value };
-    for result in unsafe {
+    let bad = NtStatus(INVALID_PARAMETER);
+    for (result, expected) in unsafe {
         [
             test(|w| w.truncate(2)).GetProcessId(process),
             test(|w| w[1] ^= 1).GetProcessId(process),
             test(|w| w[1] &= u64::from(u32::MAX)).GetProcessId(process),
             test(|w| w[2] |= 1 << 32).GetProcessId(process),
         ]
-    } {
-        if !matches!(result, Err(INVALID_PARAMETER)) {
+    }
+    .into_iter()
+    .zip([
+        Error::Rejected(bad),
+        Error::WrongThread(bad),
+        Error::ProtocolMismatch,
+        Error::Rejected(bad),
+    ]) {
+        if result.err() != Some(expected) {
             return Err(STATUS_UNSUCCESSFUL);
         }
     }
@@ -48,10 +57,10 @@ pub fn check(startup: &Startup, arena: &Arena<'_>) -> Result<(), i32> {
             return Err(STATUS_UNSUCCESSFUL);
         }
 
-        let mut input = WowBox::new_in([0x41i8, -30, -126, -84], arena).ok_or(STATUS_NO_MEMORY)?;
-        let mut output = WowBox::new_in([0xffffu16; 3], arena).ok_or(STATUS_NO_MEMORY)?;
-        let src = Ptr32::try_from_slice(&mut input[..]).ok_or(STATUS_UNSUCCESSFUL)?;
-        let dst = Ptr32::try_from_slice(&mut output[..]).ok_or(STATUS_UNSUCCESSFUL)?;
+        let mut input = WowBox::new_in([0x41i8, -30, -126, -84], arena)?;
+        let mut output = WowBox::new_in([0xffffu16; 3], arena)?;
+        let src = Ptr32::try_from_slice(&mut input[..])?;
+        let dst = Ptr32::try_from_slice(&mut output[..])?;
         // A zero input length fails at the Win32 layer, not at the transport.
         let bad = api.MultiByteToWideChar(65001, 0, src, 0, Ptr32::null(), 0)?;
         let count = api.MultiByteToWideChar(65001, 0, src, 4, Ptr32::null(), 0)?;
