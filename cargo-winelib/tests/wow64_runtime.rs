@@ -135,8 +135,32 @@ fn main() {
     fs::write(
         dir.join("src/lib.rs"),
         r#"
+#[derive(Debug, PartialEq)]
+enum AppError {
+    Library(winelib::Error),
+    Negative(i32),
+}
+
+impl From<winelib::Error> for AppError {
+    fn from(error: winelib::Error) -> Self { Self::Library(error) }
+}
+
+fn checked(wine: &winelib::Wow64, bytes: u32, value: i32) -> Result<i32, AppError> {
+    wine.try_with_arena(bytes, |arena| {
+        let input = arena.alloc(value)?;
+        if *input < 0 { return Err(AppError::Negative(*input)); }
+        Ok(*input)
+    })
+}
+
 #[winelib::main(wow64)]
 fn main(wine: &winelib::Wow64) -> i32 {
+    use winelib::Error::{ArenaExhausted, InvalidLayout};
+    assert_eq!(checked(wine, 0, 1), Err(AppError::Library(InvalidLayout)));
+    assert_eq!(checked(wine, 1, 1), Err(AppError::Library(ArenaExhausted)));
+    assert_eq!(checked(wine, 4096, -7), Err(AppError::Negative(-7)));
+    assert_eq!(checked(wine, 4096, 9), Ok(9));
+    wine.with_arena(4096, |_| Ok(())).unwrap();
     let tid = unsafe { win::bind(wine).GetCurrentThreadId().unwrap().value };
     assert_eq!(tid, wine.current_thread_id());
     let code = unsafe { math::bind(wine).MulDiv(74, 1, 2).unwrap().value };

@@ -158,6 +158,23 @@ For both `WowBox` and `WowSlice`, use `as_ptr32()` for input and `as_mut_ptr32()
 
 **Keep each owner alive**, not just its view: dropping an owner allows immediate reuse of its range, even before the arena releases the mapping. Callbacks must finish on the same thread before the DLL call returns.
 
+Use `with_arena` for closures returning `winelib::Result<T>`. If the closure also needs to return an application error, implement `From<winelib::Error>` for that type and use `try_with_arena`. For example, with the sample provider and no observer:
+
+```rust
+wine.try_with_arena(65536, |arena| -> Result<(), AppError> {
+    let text = arena.str("abc")?;
+    let row = arena.alloc(sample::Row { tag: 9, score: 1.5, name: text.view() })?;
+    // SAFETY: the provider borrows both owners only for this call.
+    let result = unsafe { dll.visit_v1(row.as_ptr32(), None, Ptr32::null()) }?;
+    if result.value != 17 {
+        return Err(AppError::UnexpectedVisit(result.value));
+    }
+    Ok(())
+})?;
+```
+
+Both methods release the mapping on success or error. If release also fails, the closure's error takes precedence.
+
 ### Errors and execution state
 
 Use `winelib::Result<T>` and `?` across `wow64_app()` modules, native dynamic

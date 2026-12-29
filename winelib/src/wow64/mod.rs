@@ -53,12 +53,40 @@ impl Wow64 {
 
     /// Reserve guest-addressable memory for this call. Owners and borrows may
     /// not escape; copied `Ptr32` values become invalid on release. Closure errors
-    /// take precedence over cleanup failures.
+    /// take precedence over cleanup failures. Use [`Self::try_with_arena`] if
+    /// the closure also returns application errors.
     pub fn with_arena<T>(
         &self,
         bytes: u32,
         f: impl FnOnce(&Arena<'_>) -> crate::Result<T>,
     ) -> crate::Result<T> {
+        self.try_with_arena(bytes, f)
+    }
+
+    /// Like [`Self::with_arena`], but the closure chooses its error type.
+    /// Mapping and release errors convert to `E` via `From<winelib::Error>`.
+    /// If the closure and release both fail, the closure's error is returned.
+    ///
+    /// ```
+    /// # enum AppError { Library(winelib::Error), EmptyInput }
+    /// # impl From<winelib::Error> for AppError {
+    /// #     fn from(error: winelib::Error) -> Self { Self::Library(error) }
+    /// # }
+    /// fn input_len(wine: &winelib::Wow64, text: &str) -> Result<usize, AppError> {
+    ///     wine.try_with_arena(4096, |arena| {
+    ///         let input = arena.wstr_z(text)?;
+    ///         if input.is_empty() {
+    ///             return Err(AppError::EmptyInput);
+    ///         }
+    ///         Ok(input.len())
+    ///     })
+    /// }
+    /// ```
+    pub fn try_with_arena<T, E: From<crate::Error>>(
+        &self,
+        bytes: u32,
+        f: impl FnOnce(&Arena<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
         lowmem::with_arena(bytes, false, f)
     }
 
