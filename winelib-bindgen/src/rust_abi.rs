@@ -130,6 +130,10 @@ impl Metadata {
                     if !repr_c || !matches!(s.vis, Visibility::Public(_)) {
                         return Err(format!("{} requires public #[repr(C)]", s.ident));
                     }
+                    // WinMD projects an empty record as a byte, shifting enclosing fields.
+                    if s.fields.is_empty() {
+                        return Err(format!("{} requires at least one field", s.ident));
+                    }
                     derives.insert(
                         s.ident.to_string(),
                         s.attrs
@@ -337,11 +341,9 @@ fn method(name: &Ident, fun: &TypeBareFn, optional: bool) -> Result<syn::ImplIte
 
 pub(super) fn with_loader(code: String, imports: String) -> String {
     let loader = include_str!("loader.rs.in");
-    // WinMD includes dependencies of inactive signatures too, e.g. INT_PTR
-    // for the x64 FARPROC even when the target is i386.
     format!(
         "{code}\nmod __winelib_loader {{
-    #[allow(dead_code, non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
+    #[allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
     mod imports {{
 {imports}
     }}

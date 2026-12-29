@@ -143,7 +143,11 @@ pub(super) fn align_i386(items: &mut Vec<Item>) -> Result<(), String> {
         items.push(parse_quote! {
             #[doc(hidden)]
             #[repr(C, packed(8))]
-            #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+            #[derive(
+                ::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug,
+                ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::cmp::PartialOrd,
+                ::core::cmp::Ord, ::core::hash::Hash
+            )]
             pub struct __WinelibAlign8(u128);
         });
         items.push(parse_quote! {

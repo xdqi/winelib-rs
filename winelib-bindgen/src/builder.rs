@@ -167,14 +167,18 @@ impl Bindgen {
             let (code, libraries) = if let Some(name) = &self.dynamic {
                 let mut code = contract.native(target, name, &self.optional)?;
                 guest::add_errors(&mut code, !self.standalone);
-                let (_, raw) = windows_bindgen::builder()
-                    .sys()
-                    .filters([
-                        "LoadLibraryW",
-                        "GetProcAddress",
-                        "FreeLibrary",
-                        "GetLastError",
-                    ])
+                let mut imports = windows_bindgen::builder();
+                imports.sys().filters([
+                    "LoadLibraryW",
+                    "GetProcAddress",
+                    "FreeLibrary",
+                    "GetLastError",
+                ]);
+                if target == Target::I386 {
+                    // Only the inactive x64 FARPROC needs this alias; x86 returns i32.
+                    imports.filter("!Windows.Win32.INT_PTR");
+                }
+                let (_, raw) = imports
                     .output(output.with_extension("loader.raw.rs"))
                     .write_diff();
                 let loader = lower(&raw, target)?;
@@ -336,6 +340,7 @@ mod tests {
             .dynamic_library_name("Api");
         for (source, expected) in [
             ("pub struct Record { pub n: usize }", "#[repr(C)]"),
+            ("#[repr(C)] pub struct Empty {}", "Empty requires at least one field"),
             ("#[repr(C)] pub struct S { #[cfg(windows)] pub p: u32 }", "unconditional"),
             ("pub type Bad = unsafe extern \"C\" fn();", "unsupported ABI"),
             ("pub type Bad = Option<u64>;", "unsupported ABI"),

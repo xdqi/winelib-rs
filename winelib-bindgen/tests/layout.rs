@@ -24,7 +24,7 @@ fn i386_winmd_layout() {
         .abi(
             r#"
             #[repr(C)]
-            #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+            #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, ::core::hash::Hash)]
             pub struct Entry { pub tag: u32, pub value: u64 }
             pub type Read = unsafe extern "system" fn(*const Entry) -> u32;
             pub mod exports { pub use super::Read as read_v1; }
@@ -39,7 +39,11 @@ fn i386_winmd_layout() {
         #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
         use core::mem::{align_of, offset_of, size_of};
         include!("bindings.rs");
-        pub mod contract { include!("contract.rs"); }
+        pub mod contract {
+            // A caller's macro alias must not affect generated marker derives.
+            pub use core::fmt::Debug as Hash;
+            include!("contract.rs");
+        }
         const _: () = assert!(offset_of!(contract::Entry, value) == 8);
         const _: () = assert!(size_of::<contract::Entry>() == 16);
         const _: () = assert!(offset_of!(MIB_IF_ROW2, TransmitLinkSpeed) == 1192);

@@ -128,6 +128,7 @@ fn one_source_selects_the_windows_abi_not_the_build_host() {
         assert!(code.contains("pub unsafe fn visit_v1") && code.contains("pub fn has_scale_v2"));
         assert!(!code.contains("scale_v1") && !code.contains("extern \"system\""));
         assert!(code.contains("__winelib_kernel32$GetProcAddress"));
+        assert_eq!(code.contains("pub type INT_PTR"), target == Target::X86_64);
         assert_eq!(code.contains("__winelib_align_1"), target == Target::I386);
     }
     compile(
