@@ -1,0 +1,30 @@
+/* Only for the bridge's own static table and code, never for application
+ * arguments or ELF storage. Check the whole table before passing it to Rust. */
+extern const IMAGE_DOS_HEADER __ImageBase;
+static int winelib_cb_region(const void *p, size_t bytes, DWORD protection)
+{
+    MEMORY_BASIC_INFORMATION region;
+    if (VirtualQuery(p, &region, sizeof(region)) != sizeof(region) ||
+        region.AllocationBase != &__ImageBase || region.State != MEM_COMMIT ||
+        region.Protect != protection || region.RegionSize < bytes) return 0;
+    return (uintptr_t)p - (uintptr_t)region.BaseAddress <= region.RegionSize - bytes;
+}
+
+#ifdef WINELIB_CB_ACK
+/* No registration frame is required, and there may be no enclosing call
+ * to report a failure. Even void entries require an explicit completion. */
+static void winelib_cb_call(uint64_t *packet, uint64_t maximum)
+{
+    uint64_t completed = WINELIB_CB_ACK | packet[2];
+    LONG status = __wine_unix_call_dispatcher(__wine_unixlib_handle, 1, packet);
+    if (status || packet[2] != completed || packet[3] > maximum) {
+        char message[] = "winelib: WoW64 callback failed, status 0x00000000\n";
+        DWORD written;
+        for (unsigned i = 0; i < 8; ++i)
+            message[sizeof(message) - 3 - i] = "0123456789abcdef"[((uint32_t)status >> (4 * i)) & 15];
+        WriteFile(GetStdHandle(STD_ERROR_HANDLE), message, sizeof(message) - 1, &written, NULL);
+        TerminateProcess(GetCurrentProcess(), 1);
+        __builtin_trap();
+    }
+}
+#endif
