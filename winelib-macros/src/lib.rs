@@ -133,44 +133,69 @@ fn expand(function: ItemFn) -> syn::Result<TokenStream> {
     .into())
 }
 
-/// Export a paired WoW64 Unix library. Use `winelib_bindgen::wow64_app()` in
-/// build.rs to select the modules available to this function. Return `()`, an
-/// `i32` exit code, or `Result` with a debug-printable error.
+mod callback;
+
 #[proc_macro_attribute]
-pub fn main(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let mode = parse_macro_input!(attr as syn::Ident);
+pub fn wow64_callback(attr: TokenStream, item: TokenStream) -> TokenStream {
+    callback::expand(attr, item)
+}
+
+#[proc_macro_attribute]
+pub fn native_callback(attr: TokenStream, item: TokenStream) -> TokenStream {
+    parse_macro_input!(attr as syn::parse::Nothing);
+    let mut function = parse_macro_input!(item as ItemFn);
+    function
+        .block
+        .stmts
+        .insert(0, syn::parse_quote!(::winelib::thread::require();));
+    expand(function).unwrap_or_else(|e| e.into_compile_error().into())
+}
+
+#[proc_macro_attribute]
+pub fn wow64_main(attr: TokenStream, item: TokenStream) -> TokenStream {
+    entry(attr, item, true)
+}
+#[proc_macro_attribute]
+pub fn native_main(attr: TokenStream, item: TokenStream) -> TokenStream {
+    entry(attr, item, false)
+}
+
+fn entry(attr: TokenStream, item: TokenStream, paired: bool) -> TokenStream {
+    parse_macro_input!(attr as syn::parse::Nothing);
     let function = parse_macro_input!(item as ItemFn);
     let sig = &function.sig;
-    if mode != "wow64"
-        || sig.ident != "main"
-        || sig.inputs.len() != 1
+    if sig.ident != "main"
+        || !sig.inputs.is_empty()
         || sig.abi.is_some()
         || sig.unsafety.is_some()
         || sig.asyncness.is_some()
         || !sig.generics.params.is_empty()
+        || sig.variadic.is_some()
     {
-        return Error::new_spanned(
-            sig,
-            "expected #[winelib::main(wow64)] fn main(wine: &winelib::Wow64)",
-        )
-        .to_compile_error()
-        .into();
+        return Error::new_spanned(sig, "expected #[winelib::main] fn main()")
+            .to_compile_error()
+            .into();
     }
-    quote! {
-        #function
-        include!(concat!(env!("OUT_DIR"), "/winelib.rs"));
-
-        #[unsafe(no_mangle)]
-        pub static __wine_unix_call_wow64_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 2] = {
-            unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
-                unsafe { ::winelib::wow64::start(data, __WINELIB_TAG, __WINELIB_COUNT, main) }
+    let glue = if paired {
+        quote! {
+            include!(concat!(env!("OUT_DIR"), "/winelib.rs"));
+            #[unsafe(no_mangle)]
+            pub static __wine_unix_call_wow64_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
+                unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
+                    unsafe { ::winelib::wow64::start(data, __WINELIB_TAG, __WINELIB_COUNT, main) }
+                }
+                [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
+            };
+        }
+    } else {
+        quote! {
+            #[unsafe(export_name = "main")]
+            pub extern "C" fn __winelib_main(_: i32, _: *mut *mut ::core::ffi::c_char) -> i32 {
+                unsafe { ::winelib::thread::start_native(main) }
             }
-            unsafe extern "C" fn callback(data: *mut ::core::ffi::c_void) -> i32 {
-                unsafe { ::winelib::wow64::callback(data, __winelib_dispatch) }
-            }
-            [start, callback]
-        };
-    }.into()
+        }
+    };
+    quote! { #function ::winelib::__marker!(); ::winelib::__allocator!(); #glue }.into()
 }
 
 /// Emit a pointer to immutable, NUL-terminated UTF-16 storage.

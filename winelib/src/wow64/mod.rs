@@ -1,161 +1,82 @@
-//! Synchronous, thread-bound access to a paired PE32 bridge on new WoW64.
-#[cfg(not(all(
-    target_arch = "x86_64",
-    target_os = "linux",
-    target_env = "gnu",
-    target_pointer_width = "64"
-)))]
-compile_error!("the WoW64 runtime requires x86_64-unknown-linux-gnu");
-
-mod arena;
-#[path = "ptr32.rs"]
-mod guest;
-mod lowmem;
+//! ELF64 application calls on the invoking Wine thread, via the paired PE32 bridge.
+mod callback;
+mod guest {
+    fn guest_range() -> (usize, usize) {
+        super::INSTANCE
+            .get()
+            .map_or((1, 0), |i| (i.lowest, i.highest))
+    }
+    include!("ptr32.rs");
+}
 mod reply;
-mod sequence;
-mod stack;
 mod transport;
-mod typed;
+use crate::{error as winelib_error, stack, thread, Error, MainResult, NtStatus, Result};
+use stack::STATUS_UNSUCCESSFUL;
+use std::{ffi::c_void, sync::OnceLock};
 
-use crate::error as winelib_error;
-pub use arena::{Arena, Block};
-pub use guest::Ptr32;
-pub use lowmem::ArenaOutcome;
+pub use crate::memory::wow64::*;
+pub use callback::*;
+pub use guest::{ConstPtr32, Ptr32};
 #[doc(hidden)]
 pub use reply::Wow64Reply as Reply;
-pub use sequence::WowSlice;
-use stack::STATUS_UNSUCCESSFUL;
-use std::{ffi::c_void, fmt::Debug, marker::PhantomData};
-pub use typed::WowBox;
 
-unsafe extern "C" {
-    fn gettid() -> i32;
+/// An opaque pointer-shaped Windows token. Never use it for a borrowed buffer.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct Handle(pub usize);
+impl Handle {
+    pub const fn is_null(self) -> bool {
+        self.0 == 0
+    }
+    pub const fn null() -> Self {
+        Self(0)
+    }
 }
-
-/// Borrowed by `#[winelib::main(wow64)]` on the original Wine thread. The
-/// dispatcher addresses and both stacks are valid only during that call.
-///
-/// ```compile_fail
-/// fn send(wine: &winelib::Wow64) {
-///     std::thread::scope(|s| { s.spawn(|| wine.current_thread_id()); });
-/// }
-/// ```
-pub struct Wow64 {
-    windows_tid: u32,
-    dispatchers: Vec<u32>,
-    _thread: PhantomData<*mut ()>,
-}
-
-impl Wow64 {
-    /// Windows thread ID captured by the PE32 launcher, not the Linux TID.
-    pub fn current_thread_id(&self) -> u32 {
-        self.windows_tid
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct Handle32(pub u32);
+impl Handle32 {
+    pub const fn addr(self) -> u32 {
+        self.0
     }
-
-    /// Reserve guest-addressable memory for this call. Owners and borrows may
-    /// not escape; copied `Ptr32` values become invalid on release. Closure errors
-    /// take precedence over cleanup failures. Use [`Self::try_with_arena`] if
-    /// the closure also returns application errors.
-    pub fn with_arena<T>(
-        &self,
-        bytes: u32,
-        f: impl FnOnce(&Arena<'_>) -> crate::Result<T>,
-    ) -> crate::Result<T> {
-        self.try_with_arena(bytes, f)
-    }
-
-    /// Like [`Self::with_arena`], but the closure chooses its error type.
-    /// Mapping and release errors convert to `E` via `From<winelib::Error>`.
-    /// If the closure and release both fail, the closure's error is returned.
-    /// Use [`Self::with_arena_outcome`] to keep both results instead.
-    ///
-    /// ```
-    /// # enum AppError { Library(winelib::Error), EmptyInput }
-    /// # impl From<winelib::Error> for AppError {
-    /// #     fn from(error: winelib::Error) -> Self { Self::Library(error) }
-    /// # }
-    /// fn input_len(wine: &winelib::Wow64, text: &str) -> Result<usize, AppError> {
-    ///     wine.try_with_arena(4096, |arena| {
-    ///         let input = arena.wstr_z(text)?;
-    ///         if input.is_empty() {
-    ///             return Err(AppError::EmptyInput);
-    ///         }
-    ///         Ok(input.len())
-    ///     })
-    /// }
-    /// ```
-    pub fn try_with_arena<T, E: From<crate::Error>>(
-        &self,
-        bytes: u32,
-        f: impl FnOnce(&Arena<'_>) -> Result<T, E>,
-    ) -> Result<T, E> {
-        lowmem::with_arena(bytes, false, f)
-    }
-
-    /// Like [`Self::try_with_arena`], but separate the closure's result from
-    /// the attempt to release the mapping. `E` need not convert library errors.
-    ///
-    /// An outer `Err` means `f` never ran. If validation and release of the
-    /// mapping both fail, it is [`crate::Error::InvalidMappingAndRelease`].
-    /// Otherwise inspect **both** fields of the returned [`ArenaOutcome`]. A
-    /// cleanup failure neither rolls back calls nor extends guest lifetimes.
-    ///
-    /// ```compile_fail
-    /// use winelib::{ArenaOutcome, Error, Wow64, WowBox};
-    /// fn escape(wine: &Wow64) -> winelib::Result<ArenaOutcome<WowBox<'static, u8>, Error>> {
-    ///     wine.with_arena_outcome(4096, |arena| arena.alloc(1))
-    /// }
-    /// ```
-    pub fn with_arena_outcome<T, E>(
-        &self,
-        bytes: u32,
-        f: impl FnOnce(&Arena<'_>) -> Result<T, E>,
-    ) -> crate::Result<ArenaOutcome<T, E>> {
-        lowmem::with_arena_outcome(bytes, false, f)
-    }
-
-    #[doc(hidden)]
-    pub fn dispatcher(&self, slot: usize) -> u64 {
-        self.dispatchers[slot].into()
-    }
-
-    /// # Safety
-    /// Only pass live packets from the matching generated binding and uphold
-    /// the guest function's ABI, ownership and re-entry requirements.
-    #[doc(hidden)]
-    pub unsafe fn invoke(&self, words: &[u64]) -> Result<Reply, i32> {
-        unsafe { transport::invoke(words) }
+    pub const fn is_null(self) -> bool {
+        self.0 == 0
     }
 }
 
-#[doc(hidden)]
-pub trait MainResult {
-    fn exit_code(self) -> i32;
-}
-impl MainResult for () {
-    fn exit_code(self) -> i32 {
-        0
+impl<T> Ptr32<T> {
+    /// Construct a writable slot from checked PE32 data bits, not a handle.
+    pub fn from_addr(address: u32) -> Self {
+        crate::abi_at(
+            std::ptr::with_exposed_provenance_mut::<T>(address as usize),
+            "Ptr32::from_addr",
+        )
     }
 }
-impl MainResult for i32 {
-    fn exit_code(self) -> i32 {
-        self
-    }
-}
-impl<T: MainResult, E: Debug> MainResult for Result<T, E> {
-    fn exit_code(self) -> i32 {
-        match self {
-            Ok(value) => value.exit_code(),
-            Err(error) => {
-                eprintln!("WoW64 application error: {error:?}");
-                1
-            }
-        }
+impl<T> ConstPtr32<T> {
+    /// Construct a read-only slot from checked PE32 data bits, not a handle.
+    pub fn from_addr(address: u32) -> Self {
+        crate::abi_at(
+            std::ptr::with_exposed_provenance::<T>(address as usize),
+            "ConstPtr32::from_addr",
+        )
     }
 }
 
-// Fixed-width fields only. The inline PE32 dispatcher addresses follow this
-// header; check the header before touching that variable-length tail.
+// Independent of the starting thread's stack and lifetime. Workers receive a
+// job number only, never another set of dispatchers or an application entry.
+struct Instance {
+    tag: u32,
+    control: u32,
+    dispatchers: std::vec::Vec<u32>,
+    lowest: usize,
+    highest: usize,
+}
+static INSTANCE: OnceLock<Instance> = OnceLock::new();
+const INVALID: i32 = 0xc000000d_u32 as i32;
+const VERSION: u32 = 3;
+const CREATE: u32 = 0x574c_0003;
+
 #[repr(C)]
 struct Startup {
     version: u32,
@@ -163,124 +84,180 @@ struct Startup {
     count: u32,
     windows_tid: u32,
     exit_code: i32,
+    control: u32,
+    callbacks: u32,
+    laa: u32,
 }
-const _: () = assert!(size_of::<Startup>() == 20);
-const INVALID: i32 = 0xc000000d_u32 as i32;
+const _: () = assert!(size_of::<Startup>() == 32);
+
+// Unix ntdll always uses the native layout, including the emulation query.
+#[repr(C)]
+#[derive(Default)]
+struct BasicInfo {
+    reserved: [u32; 6],
+    granularity: usize,
+    lowest: usize,
+    highest: usize,
+    affinity: usize,
+    processors: u8,
+}
+const _: () = assert!(size_of::<BasicInfo>() == 64);
+unsafe extern "C" {
+    fn NtQuerySystemInformation(class: u32, info: *mut BasicInfo, len: u32, used: *mut u32) -> i32;
+    fn NtCurrentTeb() -> *const u8;
+}
+fn check_tid(tid: u32) -> bool {
+    // ClientId.UniqueThread in the native x86-64 TEB, not the Linux TID.
+    let teb = unsafe { NtCurrentTeb() };
+    tid != 0 && !teb.is_null() && unsafe { teb.add(0x48).cast::<usize>().read() } == tid as usize
+}
+fn limits(laa: u32) -> Option<(usize, usize)> {
+    let mut info = BasicInfo::default();
+    let status = unsafe {
+        NtQuerySystemInformation(
+            62,
+            &mut info,
+            size_of::<BasicInfo>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0
+        || info.lowest == 0
+        || info.highest < info.lowest
+        || info.highest > u32::MAX as usize
+        || laa != u32::from(info.highest > i32::MAX as usize)
+        || (cfg!(winelib_memory = "low31") && laa != 0)
+        || (cfg!(winelib_memory = "low32") && laa != 1)
+    {
+        return None;
+    }
+    Some((info.lowest, info.highest))
+}
 
 /// # Safety
-/// Called only by Wine with the live startup packet from the paired bridge.
+/// Called only by Wine with a live startup packet from the matching PE32 bridge.
 #[doc(hidden)]
 pub unsafe fn start<T: MainResult>(
     data: *mut c_void,
     tag: u32,
     count: u32,
-    main: fn(&Wow64) -> T,
+    main: fn() -> T,
 ) -> i32 {
     let args = data.cast::<Startup>();
-    if args.is_null() {
+    // Do not read even the fixed v3 header from an old, shorter packet.
+    if args.is_null() || data.cast::<u32>().read_unaligned() != VERSION {
         return INVALID;
     }
-    let header = unsafe { args.read_unaligned() };
-    if header.version != 2 || header.tag != tag || header.count != count || header.windows_tid == 0
+    let h = args.read_unaligned();
+    if h.tag != tag
+        || h.count != count
+        || count == 0
+        || h.control == 0
+        || !check_tid(h.windows_tid)
+        || !thread::begin(h.windows_tid)
     {
         return INVALID;
     }
-    let tid = unsafe { gettid() };
-    stack::run(|| {
-        debug_assert!(stack::contains(&[std::hint::black_box(1)]));
-        let table = unsafe { args.add(1).cast::<u32>() };
-        let dispatchers: Vec<_> = (0..count as usize)
-            .map(|i| unsafe { table.add(i).read_unaligned() })
-            .collect();
-        if dispatchers.contains(&0) {
-            return INVALID;
-        }
-        let wine = Wow64 {
-            windows_tid: header.windows_tid,
+    let Some((lowest, highest)) = limits(h.laa) else {
+        return INVALID;
+    };
+    #[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
+    if !crate::image::verify(highest) {
+        return INVALID;
+    }
+    let table = args.add(1).cast::<u32>();
+    let dispatchers: std::vec::Vec<_> = (0..count as usize)
+        .map(|i| table.add(i).read_unaligned())
+        .collect();
+    if dispatchers
+        .iter()
+        .any(|&p| !(lowest..=highest).contains(&(p as usize)))
+        || !(lowest..=highest).contains(&(h.control as usize))
+        || !callback::init(h.callbacks, lowest, highest)
+    {
+        return INVALID;
+    }
+    if let Err(error) = crate::low::init(lowest, highest) {
+        eprintln!("winelib: WoW64 allocation initialization: {error}");
+        return STATUS_UNSUCCESSFUL;
+    }
+    if INSTANCE
+        .set(Instance {
             dispatchers,
-            _thread: PhantomData,
-        };
-        let code = main(&wine).exit_code();
-        if unsafe { gettid() } != tid {
-            return STATUS_UNSUCCESSFUL;
-        }
-        unsafe { (&raw mut (*args).exit_code).write_unaligned(code) };
-        0
-    })
+            tag,
+            control: h.control,
+            lowest,
+            highest,
+        })
+        .is_err()
+    {
+        return INVALID;
+    }
+    let Some(code) = thread::application(main) else {
+        return STATUS_UNSUCCESSFUL;
+    };
+    (&raw mut (*args).exit_code).write_unaligned(code);
+    0
 }
 
 /// # Safety
-/// Wine supplies a live pair of PE32 words (slot, packet address). The
-/// dispatch function must match the table validated at startup.
+/// Only the paired callback entry may supply this live, synchronous packet.
 #[doc(hidden)]
-pub unsafe fn callback(data: *mut c_void, dispatch: unsafe fn(u32, *mut c_void) -> i32) -> i32 {
-    if data.is_null() {
+pub unsafe extern "C" fn callback(data: *mut c_void) -> i32 {
+    if data.is_null() || !check_tid(thread::current()) {
         return INVALID;
     }
-    let [slot, address] = unsafe { data.cast::<[u32; 2]>().read_unaligned() };
-    if address == 0 {
-        return INVALID;
-    }
-    stack::on_app(|| unsafe {
-        dispatch(
-            slot,
-            std::ptr::with_exposed_provenance_mut(address as usize),
-        )
-    })
+    stack::on_app(|| callback::dispatch(data))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn startup_validates_the_header_before_reading_dispatchers() {
-        fn run(packet: &mut [u32; 7]) -> i32 {
-            unsafe {
-                start(packet.as_mut_ptr().cast(), 42, 2, |wine| {
-                    assert_eq!(wine.current_thread_id(), 123);
-                    assert_eq!(wine.dispatcher(0), 0xffff_1234);
-                    assert_eq!(wine.dispatcher(1), 0x4567);
-                    Ok::<_, i32>(37)
-                })
-            }
-        }
-        let valid = [2, 42, 2, 123, 1, 0xffff_1234, 0x4567];
-        for (index, wrong) in [(0, 1), (1, 41), (2, u32::MAX), (3, 0), (5, 0), (6, 0)] {
-            let mut packet = valid;
-            packet[index] = wrong;
-            assert_eq!(run(&mut packet), INVALID);
-            assert_eq!(packet[4], 1);
-        }
-        let mut packet = valid;
-        assert_eq!(run(&mut packet), 0);
-        assert_eq!(packet[4], 37);
+/// # Safety
+/// Only the dedicated v3 PE32 worker slot may supply this packet.
+#[doc(hidden)]
+pub unsafe extern "C" fn worker(data: *mut c_void) -> i32 {
+    if data.is_null() || data.cast::<u32>().read_unaligned() != VERSION {
+        return INVALID;
     }
-
-    #[test]
-    fn callbacks_only_resume_an_active_app_on_this_thread() {
-        unsafe fn dispatch(slot: u32, data: *mut c_void) -> i32 {
-            assert!(stack::contains(&[std::hint::black_box(7)]));
-            assert_eq!(slot, 3);
-            assert_eq!(data.addr(), 0xf000_0001);
-            23
-        }
-        fn reenter() -> i32 {
-            let mut pair = [3u32, 0xf000_0001];
-            unsafe { callback(pair.as_mut_ptr().cast(), dispatch) }
-        }
-        assert_eq!(reenter(), STATUS_UNSUCCESSFUL);
-        let status = stack::run(|| {
-            assert_eq!(reenter(), STATUS_UNSUCCESSFUL);
-            stack::on_wine(|| {
-                assert_eq!(
-                    std::thread::spawn(reenter).join().unwrap(),
-                    STATUS_UNSUCCESSFUL
-                );
-                reenter()
-            })
-        });
-        assert_eq!(status, 23);
-        assert_eq!(reenter(), STATUS_UNSUCCESSFUL);
+    let [_, tag, tid, id] = data.cast::<[u32; 4]>().read_unaligned();
+    if INSTANCE.get().is_none_or(|i| i.tag != tag)
+        || !check_tid(tid)
+        || !thread::run_worker(id, tid)
+    {
+        return INVALID;
     }
+    0
+}
+
+pub(crate) fn create(id: u32) -> bool {
+    let mut words = [0, 0, id.into()];
+    let result = unsafe { send(INSTANCE.get().unwrap().control, CREATE, &mut words) };
+    match result {
+        Ok(Reply { value: 0, .. }) => false,
+        Ok(Reply { value: 1, .. }) => true,
+        _ => crate::fatal(format_args!(
+            "CreateThread: uncertain worker start: {result:?}"
+        )),
+    }
+}
+
+/// # Safety
+/// The packet, dispatch slot and arguments must match the generated target ABI.
+#[doc(hidden)]
+pub unsafe fn exchange(slot: usize, tag: u32, words: &mut [u64]) -> Result<Reply> {
+    let dispatch = INSTANCE
+        .get()
+        .and_then(|i| i.dispatchers.get(slot))
+        .ok_or(Error::ProtocolMismatch)?;
+    send(*dispatch, tag, words)
+}
+unsafe fn send(dispatch: u32, tag: u32, words: &mut [u64]) -> Result<Reply> {
+    if !thread::active() {
+        return Err(Error::WrongThread(NtStatus(INVALID)));
+    }
+    if words.len() < 2 {
+        return Err(Error::ProtocolMismatch);
+    }
+    words[0] = dispatch.into();
+    words[1] = (u64::from(tag) << 32) | u64::from(thread::current());
+    let reply: Reply = transport::invoke(words).map_err(|s| Error::Transport(NtStatus(s)))?;
+    reply.checked(tag, false)
 }

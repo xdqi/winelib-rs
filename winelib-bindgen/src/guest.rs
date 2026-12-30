@@ -137,7 +137,7 @@ pub(super) fn lower(raw: &str) -> Result<Guest, String> {
 }
 
 // Standalone output stays self-contained. Application bindings instead share
-// the runtime's nominal pointer type across all modules and arena owners.
+// the runtime's nominal pointer type across all modules and storage owners.
 pub(super) fn add_errors(code: &mut String, runtime: bool) {
     if runtime {
         code.push_str("\npub use ::winelib::error as winelib_error;\n");
@@ -151,11 +151,14 @@ pub(super) fn add_errors(code: &mut String, runtime: bool) {
 pub(super) fn add_pointer(code: &mut String, runtime: bool) {
     add_errors(code, runtime);
     if runtime {
-        code.push_str("\n#[allow(unused_imports)] pub use ::winelib::Ptr32;\n");
+        code.push_str("\n#[allow(unused_imports)] pub use ::winelib::{ConstPtr32, Ptr32};\n");
     } else {
-        code.push_str("\n#[allow(dead_code)]\nmod __winelib_guest {\n");
+        code.push_str("\n#[allow(dead_code)]\nmod __winelib_guest {\nfn guest_range() -> (usize, usize) { (1, u32::MAX as usize) }\n");
         code.push_str(include_str!("../../winelib/src/wow64/ptr32.rs"));
-        code.push_str("}\n#[allow(unused_imports)]\npub use self::__winelib_guest::Ptr32;\n");
+        code.push_str(include_str!("../../winelib/src/wow64/standalone_ptr.rs"));
+        code.push_str(
+            "}\n#[allow(unused_imports)]\npub use self::__winelib_guest::{ConstPtr32, Ptr32};\n",
+        );
     }
 }
 

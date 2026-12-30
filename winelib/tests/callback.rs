@@ -14,7 +14,7 @@ unsafe extern "C" fn entry_alignment() -> u32 {
     core::arch::naked_asm!("mov eax, esp", "and eax, 15", "ret");
 }
 
-#[winelib::callback]
+#[winelib_macros::callback]
 unsafe fn observe(cookie: *mut u32, snapshot: *const Snapshot) -> u32 {
     unsafe {
         *cookie = entry_alignment();
@@ -67,11 +67,11 @@ fn realigns_every_dword_boundary_and_restores_stdcall_stack() {
 
 #[test]
 fn handles_no_arguments_and_mixed_width_slots() {
-    #[winelib::callback]
+    #[winelib_macros::callback]
     fn empty() {}
 
     type Counter = u64;
-    #[winelib::callback]
+    #[winelib_macros::callback]
     fn combine(tag: u8, value: Counter, delta: i16, scale: f64) -> Counter {
         value + (tag as i32 + delta as i32) as u64 * scale as u64
     }

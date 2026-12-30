@@ -52,13 +52,9 @@ pub enum Error {
     Unload(Win32Error),
     InvalidLayout,
     InvalidPointer,
-    ArenaExhausted,
+    WorkerUnavailable,
     AllocationFailed,
     Map(NtStatus),
-    /// The mapping failed range validation before the closure ran. Releasing
-    /// that allocation also failed, with the given NTSTATUS.
-    InvalidMappingAndRelease(NtStatus),
-    Release(NtStatus),
     Transport(NtStatus),
     ProtocolMismatch,
     WrongThread(NtStatus),
@@ -93,11 +89,9 @@ impl fmt::Display for Error {
             Self::Unload(e) => write!(f, "FreeLibrary failed: {e}"),
             Self::InvalidLayout => f.write_str("empty or invalid guest layout"),
             Self::InvalidPointer => f.write_str("null, unaligned or out-of-range guest address"),
-            Self::InvalidMappingAndRelease(e) => write!(f, "invalid guest mapping; release also failed: {e}"),
-            Self::ArenaExhausted => f.write_str("no aligned space left in the guest arena"),
-            Self::AllocationFailed => f.write_str("host allocation failed"),
+            Self::WorkerUnavailable => f.write_str("Wine worker unavailable: check live scope, application lifetime, stack space and PIDFD_THREAD support"),
+            Self::AllocationFailed => f.write_str("allocation failed"),
             Self::Map(e) => write!(f, "guest mapping failed: {e}"),
-            Self::Release(e) => write!(f, "guest mapping release failed: {e}"),
             Self::Transport(e) => write!(f, "transport failed (execution unknown): {e}"),
             Self::ProtocolMismatch => f.write_str("invalid bridge reply (execution unknown)"),
             Self::WrongThread(e) => write!(f, "wrong Wine thread; call not executed: {e}"),
@@ -113,8 +107,6 @@ impl core::error::Error for Error {
         match self {
             Self::Module(e) | Self::MissingExport { code: e, .. } | Self::Unload(e) => Some(e),
             Self::Map(e)
-            | Self::InvalidMappingAndRelease(e)
-            | Self::Release(e)
             | Self::Transport(e)
             | Self::WrongThread(e)
             | Self::Rejected(e)

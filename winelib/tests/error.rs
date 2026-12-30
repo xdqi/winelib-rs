@@ -14,7 +14,7 @@ fn diagnostics_keep_code_domains_and_sources() {
         error.source().unwrap().downcast_ref(),
         Some(&Win32Error(127))
     );
-    let error = Error::InvalidMappingAndRelease(INVALID);
+    let error = Error::Map(INVALID);
     assert!(error.to_string().contains("0xc000000d"));
     assert_eq!(error.source().unwrap().downcast_ref(), Some(&INVALID));
     assert_eq!(error.execution(), Execution::Unknown);
@@ -24,7 +24,7 @@ fn diagnostics_keep_code_domains_and_sources() {
     assert_eq!(error.execution(), Execution::Unknown);
 }
 
-#[cfg(feature = "wow64")]
+#[cfg(winelib_target = "wow64")]
 #[test]
 fn execution_requires_a_consistent_tagged_reply() {
     use winelib::wow64::Reply;

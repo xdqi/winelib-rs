@@ -1,11 +1,137 @@
-//! Linux Winelib application entry points. The WoW64 runtime is opt-in.
-pub mod error;
-pub use error::{Error, Execution, NtStatus, Result, Win32Error};
-pub use winelib_macros::callback;
+//! Linux Winelib application entry points. Select one backend for the target graph.
+#![cfg_attr(
+    all(winelib_nightly, not(winelib_allocator_ext)),
+    feature(allocator_api)
+)]
+#![cfg_attr(winelib_allocator_ext, feature(allocator_ext))]
 
-#[cfg(feature = "wow64")]
-pub use winelib_macros::main;
-#[cfg(feature = "wow64")]
+include!(concat!(env!("OUT_DIR"), "/marker.rs"));
+#[cfg(all(test, winelib_target = "wow64"))]
+extern crate self as winelib;
+mod abi;
+pub mod error;
+#[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
+mod image;
+#[cfg(any(
+    winelib_target = "wow64",
+    winelib_memory = "low31",
+    winelib_memory = "low32"
+))]
+mod low;
+mod memory;
+#[cfg(any(
+    winelib_target = "wow64",
+    winelib_memory = "low31",
+    winelib_memory = "low32"
+))]
+// The native low stack never switches back for individual calls, and only
+// mixed and the standalone probes need the mmap-backed entry.
+#[cfg_attr(not(winelib_memory = "mixed"), allow(dead_code))]
+#[path = "wow64/stack.rs"]
+mod stack;
+pub mod thread;
+#[cfg(winelib_target = "wow64")]
 pub mod wow64;
-#[cfg(feature = "wow64")]
-pub use wow64::{Arena, ArenaOutcome, Block, Ptr32, Wow64, WowBox, WowSlice};
+#[cfg(all(winelib_target = "wow64", not(feature = "wow64")))]
+compile_error!("WINELIB_TARGET=wow64 requires the winelib wow64 feature");
+
+pub use abi::{abi, abi_at, Abi};
+pub use error::{Error, Execution, NtStatus, Result, Win32Error};
+pub use memory::native;
+pub use thread::startup_thread_id;
+#[cfg(winelib_pointer_width = "32")]
+pub use winelib_macros::for_win32 as for_abi;
+#[cfg(winelib_pointer_width = "64")]
+pub use winelib_macros::for_win64 as for_abi;
+pub use winelib_macros::{abi, w};
+#[cfg(not(winelib_target = "wow64"))]
+pub use winelib_macros::{native_callback as callback, native_main as main};
+#[cfg(winelib_target = "wow64")]
+pub use winelib_macros::{wow64_callback as callback, wow64_main as main};
+#[cfg(winelib_target = "wow64")]
+pub use wow64::{ConstPtr32, Ptr32, Wow64Allocator, Wow64Box, Wow64Vec};
+
+pub const WINELIB_TARGET: &str = env!("WINELIB_BUILD_TARGET");
+pub const WINELIB_MEMORY: &str = env!("WINELIB_BUILD_MEMORY");
+#[doc(hidden)]
+pub const fn matches_selection(target: &str, memory: &str) -> bool {
+    const fn same(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < a.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    same(target.as_bytes(), WINELIB_TARGET.as_bytes())
+        && same(memory.as_bytes(), WINELIB_MEMORY.as_bytes())
+}
+
+// Expand the allocator declaration only in the final crate. The target runtime,
+// not the host proc macro or a cfg in a downstream crate, selects the definition.
+#[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
+#[doc(hidden)]
+pub use low::Global as LowGlobal;
+#[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __allocator {
+    () => {
+        #[global_allocator]
+        static __WINELIB_ALLOC: $crate::LowGlobal = $crate::LowGlobal;
+    };
+}
+#[cfg(not(any(winelib_memory = "low31", winelib_memory = "low32")))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __allocator {
+    () => {};
+}
+
+// Non-allocating diagnostics, including failures on the way back from a DLL.
+#[doc(hidden)]
+pub fn fatal(message: core::fmt::Arguments<'_>) -> ! {
+    use core::fmt::{self, Write};
+    struct Stderr;
+    impl Write for Stderr {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            unsafe {
+                libc::write(2, text.as_ptr().cast(), text.len());
+            }
+            Ok(())
+        }
+    }
+    let _ = writeln!(Stderr, "winelib: {message}");
+    std::process::abort()
+}
+
+#[doc(hidden)]
+pub trait MainResult {
+    fn exit_code(self) -> i32;
+}
+impl MainResult for () {
+    fn exit_code(self) -> i32 {
+        0
+    }
+}
+impl MainResult for i32 {
+    fn exit_code(self) -> i32 {
+        self
+    }
+}
+impl<T: MainResult, E: core::fmt::Debug> MainResult for core::result::Result<T, E> {
+    fn exit_code(self) -> i32 {
+        match self {
+            Ok(value) => value.exit_code(),
+            Err(error) => {
+                eprintln!("Winelib application error: {error:?}");
+                1
+            }
+        }
+    }
+}
