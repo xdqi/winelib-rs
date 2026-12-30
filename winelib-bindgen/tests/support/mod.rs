@@ -1,0 +1,80 @@
+//! Compile offline x64 consumers of the actual Winelib runtime. Ask Cargo
+//! for artifact paths: host proc macros and target libraries need not share
+//! a directory, and Cargo 1.101 no longer puts everything in debug/deps.
+use std::{collections::BTreeSet, env, path::Path, process::Command};
+use winelib_bindgen::Target;
+
+pub fn runtime_rustc(dir: &Path, source: &str, backend: &str) -> Command {
+    let triple = Target::X86_64.triple();
+    let build = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("runtime-{backend}"));
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo
+        .args([
+            "build",
+            "--frozen",
+            "-p",
+            "winelib",
+            "--lib",
+            "--message-format=json-render-diagnostics",
+            "--target",
+            triple,
+            "--target-dir",
+        ])
+        .arg(build)
+        .env("WINELIB_TARGET", backend)
+        .env(
+            "WINELIB_MEMORY",
+            if backend == "wow64" {
+                "mixed"
+            } else {
+                "native"
+            },
+        );
+    if backend == "wow64" {
+        cargo.args(["--features", "wow64"]);
+    }
+    let output = cargo.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut runtime = None;
+    let mut dependencies = BTreeSet::new();
+    for line in String::from_utf8(output.stdout).unwrap().lines() {
+        let message: serde_json::Value = serde_json::from_str(line).unwrap();
+        if message["reason"] != "compiler-artifact" {
+            continue;
+        }
+        for file in message["filenames"].as_array().unwrap() {
+            let path = Path::new(file.as_str().unwrap());
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("rlib") if message["target"]["name"] == "winelib" => {
+                    assert!(runtime.replace(path.to_owned()).is_none());
+                }
+                Some("rlib" | "so") => {
+                    dependencies.insert(path.parent().unwrap().to_owned());
+                }
+                _ => (),
+            }
+        }
+    }
+    let runtime = runtime.expect("missing Winelib runtime artifact");
+    let mut rustc = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+    rustc
+        .current_dir(dir)
+        .args([
+            "--edition=2021",
+            "-Dwarnings",
+            "-O",
+            "--target",
+            triple,
+            source,
+            "--extern",
+        ])
+        .arg(format!("runtime={}", runtime.display()));
+    for dep in dependencies {
+        rustc.arg("-L").arg(format!("dependency={}", dep.display()));
+    }
+    rustc
+}

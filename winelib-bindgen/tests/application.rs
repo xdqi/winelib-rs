@@ -1,5 +1,6 @@
 //! Exercise the public generators, macros and runtime ABI conversions. Replace
 //! only the Wine entry/dispatch boundary; these are Linux tests, not Wine runs.
+mod support;
 use std::{env, fs, path::Path, process::Command};
 use winelib_bindgen::{builder, wow64_app, Target};
 
@@ -127,38 +128,7 @@ fn output(target: &str) -> std::path::PathBuf {
 
 fn fixture(dir: &Path, target: &str) -> Command {
     generate(dir, target);
-    let exe = env::current_exe().unwrap();
-    let build = exe
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join(format!("runtime-{target}"));
-    let mut cargo = Command::new(env!("CARGO"));
-    cargo
-        .args([
-            "build",
-            "--frozen",
-            "-p",
-            "winelib",
-            "--lib",
-            "--target-dir",
-        ])
-        .arg(&build)
-        .env("WINELIB_TARGET", target)
-        .env_remove("WINELIB_MEMORY");
-    if target == "wow64" {
-        cargo.args(["--features", "wow64"]);
-    }
-    assert!(cargo.status().unwrap().success());
-    let mut rustc = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
-    rustc
-        .current_dir(dir)
-        .args(["--edition=2021", "-Dwarnings", "-O", "check.rs", "--extern"])
-        .arg(format!("runtime={}/debug/libwinelib.rlib", build.display()))
-        .arg("-L")
-        .arg(format!("dependency={}/debug/deps", build.display()));
-    rustc
+    support::runtime_rustc(dir, "check.rs", target)
 }
 
 #[test]

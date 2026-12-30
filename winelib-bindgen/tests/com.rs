@@ -1,4 +1,5 @@
 //! Offline acceptance and rejection controls for the paired COM experiment.
+mod support;
 use std::{
     env, fs,
     path::Path,
@@ -364,49 +365,8 @@ fn shared_owners() {
 // Exercise the actual attribute and callback ABI with only the Wine thread
 // entry stubbed. This is deliberately independent of system COM availability.
 fn runtime_fixture(dir: &Path, source: &str) -> Command {
-    let exe = env::current_exe().unwrap();
-    let build = exe.parent().unwrap().parent().unwrap().join("runtime-com");
-    // This fixture runs the generated x64 bindings. Pin both compilers so a
-    // configured build.target cannot redirect only the nested Cargo build.
-    let target = "x86_64-unknown-linux-gnu";
-    let status = Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "--frozen",
-            "-p",
-            "winelib",
-            "--lib",
-            "--target",
-            target,
-            "--target-dir",
-        ])
-        .arg(&build)
-        .env("WINELIB_TARGET", "x86_64")
-        // An unset value can be filled in again by Cargo's [env] defaults.
-        .env("WINELIB_MEMORY", "native")
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let debug = build.join(target).join("debug");
     fs::write(dir.join("reverse.rs"), source).unwrap();
-    let mut rustc = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
-    rustc
-        .current_dir(dir)
-        .args([
-            "--edition=2021",
-            "-Dwarnings",
-            "-O",
-            "--target",
-            target,
-            "reverse.rs",
-            "--extern",
-        ])
-        .arg(format!("runtime={}/libwinelib.rlib", debug.display()))
-        .arg("-L")
-        .arg(format!("dependency={}/deps", debug.display()))
-        // Cargo builds proc macros for the host, outside the target subtree.
-        .arg("-L")
-        .arg(format!("dependency={}/debug/deps", build.display()));
+    let mut rustc = support::runtime_rustc(dir, "reverse.rs", "x86_64");
     assert!(rustc.status().unwrap().success());
     assert!(Command::new(dir.join("reverse"))
         .status()

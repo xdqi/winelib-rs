@@ -198,6 +198,7 @@ name = "winelib-bindgen"
 version = "0.1.0"
 dependencies = [
  "prettyplease",
+ "serde_json",
  "syn",
  "windows-bindgen",
  "windows-metadata",
