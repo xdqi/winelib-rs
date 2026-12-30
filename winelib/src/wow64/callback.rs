@@ -1,0 +1,474 @@
+//! Static WoW64 callback identities, adapters and process-wide PE32 entries.
+//! The caller of `dispatch` owns the current thread's live stack pair. Nothing
+//! in the published table points into that pair or a registration frame.
+use super::{ConstPtr32, Handle, Handle32, Ptr32};
+use crate::{abi_at, fatal, Abi};
+use core::{ffi::c_void, marker::PhantomData, ops::RangeInclusive, ptr};
+use std::sync::OnceLock;
+
+#[path = "callback_format.rs"]
+mod wire;
+#[doc(hidden)]
+pub use wire::__CallbackDescriptor;
+use wire::{__CallbackDescriptor as Descriptor, kind};
+
+/// A signature-specific PE32 code address, not a callable Rust function.
+/// A guest may write any bits into this slot, including zero.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct Callback32<F>(u32, PhantomData<fn(F) -> F>);
+
+impl<F> Callback32<F> {
+    /// Preserve a guest code address. Does not validate or register the entry.
+    pub const fn from_addr(address: u32) -> Self {
+        Self(address, PhantomData)
+    }
+
+    pub const fn addr(self) -> u32 {
+        self.0
+    }
+
+    pub const fn is_null(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl<F> Default for Callback32<F> {
+    fn default() -> Self {
+        Self::from_addr(0)
+    }
+}
+
+/// A linked `#[winelib::callback]` function. Invariant in the complete native
+/// signature; the function itself is invoked only by its typed adapter.
+#[derive(Copy, Clone)]
+pub struct Token<F>(&'static __CallbackAdapter, PhantomData<fn(F) -> F>);
+
+impl<F> Token<F> {
+    /// # Safety
+    /// `F` must be the exact signature of the annotated function.
+    #[doc(hidden)]
+    pub const unsafe fn __new(adapter: &'static __CallbackAdapter) -> Self {
+        Self(adapter, PhantomData)
+    }
+}
+
+impl<F> Abi<Callback32<F>> for Token<F> {
+    fn convert(self, field: &str) -> Callback32<F> {
+        let entry = self.0.index().and_then(|i| TABLE.get()?.get(i));
+        match entry {
+            Some(e) if e.info == self.0.expected && e.address != 0 => {
+                Callback32::from_addr(e.address)
+            }
+            _ => fatal(format_args!("{field}: no matching WoW64 callback entry")),
+        }
+    }
+}
+
+impl<F> Abi<Callback32<F>> for Option<Token<F>> {
+    fn convert(self, field: &str) -> Callback32<F> {
+        self.map_or_else(Callback32::default, |t| t.convert(field))
+    }
+}
+
+mod sealed {
+    pub trait Word {}
+}
+
+/// One argument or result in the generated adapter. Carry raw, zero-padded
+/// bits on the wire. Sign extension, including LPARAM, happens on decode.
+#[doc(hidden)]
+pub trait __CallbackWord: Sized + sealed::Word {
+    const KIND: u8;
+    fn decode(bits: u64) -> Option<Self>;
+    fn encode(self, field: &str) -> u64;
+}
+
+macro_rules! word {
+    ($ty:ty, $code:ident, |$bits:ident| $decode:expr, |$value:ident, $field:ident| $encode:expr) => {
+        impl sealed::Word for $ty {}
+        impl __CallbackWord for $ty {
+            const KIND: u8 = kind::$code;
+            fn decode($bits: u64) -> Option<Self> {
+                $decode
+            }
+            fn encode(self, $field: &str) -> u64 {
+                let $value = self;
+                $encode
+            }
+        }
+    };
+}
+
+macro_rules! integer {
+    ($ty:ty, $code:ident, $unsigned:ty) => {
+        word!(
+            $ty,
+            $code,
+            |bits| Some(<$unsigned>::try_from(bits).ok()? as Self),
+            |v, _field| v as $unsigned as u64
+        );
+    };
+}
+integer!(u8, U8, u8);
+integer!(i8, I8, u8);
+integer!(u16, U16, u16);
+integer!(i16, I16, u16);
+integer!(u32, U32, u32);
+integer!(i32, I32, u32);
+word!(u64, U64, |b| Some(b), |v, _f| v);
+word!(i64, I64, |b| Some(b as i64), |v, _f| v as u64);
+word!(bool, BOOL, |b| (b <= 1).then_some(b != 0), |v, _f| {
+    u64::from(v)
+});
+word!(
+    f32,
+    F32,
+    |b| Some(f32::from_bits(u32::decode(b)?)),
+    |v, _f| u64::from(v.to_bits())
+);
+word!(f64, F64, |b| Some(f64::from_bits(b)), |v, _f| v.to_bits());
+word!((), VOID, |_b| None, |_v, _f| 0);
+word!(usize, USIZE, |b| Some(u32::decode(b)? as usize), |v, f| {
+    u64::from(abi_at::<u32, _>(v, f))
+});
+word!(
+    isize,
+    ISIZE,
+    |b| Some(i32::decode(b)? as isize),
+    |v, f| abi_at::<i32, _>(v, f) as u32 as u64
+);
+word!(
+    Handle,
+    HANDLE,
+    |b| Some(Handle(usize::decode(b)?)),
+    |v, f| u64::from(abi_at::<Handle32, _>(v, f).0)
+);
+
+impl<T> sealed::Word for *mut T {}
+impl<T> __CallbackWord for *mut T {
+    const KIND: u8 = kind::MUT;
+    fn decode(bits: u64) -> Option<Self> {
+        Some(ptr::with_exposed_provenance_mut(usize::decode(bits)?))
+    }
+    fn encode(self, field: &str) -> u64 {
+        u64::from(abi_at::<Ptr32<T>, _>(self, field).addr())
+    }
+}
+impl<T> sealed::Word for *const T {}
+impl<T> __CallbackWord for *const T {
+    const KIND: u8 = kind::CONST;
+    fn decode(bits: u64) -> Option<Self> {
+        Some(ptr::with_exposed_provenance(usize::decode(bits)?))
+    }
+    fn encode(self, field: &str) -> u64 {
+        u64::from(abi_at::<ConstPtr32<T>, _>(self, field).addr())
+    }
+}
+
+// A pairing key, not authentication. Reject collisions instead of resolving
+// them by function address (which may be folded) or by callback signature.
+const fn key(text: &str) -> [u8; 8] {
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut i = 0;
+    while i < text.len() {
+        hash = (hash ^ text.as_bytes()[i] as u64).wrapping_mul(0x100000001b3);
+        i += 1;
+    }
+    hash.to_le_bytes()
+}
+
+impl Descriptor {
+    #[doc(hidden)]
+    pub const fn new(name: &str, signature: &str, result: u8, args: &[u8]) -> Self {
+        assert!(
+            args.len() <= wire::ARGS,
+            "too many WoW64 callback parameters"
+        );
+        let mut record = [0; wire::SIZE];
+        record
+            .first_chunk_mut::<4>()
+            .unwrap()
+            .copy_from_slice(&wire::VERSION.to_le_bytes());
+        record[4] = result;
+        record[5] = args.len() as u8;
+        let mut i = 0;
+        while i < args.len() {
+            assert!(args[i] != kind::VOID, "empty WoW64 callback parameter");
+            record[8 + i] = args[i];
+            i += 1;
+        }
+        let id = key(name);
+        let signature = key(signature);
+        i = 0;
+        while i < 8 {
+            record[32 + i] = id[i];
+            record[40 + i] = signature[i];
+            i += 1;
+        }
+        Self(record)
+    }
+}
+
+// None is an identity-only probe. Some(&[]) is a real zero-argument call.
+type Invoke = unsafe fn(&Descriptor, Option<&[u64]>) -> Option<u64>;
+
+#[doc(hidden)]
+#[repr(C)]
+pub struct __CallbackAdapter {
+    info: &'static Descriptor,
+    expected: Descriptor,
+    invoke: Option<Invoke>,
+}
+
+impl __CallbackAdapter {
+    /// # Safety
+    /// `invoke` must implement the ABI described by the linked `info` record.
+    pub const unsafe fn new(
+        info: &'static Descriptor,
+        expected: Descriptor,
+        invoke: Invoke,
+    ) -> Self {
+        Self {
+            info,
+            expected,
+            invoke: Some(invoke),
+        }
+    }
+
+    fn matches(&self, info: &Descriptor, address: u32) -> bool {
+        if self.expected != *info {
+            return false;
+        }
+        match self.invoke {
+            None => address == 0,
+            // SAFETY: all compiled adapters accept an identity-only probe.
+            Some(run) => address != 0 && unsafe { run(info, None) } == Some(0),
+        }
+    }
+
+    fn index(&self) -> Option<usize> {
+        let offset = ptr::from_ref(self.info)
+            .addr()
+            .checked_sub((&raw const __start_winelib_callbacks).addr())?;
+        offset
+            .is_multiple_of(wire::SIZE)
+            .then_some(offset / wire::SIZE)
+    }
+}
+
+// Both sections must exist even for a program with no callbacks. Keep the
+// linker boundary symbols local to this image in the presence of other DSOs.
+#[used]
+#[unsafe(link_section = "winelib_callbacks")]
+static ANCHOR: Descriptor = Descriptor::ANCHOR;
+#[used]
+#[unsafe(link_section = "winelib_adapters")]
+static EMPTY: __CallbackAdapter = __CallbackAdapter {
+    info: &ANCHOR,
+    expected: Descriptor::ANCHOR,
+    invoke: None,
+};
+unsafe extern "C" {
+    static __start_winelib_callbacks: u8;
+    static __stop_winelib_callbacks: u8;
+    static __start_winelib_adapters: u8;
+    static __stop_winelib_adapters: u8;
+}
+core::arch::global_asm!(
+    ".hidden __start_winelib_callbacks, __stop_winelib_callbacks",
+    ".hidden __start_winelib_adapters, __stop_winelib_adapters",
+);
+
+struct Entry {
+    info: Descriptor,
+    address: u32,
+    adapter: Option<&'static __CallbackAdapter>,
+}
+static TABLE: OnceLock<Vec<Entry>> = OnceLock::new();
+
+fn count() -> Option<usize> {
+    let bytes = (&raw const __stop_winelib_callbacks)
+        .addr()
+        .checked_sub((&raw const __start_winelib_callbacks).addr())?;
+    let adapters = (&raw const __stop_winelib_adapters)
+        .addr()
+        .checked_sub((&raw const __start_winelib_adapters).addr())?;
+    let n = bytes / wire::SIZE;
+    (n > 0
+        && n <= wire::LIMIT
+        && (&raw const __start_winelib_callbacks)
+            .cast::<Descriptor>()
+            .is_aligned()
+        && (&raw const __start_winelib_adapters)
+            .cast::<__CallbackAdapter>()
+            .is_aligned()
+        && n * wire::SIZE == bytes
+        && n * size_of::<__CallbackAdapter>() == adapters)
+        .then_some(n)
+}
+
+// SAFETY: the linker concatenates retained records of the indicated aligned
+// types, and `count` checked both extents. Read individual statics, not an
+// invented Rust slice spanning multiple allocations.
+unsafe fn linked<T>(start: *const u8, i: usize) -> &'static T {
+    unsafe { &*ptr::with_exposed_provenance(start.addr() + i * size_of::<T>()) }
+}
+
+fn validate(manifest: &[u8], n: usize, guest: RangeInclusive<usize>) -> Option<Vec<Entry>> {
+    let mut entries = Vec::<Entry>::new();
+    entries.try_reserve_exact(n).ok()?;
+    let (rows, addresses) = manifest.split_at_checked(n * (wire::SIZE + 4))?;
+    if addresses.len() != n * 4 {
+        return None;
+    }
+    for (i, row) in rows.chunks_exact(wire::SIZE + 4).enumerate() {
+        let info = unsafe { *linked::<Descriptor>(&raw const __start_winelib_callbacks, i) };
+        let address = u32::from_le_bytes(row[wire::SIZE..].try_into().ok()?);
+        if !info.valid()
+            || info.0 != row[..wire::SIZE]
+            || row[wire::SIZE..] != addresses[4 * i..4 * i + 4]
+            || (info == Descriptor::ANCHOR) != (address == 0)
+            || (address != 0 && !guest.contains(&(address as usize)))
+            || entries
+                .iter()
+                .any(|e| e.info.id() == info.id() || e.address == address)
+        {
+            return None;
+        }
+        entries.push(Entry {
+            info,
+            address,
+            adapter: None,
+        });
+    }
+    if !entries.iter().any(|e| e.info == Descriptor::ANCHOR) {
+        return None;
+    }
+    // A bijection, not a parallel-order assumption. The duplicate record is
+    // part of the adapter so a stale descriptor or misdirected relocation fails.
+    for i in 0..n {
+        let a = unsafe { linked::<__CallbackAdapter>(&raw const __start_winelib_adapters, i) };
+        let e = entries.get_mut(a.index()?)?;
+        if e.adapter.is_some() || !a.matches(&e.info, e.address) {
+            return None;
+        }
+        e.adapter = Some(a);
+    }
+    Some(entries)
+}
+
+/// SAFETY: the paired PE supplies its checked, read-only static manifest.
+/// Validate the exact size against this ELF before reading the tail. Startup
+/// has not published the process instance yet; use the queried limits directly.
+pub(super) unsafe fn init(address: u32, lowest: usize, highest: usize) -> bool {
+    let Some(n) = count() else { return false };
+    let expected = wire::header(n);
+    let guest = lowest..=highest;
+    if TABLE.get().is_some()
+        || address == 0
+        || !address.is_multiple_of(4)
+        || !guest.contains(&(address as usize))
+        || address
+            .checked_add(expected[1] - 1)
+            .is_none_or(|end| end as usize > highest)
+    {
+        return false;
+    }
+    let base = ptr::with_exposed_provenance::<u8>(address as usize);
+    if unsafe { base.cast::<[u32; 4]>().read() } != expected {
+        return false;
+    }
+    let data = unsafe { core::slice::from_raw_parts(base.add(16), expected[1] as usize - 16) };
+    validate(data, n, guest).is_some_and(|entries| TABLE.set(entries).is_ok())
+}
+
+/// SAFETY: the current Wine thread has resumed its live app stack. `data`
+/// points to the matching entry's writable, synchronous PE32 packet.
+pub(super) unsafe fn dispatch(data: *mut c_void) -> i32 {
+    const INVALID: i32 = 0xc000000d_u32 as i32;
+    let Some(instance) = super::INSTANCE.get() else {
+        return INVALID;
+    };
+    let words = data.cast::<u64>();
+    let in_range = |count: usize| {
+        words.addr() >= instance.lowest
+            && words
+                .addr()
+                .checked_add(count * size_of::<u64>() - 1)
+                .is_some_and(|last| last <= instance.highest)
+    };
+    if !in_range(4) {
+        return INVALID;
+    }
+    let tag = unsafe { words.read_unaligned() };
+    let index = (tag as u32 >> 16) as usize;
+    let Some(entry) = TABLE.get().and_then(|v| v.get(index)) else {
+        return INVALID;
+    };
+    let Some(run) = entry.adapter.and_then(|a| a.invoke) else {
+        return INVALID;
+    };
+    let n = entry.info.0[5] as usize;
+    if tag != wire::packet(index, n)
+        || !in_range(n + 4)
+        || unsafe { words.add(1).read_unaligned() } != entry.info.id()
+        || unsafe { words.add(2).read_unaligned() } != u64::from(entry.address)
+        || unsafe { words.add(3).read_unaligned() } != 0
+    {
+        return INVALID;
+    }
+    let mut args = [0; wire::ARGS];
+    for (i, arg) in args[..n].iter_mut().enumerate() {
+        *arg = unsafe { words.add(4 + i).read_unaligned() };
+    }
+    let result = match std::panic::catch_unwind(|| unsafe { run(&entry.info, Some(&args[..n])) }) {
+        Ok(Some(bits)) => bits,
+        Ok(None) => return INVALID,
+        Err(_) => fatal(format_args!("WoW64 callback {index} panicked")),
+    };
+    unsafe {
+        words.add(3).write_unaligned(result);
+        words
+            .add(2)
+            .write_unaligned(wire::ACK | u64::from(entry.address));
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[winelib_macros::wow64_callback]
+    fn first() -> u32 {
+        CALLS.fetch_add(1, Relaxed);
+        42
+    }
+    #[winelib_macros::wow64_callback]
+    fn second() -> u32 {
+        CALLS.fetch_add(1, Relaxed);
+        42
+    }
+
+    #[test]
+    fn swapped_invoke_relocations_fail_before_the_body_runs() {
+        let a = first.0;
+        let b = second.0;
+        for (own, other) in [(a, b), (b, a)] {
+            assert!(own.matches(own.info, 1));
+            let wrong = __CallbackAdapter {
+                info: own.info,
+                expected: own.expected,
+                invoke: other.invoke,
+            };
+            assert!(!wrong.matches(own.info, 1));
+            assert_eq!(unsafe { wrong.invoke.unwrap()(own.info, Some(&[])) }, None);
+        }
+        assert_eq!(CALLS.load(Relaxed), 0);
+        assert_eq!(unsafe { a.invoke.unwrap()(a.info, Some(&[])) }, Some(42));
+        assert_eq!(CALLS.load(Relaxed), 1);
+    }
+}
