@@ -10,4 +10,10 @@ description = "Native Winelib callbacks and an optional Linux x86-64 WoW64 runti
 wow64 = []
 
 [dependencies]
+libc = "0.2"
 winelib-macros = { path = "../winelib-macros" }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+allocator-api2 = "0.4"
+# mimalloc 3.3.2: shared heaps and 64 KiB arena alignment (Wine granularity).
+libmimalloc-sys = { version = "=0.1.49", features = ["arena", "extended", "local_dynamic_tls"] }
