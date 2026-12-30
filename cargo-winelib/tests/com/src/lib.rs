@@ -1,4 +1,4 @@
-//! One STA, a Wine memory stream and a Rust object with two COM faces.
+//! Each STA owns a Wine memory stream and a Rust object with two COM faces.
 use std::{cell::Cell, ffi::c_void, ptr, rc::Rc};
 use w::com::{
     self, IObjectArray, IObjectCollection, IPersist, ISequentialStream, IStream, IUnknown,
@@ -35,6 +35,7 @@ const E_NOINTERFACE: i32 = 0x80004002u32 as i32;
 
 #[winelib::implement(com::IObjectCollection, com::IPersist)]
 struct Collection {
+    thread: u32,
     item: IStream,
     nested: Cell<bool>,
     calls: Cell<u32>,
@@ -47,10 +48,7 @@ impl Drop for Collection {
 }
 impl com::IObjectCollection_Impl for Collection {
     fn GetCount(&self) -> com::Result<u32> {
-        assert_eq!(
-            unsafe { w::GetCurrentThreadId() },
-            winelib::startup_thread_id()
-        );
+        assert_eq!(unsafe { w::GetCurrentThreadId() }, self.thread);
         if self.nested.get() {
             self.calls.set(self.calls.get() + 1);
         }
@@ -107,7 +105,7 @@ impl com::IObjectArray_Impl for Collection {
     }
 }
 
-unsafe fn roundtrip() {
+unsafe fn roundtrip(thread: u32) {
     let mut slot = w::mem::new(Slot::default()).unwrap();
     assert_eq!(
         w::CreateStreamOnHGlobal(Default::default(), 1, &mut *slot),
@@ -117,6 +115,7 @@ unsafe fn roundtrip() {
     let identity = item.cast::<IUnknown>().unwrap();
     let destroyed = Rc::new(Cell::new(false));
     let mut builder = com::Builder::new(Collection {
+        thread,
         item,
         nested: Cell::default(),
         calls: Cell::default(),
@@ -185,15 +184,30 @@ unsafe fn roundtrip() {
     assert!(destroyed.get());
 }
 
+fn apartment() -> u32 {
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { w::CoUninitialize() };
+        }
+    }
+    unsafe {
+        let thread = w::GetCurrentThreadId();
+        assert!(matches!(w::CoInitializeEx(ptr::null_mut(), 2), 0 | 1));
+        let _apartment = Apartment;
+        roundtrip(thread);
+        thread
+    }
+}
+
 #[winelib::main]
 fn main() {
-    unsafe {
-        assert!(matches!(w::CoInitializeEx(ptr::null_mut(), 2), 0 | 1));
-        roundtrip();
-        w::CoUninitialize();
-    }
+    let startup = apartment();
+    assert_eq!(startup, winelib::startup_thread_id());
+    let worker = winelib::thread::spawn(apartment).join().unwrap();
+    assert_ne!(worker, startup);
     println!(
-        "COM PASS backend={} slot={} nested=16 written=4 destroyed=1",
+        "COM PASS backend={} slot={} apartments=2 nested=32 written=8 destroyed=2",
         winelib::WINELIB_TARGET,
         size_of::<Slot>()
     );
