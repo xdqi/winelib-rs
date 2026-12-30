@@ -43,7 +43,7 @@ pub use thread::startup_thread_id;
 pub use winelib_macros::for_win32 as for_abi;
 #[cfg(winelib_pointer_width = "64")]
 pub use winelib_macros::for_win64 as for_abi;
-pub use winelib_macros::{abi, w};
+pub use winelib_macros::{abi, implement, w};
 #[cfg(not(winelib_target = "wow64"))]
 pub use winelib_macros::{native_callback as callback, native_main as main};
 #[cfg(winelib_target = "wow64")]

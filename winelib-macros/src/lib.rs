@@ -135,6 +135,49 @@ fn expand(function: ItemFn) -> syn::Result<TokenStream> {
 
 mod callback;
 
+/// Assemble generated COM interfaces on a non-generic STA implementation.
+/// Qualify the first interface with its projection module, for example
+/// `#[winelib::implement(com::IFoo, com::IBar)]`.
+#[proc_macro_attribute]
+pub fn implement(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let interfaces = parse_macro_input!(attr with syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated);
+    let input = parse_macro_input!(item as syn::ItemStruct);
+    let name = &input.ident;
+    if !input.generics.params.is_empty() || input.generics.where_clause.is_some() {
+        return Error::new_spanned(name, "implement requires a concrete struct")
+            .into_compile_error()
+            .into();
+    }
+    let Some(first) = interfaces.first() else {
+        return Error::new_spanned(name, "implement requires an interface")
+            .into_compile_error()
+            .into();
+    };
+    if first.segments.len() < 2
+        || interfaces
+            .iter()
+            .any(|p| p.segments.iter().any(|s| !s.arguments.is_none()))
+    {
+        return Error::new_spanned(first, "use a qualified interface such as com::IFoo")
+            .into_compile_error()
+            .into();
+    }
+    let mut module = first.clone();
+    module.segments.pop();
+    module.segments.pop_punct();
+    let interfaces = interfaces.iter();
+    quote! {
+        #input
+        impl #module::Implement for #name {
+            fn register(builder: &mut #module::Builder<Self>) -> #module::Result<()> {
+                #(builder.add::<#interfaces>()?;)*
+                Ok(())
+            }
+        }
+    }
+    .into()
+}
+
 #[proc_macro_attribute]
 pub fn wow64_callback(attr: TokenStream, item: TokenStream) -> TokenStream {
     callback::expand(attr, item)
