@@ -1,4 +1,4 @@
-use winelib_bindgen::ComReturn::{Status, U32};
+use winelib_bindgen::ComReturn::{Bstr, Status, U32};
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     let mut b = winelib_bindgen::builder();
@@ -8,6 +8,10 @@ fn main() {
         "CoCreateInstance",
         "GetCurrentThreadId",
         "CreateStreamOnHGlobal",
+        "SysAllocStringLen",
+        "SysStringLen",
+        "SysStringByteLen",
+        "SysFreeString",
     ])
     .com_interface(
         "unknwn.h",
@@ -30,8 +34,27 @@ fn main() {
     .com_interface("objidl.h", "IPersist", &["GetClassID"], true)
     .com_interface("objidl.h", "ISequentialStream", &["Write"], false)
     .com_interface("objidl.h", "IStream", &[], false)
+    .com_interface(
+        "oaidl.h",
+        "IErrorInfo",
+        &["GetDescription", "GetSource", "GetHelpFile"],
+        true,
+    )
     .com_projection(&[])
-    .com_implement(&["IObjectCollection", "IPersist", "IObjectArray"])
+    .com_implement(&[
+        "IObjectCollection",
+        "IPersist",
+        "IObjectArray",
+        "IErrorInfo",
+    ])
+    .com_typed(
+        "IErrorInfo",
+        &[
+            ("GetDescription", Bstr),
+            ("GetSource", Bstr),
+            ("GetHelpFile", Bstr),
+        ],
+    )
     .com_typed("IObjectArray", &[("GetCount", U32)])
     .com_typed(
         "IObjectCollection",

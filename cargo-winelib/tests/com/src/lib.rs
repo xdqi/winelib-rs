@@ -1,4 +1,5 @@
 //! Each STA owns a Wine memory stream and a Rust object with two COM faces.
+mod automation;
 use std::{cell::Cell, ffi::c_void, ptr, rc::Rc};
 use w::com::{
     self, IObjectArray, IObjectCollection, IPersist, ISequentialStream, IStream, IUnknown,
@@ -196,6 +197,7 @@ fn apartment() -> u32 {
         assert!(matches!(w::CoInitializeEx(ptr::null_mut(), 2), 0 | 1));
         let _apartment = Apartment;
         roundtrip(thread);
+        automation::check();
         thread
     }
 }
