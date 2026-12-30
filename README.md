@@ -498,6 +498,147 @@ The regression checks pointer width, a Windows callback, `GetWindowLongPtrW`, an
 
 `cargo test --locked -p cargo-winelib --test wow64_runtime -- --ignored --test-threads=2` runs the CLI against fresh application builds. The ordinary and large-address-aware cases need the Windows i686 Rust target for the provider. `system_only_preserves_application_exit_code` needs no Windows Rust target.
 
+### Experimental COM projection
+
+Select named methods on native Winelib or WoW64. Both use the same WinMD
+signatures and inheritance order. Native methods call the typed win64 or stdcall
+vtable on the Wine thread. WoW64 dispatches by named PE32 SDK slots and uses
+four-byte storage for interface outputs and reverse calls. MinGW checks named
+PE32 slots and named by-value record members, including nested records. These
+checks do not follow pointers or independently verify anonymous SDK members.
+
+Owner projections require nonzero, distinct IIDs for the selected interfaces
+and their ancestors. Use raw dispatch without `com_projection` for interfaces
+without an IID. A method name that occurs in multiple inheritance levels is
+ambiguous: select the declaring base table instead when possible. Unselected
+hidden slots still contribute to layout. Complete reverse tables cannot contain
+ambiguous slots.
+
+```rust,ignore
+let mut b = winelib_bindgen::builder();
+b.filter("CoCreateInstance")
+    .com_interface("unknwn.h", "IUnknown", &["QueryInterface", "AddRef", "Release"], false)
+    .com_interface("objectarray.h", "IObjectArray", &["GetCount"], false)
+    .com_projection(&[("IObjectArray", "GetCount")]);
+// Use b.write() for native, or wow64_app().bindings("w", &b).write() for WoW64.
+```
+
+The last flag on `com_interface` selects a complete reverse table for a Rust
+implementation. The optional `com_projection` adds a `com` module. With
+`use w::com::{Interface, IObjectArray}`, `obj.cast::<IObjectArray>()?` returns
+an owner; `unsafe { array.GetCount()? }` reads one explicitly declared `[out]
+u32`. The builder checks the ABI, **not** parameter direction. Only request
+this projection for a single scalar output valid on S_OK; all nonzero statuses
+are returned unchanged in `Err(i32)`. Raw methods remain available for all
+other contracts, including buffers and multiple outputs.
+
+`from_raw` adopts a reference, `from_borrowed` acquires one, `Clone` retains
+and `Drop` releases. These are host-side, thread-bound owners, not ABI fields.
+Keep the Wine scope, COM apartment, object implementation and DLL alive until
+all owners are dropped. This is not windows-core or a cross-apartment marshaler.
+
+#### Typed calls and callbacks
+
+Use `com_projection(&[])` for owners without the original scalar shortcuts.
+Opt into `com_typed` for specific selected calls and/or implemented slots:
+
+```rust,ignore
+use winelib_bindgen::ComReturn::{Status, U32};
+let mut b = winelib_bindgen::builder();
+b.filter("CoCreateInstance")
+    .com_interface("unknwn.h", "IUnknown", &["QueryInterface", "AddRef", "Release"], false)
+    .com_interface("objectarray.h", "IObjectArray", &["GetCount"], false)
+    .com_interface("objectarray.h", "IObjectCollection", &["AddFromArray", "GetCount"], true)
+    .com_projection(&[])
+    .com_implement(&["IObjectCollection"])
+    .com_typed("IObjectArray", &[("GetCount", U32)])
+    .com_typed("IObjectCollection", &[("GetCount", U32), ("AddFromArray", Status)]);
+```
+
+The binding checks the WinMD method **and** its vtable slot. The builder's
+contract is still an assertion about direction, ownership and status codes:
+use it only when exactly S_OK delivers a value. `Status` returns `Result<()>`,
+`U32` returns `Result<u32>` and `Bool` retains the 32-bit BOOL in `Result<i32>`.
+`InOutBoolU32` takes `&mut i32`, committing changes only on S_OK, and returns
+`Result<u32>`. Do not also list these slots as scalar shortcuts. Use raw calls
+for buffers, other in/out patterns or APIs that transfer results on S_FALSE.
+
+`unsafe { collection.AddFromArray(Some(&array))? }` borrows an interface
+for one call. The matching trait method takes `Option<&IObjectArray>`; clone
+to retain it. `Interface` returns one owned reference. A null interface on
+S_OK is an error. `Bstr` returns an owning `com::BSTR`, not a target slot
+or a NUL-terminated string. `as_wide()` borrows the exact
+counted units, including interior zeroes. Null and allocated empty strings both
+read as empty. Select `SysStringLen` and `SysFreeString` for this projection;
+`SysAllocStringLen` additionally enables `unsafe { com::BSTR::from_wide(units)? }`.
+Successful callbacks transfer the owner without an extra retain or free.
+A WinMD `Param<Self>` input or `Self` result requires a projection
+of the declaring interface, even when selected on a derived table. Failures
+clear pure outputs; returning `Err(0)` produces E_UNEXPECTED. `InOutBoolU32`
+requires distinct aligned slots: aliasing is rejected before either write.
+
+#### Implementing an interface
+
+Enable `com_implement(&["IObjectArray"])` on the first (scalar) builder and
+change the `IObjectArray` reverse-table flag to `true`. For a binding named `w`:
+
+```rust,ignore
+use w::com::{self, Implement};
+#[cfg(winelib_target = "wow64")]
+type Slot = winelib::Ptr32<core::ffi::c_void>;
+#[cfg(not(winelib_target = "wow64"))]
+type Slot = *mut core::ffi::c_void;
+
+#[winelib::implement(com::IObjectArray)]
+struct Empty;
+
+impl com::IObjectArray_Impl for Empty {
+    unsafe fn GetCount(&self, out: *mut u32) -> i32 {
+        if out.is_null() { return 0x80004003u32 as i32; }
+        unsafe { *out = 0 };
+        0
+    }
+    unsafe fn GetAt(&self, _: u32, _: *const w::GUID, out: *mut Slot) -> i32 {
+        if out.is_null() { return 0x80004003u32 as i32; }
+        unsafe { *out = Slot::default() };
+        0x80070057u32 as i32
+    }
+}
+// On an initialized STA, before registering the object:
+let object = unsafe { Empty.into_com()? };
+let array = object.cast::<com::IObjectArray>()?;
+```
+
+The attribute lists one or more interfaces for a concrete struct. Qualify the
+first interface with the projection module. Implement every method, including
+inherited ones, on the struct itself. Only slots selected with `com_typed`
+get safe trait signatures and generated output handling. All other methods
+use raw unsafe signatures; the implementation is responsible for validation,
+output initialization and SDK-specific status codes. For a conditional interface set,
+use `com::Builder::new(value)?`, `builder.add::<com::IFoo>()?`, then
+`unsafe { builder.build()? }`. No interface can be added after publication.
+Repeated registrations and overlapping ancestry are rejected. The first face
+is the canonical IUnknown; all faces share a count and survive until the final
+Release, including after dropping the initial `ComObject`. A method retains its
+implementation during reentry. Callbacks must not unwind or leave the creating
+STA. No aggregation, general COM server registration or cross-thread use.
+
+#### COM verification
+
+Run `cargo test --frozen -p winelib-bindgen --test com -- --include-ignored`
+for offline projections, native callback controls and MinGW SDK assertions.
+The offline callback fixture stubs the Wine thread entry. It also tests
+host-side unwinding and a wrong-thread callback in a separate process.
+
+`cargo test --frozen -p cargo-winelib --test com -- --ignored --test-threads=2`
+builds the [same application](cargo-winelib/tests/com/) in release mode on
+native x64 and mixed WoW64 and runs it in separate disposable CLI sandboxes.
+Each run creates a Wine memory stream and a two-face Rust collection on two
+successive STAs (startup and a joined worker). It checks canonical IUnknown
+identity, inherited slots, overlapping registration rejection, reentrant calls,
+failed outputs, a four-byte write per stream and destruction after the last
+secondary reference. This is in-process COM, not apartment marshaling.
+
 ### Experimental WoW64 round trip
 
 This [paired release test](cargo-winelib/tests/wow64_gates.rs) is separate from `cargo winelib --target i386`. It runs a **PE32** executable and builtin DLL paired with an **ELF64** Rust library under new WoW64. It does not build an ELF32 application or require an i686 Linux Rust target.
