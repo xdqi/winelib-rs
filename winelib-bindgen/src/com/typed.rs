@@ -1,6 +1,6 @@
 //! Pair the ergonomic WinMD method with its erased vtable slot. Direction is
 //! explicit: neither a writable pointer nor an HRESULT implies a getter.
-use super::{base, Interface, Metadata, MethodSelection};
+use super::{Interface, Metadata, MethodSelection};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{
     parse_quote, spanned::Spanned, Expr, FnArg, Ident, Item, ReturnType, Signature, Stmt, Type,
@@ -145,16 +145,6 @@ fn param(sig: &Signature, ty: &Type, selected: &[Interface]) -> Option<Ident> {
     }
     None
 }
-fn signature<'a>(md: &'a Metadata, name: &str, id: &str) -> Option<(String, &'a Signature)> {
-    let mut owner = name.to_owned();
-    loop {
-        if let Some(sig) = md.methods.get(&(owner.clone(), id.into())) {
-            return Some((owner, sig));
-        }
-        owner = base(md.table(&owner).ok()?).ok()??;
-    }
-}
-
 pub(super) struct Method {
     kind: ComReturn,
     result: Type,
@@ -173,7 +163,7 @@ impl Method {
         kind: ComReturn,
     ) -> Result<Self, String> {
         let err = || format!("unsupported or mismatched typed signature {name}.{id} ({kind:?})");
-        let (declaring, sig) = signature(md, name, id).ok_or_else(err)?;
+        let sig = md.methods.get(&(name.into(), id.into())).ok_or_else(err)?;
         let ReturnType::Type(_, ret) = &sig.output else {
             return Err(err());
         };
@@ -242,7 +232,7 @@ impl Method {
                     // is selected on a derived table. Do not reinterpret its IID.
                     let concrete: Type;
                     let ty = if *ty == parse_quote!(Self) {
-                        let owner = Ident::new(&declaring, sig.ident.span());
+                        let owner = Ident::new(name, sig.ident.span());
                         concrete = parse_quote!(#owner);
                         &concrete
                     } else {

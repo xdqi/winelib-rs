@@ -211,6 +211,11 @@ fn shared_owners() {
             _ => b.com_projection(&[getter, ("IObjectCollection", "GetCount")]),
         };
         match case.as_str() {
+            "hidden" => b.com_interface("d2d1_1.h", "ID2D1DeviceContext", &["Release"], false),
+            "ambiguous" => {
+                b.com_interface("d2d1_1.h", "ID2D1DeviceContext", &["DrawBitmap"], false)
+            }
+            "ambiguous-sink" => b.com_interface("d2d1_1.h", "ID2D1DeviceContext", &[], true),
             "zero-iid" => b
                 .com_interface("vsbackup.h", "IVssWMDependency", &[], true)
                 .com_interface("vsbackup.h", "IVssWMFiledesc", &[], false)
@@ -249,7 +254,9 @@ fn shared_owners() {
     };
     let read = |file: &str| fs::read_to_string(dir.join(file)).unwrap();
     for (target, abi) in [("wow64", ""), ("i386", "stdcall"), ("x86_64", "win64")] {
-        let output = generate(target, "ok");
+        // The native x64 iteration is compiled below, including all unused
+        // ID2D1DeviceContext slots that hide ID2D1RenderTarget methods.
+        let output = generate(target, "hidden");
         assert!(
             output.status.success(),
             "{}",
@@ -274,6 +281,15 @@ fn shared_owners() {
     }
     let good = read("bindings.rs");
     for target in ["x86_64", "wow64"] {
+        for case in ["ambiguous", "ambiguous-sink"] {
+            let result = generate(target, case);
+            let diag = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                !result.status.success()
+                    && diag.contains("ambiguous COM method ID2D1DeviceContext."),
+                "{diag}"
+            );
+        }
         let result = generate(target, "zero-iid");
         let diagnostic = String::from_utf8_lossy(&result.stderr);
         assert!(

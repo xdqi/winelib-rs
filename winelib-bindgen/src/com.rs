@@ -180,27 +180,40 @@ impl Metadata {
 
     // MinGW's C declarations flatten inherited methods. Preserve the existing
     // IUnknown prefix in Rust and place the other methods in the same order.
-    fn flattened(&self, name: &str) -> Result<ItemStruct, String> {
-        let mut table = self.table(name)?.clone();
-        let mut parent = base(&table)?;
+    fn flattened(&self, name: &str) -> Result<(ItemStruct, Vec<String>), String> {
+        let mut chain = Vec::new();
+        let mut current = Some(name.to_owned());
         let mut seen = BTreeSet::new();
-        while let Some(id) = parent {
+        while let Some(id) = current {
             if !seen.insert(id.clone()) {
                 return Err("cyclic COM inheritance".into());
             }
-            let ancestor = self.table(&id)?;
-            let Fields::Named(fields) = &mut table.fields else {
-                return Err("unnamed vtable".into());
-            };
-            fields.named = ancestor
-                .fields
-                .iter()
-                .chain(fields.named.iter().skip(1))
-                .cloned()
-                .collect();
-            parent = base(ancestor)?;
+            let table = self.table(&id)?;
+            chain.push((id, table));
+            current = base(table)?;
         }
-        Ok(table)
+        let mut table = self.table(name)?.clone();
+        let Fields::Named(fields) = &mut table.fields else {
+            return Err("unnamed vtable".into());
+        };
+        // Track the declaring type of every slot, including the sys prefix.
+        // A derived WinMD method can hide a base slot of the same name.
+        let mut owners = vec!["IUnknown".to_owned(); self.table("IUnknown")?.fields.len()];
+        if name != "IUnknown" {
+            fields.named.clear();
+            for (id, ancestor) in chain.into_iter().rev() {
+                let mut slots = ancestor.fields.iter();
+                let prefix = slots.next().ok_or("empty COM interface")?;
+                if fields.named.is_empty() {
+                    fields.named.push(prefix.clone());
+                }
+                for slot in slots {
+                    owners.push(id.clone());
+                    fields.named.push(slot.clone());
+                }
+            }
+        }
+        Ok((table, owners))
     }
 
     fn normalize(
@@ -322,7 +335,7 @@ pub(crate) fn extend(
     let mut reverse = BTreeSet::new();
     for i in selections {
         let name = &i.name;
-        let mut vt = md.flattened(name)?;
+        let (mut vt, owners) = md.flattened(name)?;
         let mut wanted: BTreeSet<_> = i.methods.iter().cloned().collect();
         if wanted.len() != i.methods.len() {
             return Err(format!("duplicate COM method on {name}"));
@@ -331,13 +344,25 @@ pub(crate) fn extend(
         // Traverse the actual sys prefix, but retain base__ in Rust storage.
         let mut prefix = md.table("IUnknown")?.fields.clone();
         let prefix_len = prefix.len();
+        let mut names = BTreeSet::new();
+        let mut hidden = BTreeSet::new();
+        let methods = vt.fields.iter().skip(usize::from(name != "IUnknown"));
+        for slot in prefix.iter().filter(|_| name != "IUnknown").chain(methods) {
+            let id = slot.ident.as_ref().ok_or("unnamed COM method")?.to_string();
+            if !names.insert(id.clone()) {
+                if i.sink || wanted.contains(&id) {
+                    return Err(format!("ambiguous COM method {name}.{id}"));
+                }
+                hidden.insert(id);
+            }
+        }
         let mut fields = vt.fields.iter_mut();
         if name != "IUnknown" {
             fields.next().ok_or("empty COM interface")?.ty = parse_quote!(IUnknown_Vtbl);
         }
         let inherited = prefix.iter_mut().filter(|_| name != "IUnknown");
         let mut size = 0;
-        for field in inherited.chain(fields) {
+        for (declaring, field) in owners.iter().zip(inherited.chain(fields)) {
             let id = field
                 .ident
                 .as_ref()
@@ -352,6 +377,13 @@ pub(crate) fn extend(
             if !i.sink && !selected {
                 // Keep the native layout, not a callable unselected method.
                 if !paired {
+                    if hidden.contains(&id) {
+                        let mut placeholder = format!("__winelib_slot_{offset}");
+                        while !names.insert(placeholder.clone()) {
+                            placeholder.push('_');
+                        }
+                        field.ident = Some(syn::Ident::new(&placeholder, vt.ident.span()));
+                    }
                     field.ty = parse_quote!(usize);
                     field.vis = syn::Visibility::Inherited;
                 }
@@ -390,7 +422,7 @@ pub(crate) fn extend(
                 if !hresult || (!selected && !implementations.contains(name)) {
                     return Err(format!("typed COM method not available: {name}.{id}"));
                 }
-                let method = typed::Method::parse(&md, selections, name, &id, f, kind)?;
+                let method = typed::Method::parse(&md, selections, declaring, &id, f, kind)?;
                 plans.insert(name, &id, method, selected);
             }
             writeln!(
