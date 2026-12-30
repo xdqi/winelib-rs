@@ -40,7 +40,7 @@ fn main(wine: &Wow64) -> winelib::Result<()> {
     }
     let Host { windows, dll } = load_sample(wine)?;
     assert!(!dll.has_scale_v2());
-    wine.with_arena(65536, |arena| {
+    let outcome = wine.with_arena_outcome(65536, |arena| -> winelib::Result<()> {
         let text = arena.str("abc")?;
         let row = arena.alloc(sample::Row {
             tag: 9,
@@ -59,6 +59,9 @@ fn main(wine: &Wow64) -> winelib::Result<()> {
                     wine.current_thread_id()
                 );
                 assert_eq!(view.addr(), ptr.addr());
+                // Finish reading the provider's view before re-entering the DLL.
+                let (data, len) = view.try_with_ref(|r| (r.name.data, r.name.len)).unwrap();
+                assert!(data.try_with_slice(len, |s| s == b"abc").unwrap());
                 assert_eq!(
                     dll.scale_v1(0x4000_0000_0000_0001, 3).unwrap().value,
                     0xc000_0000_0000_0003u64 as i64
@@ -73,6 +76,11 @@ fn main(wine: &Wow64) -> winelib::Result<()> {
         }
         Ok(())
     })?;
+    if let Err(error) = &outcome.cleanup {
+        eprintln!("Arena cleanup after the DLL calls: {error}");
+    }
+    outcome.result?;
+    outcome.cleanup?;
     dll.close()?;
     println!("WoW64 nested callbacks passed (64 rounds)");
     Ok(())

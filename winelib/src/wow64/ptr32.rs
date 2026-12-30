@@ -44,6 +44,53 @@ impl<T> Ptr32<T> {
         }
     }
 
+    /// Read one non-null, non-zero-sized guest object for the duration of `f`.
+    /// Invalid dimensions return an error without calling `f`.
+    ///
+    /// # Safety
+    /// For a numerically valid address, uphold the same requirements as
+    /// [`Self::try_with_slice`] with one element.
+    ///
+    /// ```compile_fail
+    /// fn escape(p: winelib::Ptr32<u8>) -> winelib::Result<&'static u8> {
+    ///     unsafe { p.try_with_ref(|value| value) }
+    /// }
+    /// ```
+    pub unsafe fn try_with_ref<R>(self, f: impl FnOnce(&T) -> R) -> Result<R> {
+        // SAFETY: the caller guarantees the same contract for a single T.
+        unsafe { self.try_with_slice(1, |items| f(&items[0])) }
+    }
+
+    /// Read `len` elements, not bytes. Zero length passes `&[]` to `f` without
+    /// inspecting the address. Check [`Self::is_null`] first if absence matters.
+    /// Nonempty reads reject zero-sized elements, invalid array layouts, null,
+    /// misalignment and ranges crossing the last PE32 byte before calling `f`.
+    ///
+    /// # Safety
+    /// For nonempty ranges passing the numeric checks, `as_ptr()` must have
+    /// valid provenance for one readable allocation containing `len` initialized,
+    /// valid values of `T` with the guest layout. Keep it live and shared-borrow
+    /// compatible throughout `f`, including any re-entry into the DLL. No mapping,
+    /// lifetime or nested pointer checks are performed.
+    ///
+    /// ```compile_fail
+    /// fn escape(p: winelib::Ptr32<u8>) -> winelib::Result<&'static [u8]> {
+    ///     unsafe { p.try_with_slice(2, |items| items) }
+    /// }
+    /// ```
+    pub unsafe fn try_with_slice<R>(self, len: u32, f: impl FnOnce(&[T]) -> R) -> Result<R> {
+        if len == 0 {
+            return Ok(f(&[]));
+        }
+        let len = len as usize;
+        let layout = core::alloc::Layout::array::<T>(len).map_err(|_| Error::InvalidLayout)?;
+        Self::check_range(self.addr() as usize, layout.size())?;
+        // SAFETY: Layout bounds the byte count by isize::MAX. The range is
+        // non-null, aligned and representable; the caller guarantees the rest.
+        let items = unsafe { core::slice::from_raw_parts(self.as_ptr(), len) };
+        Ok(f(items))
+    }
+
     /// Check numeric representability only, not whether the memory is mapped.
     pub fn try_from_ptr(pointer: *mut T) -> Result<Self> {
         if pointer.is_null() {
@@ -59,12 +106,17 @@ impl<T> Ptr32<T> {
 
     pub(super) fn from_range(pointer: *mut T, bytes: usize) -> Result<Self> {
         let address = pointer.expose_provenance();
+        Self::check_range(address, bytes)?;
+        Ok(Self::from_addr(address as u32))
+    }
+
+    fn check_range(address: usize, bytes: usize) -> Result<()> {
         let offset = bytes.checked_sub(1).ok_or(Error::InvalidLayout)?;
         let last = address.checked_add(offset).ok_or(Error::InvalidPointer)?;
-        if last > u32::MAX as usize || !address.is_multiple_of(align_of::<T>()) {
+        if address == 0 || last > u32::MAX as usize || !address.is_multiple_of(align_of::<T>()) {
             return Err(Error::InvalidPointer);
         }
-        Ok(Self(address as u32, PhantomData))
+        Ok(())
     }
 }
 

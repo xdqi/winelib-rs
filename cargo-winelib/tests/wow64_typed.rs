@@ -54,6 +54,60 @@ fn checks_alignment_and_the_entire_object_before_narrowing() {
 }
 
 #[test]
+fn guest_reads_check_dimensions_before_borrowing() {
+    use winelib_error::Error::{InvalidLayout, InvalidPointer};
+    let null = Ptr32::<u32>::null();
+    let misaligned = Ptr32::<u32>::from_addr(3);
+    let last = Ptr32::<u32>::from_addr(0xffff_fffc);
+    let zst = Ptr32::<()>::from_addr(1);
+    // SAFETY: empty reads never use the address. Every other request is
+    // numerically invalid; no reference may be created or visitor invoked.
+    unsafe {
+        for p in [null, misaligned] {
+            assert_eq!(p.try_with_slice(0, |s| s.len()), Ok(0));
+            assert_eq!(p.try_with_ref(|_| ()), Err(InvalidPointer));
+            assert_eq!(p.try_with_slice(1, |_| ()), Err(InvalidPointer));
+        }
+        assert_eq!(last.try_with_slice(2, |_| ()), Err(InvalidPointer));
+        assert_eq!(last.try_with_slice(u32::MAX, |_| ()), Err(InvalidPointer));
+        let wide = Ptr32::<[u8; 2]>::from_addr(u32::MAX);
+        assert_eq!(wide.try_with_ref(|_| ()), Err(InvalidPointer));
+        assert_eq!(zst.try_with_ref(|_| ()), Err(InvalidLayout));
+        assert_eq!(zst.try_with_slice(0, |s| s.len()), Ok(0));
+        let huge = Ptr32::<[u8; 1 << 33]>::from_addr(1);
+        assert_eq!(huge.try_with_slice(u32::MAX, |_| ()), Err(InvalidLayout));
+    }
+}
+
+#[test]
+fn guest_reads_copy_nested_data_before_reuse() {
+    #[repr(C)]
+    struct View {
+        bytes: Ptr32<u8>,
+        len: u32,
+    }
+    with_low_page(|arena| {
+        let bytes = arena.str("abc").unwrap();
+        let view = arena
+            .alloc(View {
+                bytes: bytes.as_ptr32(),
+                len: 3,
+            })
+            .unwrap();
+        // SAFETY: both live owners are immutable until both visits finish.
+        let copy = unsafe {
+            view.as_ptr32()
+                .try_with_ref(|v| v.bytes.try_with_slice(v.len, |s| s.to_vec()))
+        }
+        .unwrap()
+        .unwrap();
+        drop((view, bytes));
+        let _reused = arena.str("xyz").unwrap();
+        assert_eq!(copy, b"abc");
+    });
+}
+
+#[test]
 fn failed_construction_returns_the_reservation() {
     let mut storage = [MaybeUninit::uninit(); 32];
     let arena = Arena::new(&mut storage);

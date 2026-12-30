@@ -161,6 +161,11 @@ fn main(wine: &winelib::Wow64) -> i32 {
     assert_eq!(checked(wine, 4096, -7), Err(AppError::Negative(-7)));
     assert_eq!(checked(wine, 4096, 9), Ok(9));
     wine.with_arena(4096, |_| Ok(())).unwrap();
+    // The closure need not convert library errors, and setup must not call it.
+    let skipped = wine.with_arena_outcome(0, |_| -> Result<(), i32> { panic!("unexpected visit") });
+    assert_eq!(skipped.unwrap_err(), InvalidLayout);
+    let out: winelib::ArenaOutcome<(), i32> = wine.with_arena_outcome(4096, |_| Err(-7)).unwrap();
+    assert_eq!((out.result, out.cleanup), (Err(-7), Ok(())));
     let tid = unsafe { win::bind(wine).GetCurrentThreadId().unwrap().value };
     assert_eq!(tid, wine.current_thread_id());
     let code = unsafe { math::bind(wine).MulDiv(74, 1, 2).unwrap().value };

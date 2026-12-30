@@ -173,7 +173,37 @@ wine.try_with_arena(65536, |arena| -> Result<(), AppError> {
 })?;
 ```
 
-Both methods release the mapping on success or error. If release also fails, the closure's error takes precedence.
+Both methods attempt release on success or error. A closure error takes precedence over a release error, but a release error replaces a successful value.
+
+For calls with side effects, use `with_arena_outcome` to keep both results. The outer `Err` means the closure never ran. After the closure returns, `ArenaOutcome<T, E>` holds its exact `result: Result<T, E>` and a separate `cleanup: winelib::Result<()>`. `E` does not need to implement `From<winelib::Error>`.
+
+```rust
+let outcome = wine.with_arena_outcome(65536, |arena| -> winelib::Result<i32> {
+    let text = arena.str("abc")?;
+    let row = arena.alloc(sample::Row { tag: 9, score: 1.5, name: text.view() })?;
+    // SAFETY: the provider only reads these live owners during the call.
+    Ok(unsafe { dll.visit_v1(row.as_ptr32(), None, Ptr32::null()) }?.value)
+})?;
+if let Err(error) = outcome.cleanup {
+    eprintln!("Guest memory cleanup failed: {error}");
+}
+let value = outcome.result?; // Still available even if release failed.
+```
+
+`Error::InvalidMappingAndRelease(status)` means the runtime rejected the mapping before entering the closure and the release attempt also failed. No cleanup error implies rollback, permits a retry, or extends the lifetime of arena data.
+
+### Reading guest pointers
+
+Use `Ptr32::try_with_ref` and `try_with_slice` to read a DLL result or synchronous callback argument. The closure may return a copy, not the borrowed reference. For example, given a `view: Ptr32<sample::Row>` from the matching provider:
+
+```rust
+// SAFETY: the provider keeps the record and its bytes live, initialized and
+// immutable for this callback. Finish the copy before calling the DLL again.
+let (data, len) = unsafe { view.try_with_ref(|row| (row.name.data, row.name.len)) }?;
+let bytes = unsafe { data.try_with_slice(len, |s| s.to_vec()) }?;
+```
+
+`len` counts elements. Zero length supplies `&[]` without examining the address, even for null. Test `is_null()` first if the ABI distinguishes absence from an empty value. Nonempty reads reject zero-sized elements and impossible array layouts (`InvalidLayout`), null, misalignment and ranges crossing 4 GiB (`InvalidPointer`). The checks do **not** establish mapping, provenance, initialization, layout compatibility or ownership. The caller must guarantee a single readable allocation and no conflicting access for the whole borrow, including during re-entry. Nested pointers require their own checks. These helpers also appear in standalone `.guest32()` and `.wow64()` output.
 
 ### Errors and execution state
 

@@ -20,6 +20,7 @@ mod typed;
 use crate::error as winelib_error;
 pub use arena::{Arena, Block};
 pub use guest::Ptr32;
+pub use lowmem::ArenaOutcome;
 #[doc(hidden)]
 pub use reply::Wow64Reply as Reply;
 pub use sequence::WowSlice;
@@ -66,6 +67,7 @@ impl Wow64 {
     /// Like [`Self::with_arena`], but the closure chooses its error type.
     /// Mapping and release errors convert to `E` via `From<winelib::Error>`.
     /// If the closure and release both fail, the closure's error is returned.
+    /// Use [`Self::with_arena_outcome`] to keep both results instead.
     ///
     /// ```
     /// # enum AppError { Library(winelib::Error), EmptyInput }
@@ -88,6 +90,28 @@ impl Wow64 {
         f: impl FnOnce(&Arena<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
         lowmem::with_arena(bytes, false, f)
+    }
+
+    /// Like [`Self::try_with_arena`], but separate the closure's result from
+    /// the attempt to release the mapping. `E` need not convert library errors.
+    ///
+    /// An outer `Err` means `f` never ran. If validation and release of the
+    /// mapping both fail, it is [`crate::Error::InvalidMappingAndRelease`].
+    /// Otherwise inspect **both** fields of the returned [`ArenaOutcome`]. A
+    /// cleanup failure neither rolls back calls nor extends guest lifetimes.
+    ///
+    /// ```compile_fail
+    /// use winelib::{ArenaOutcome, Error, Wow64, WowBox};
+    /// fn escape(wine: &Wow64) -> winelib::Result<ArenaOutcome<WowBox<'static, u8>, Error>> {
+    ///     wine.with_arena_outcome(4096, |arena| arena.alloc(1))
+    /// }
+    /// ```
+    pub fn with_arena_outcome<T, E>(
+        &self,
+        bytes: u32,
+        f: impl FnOnce(&Arena<'_>) -> Result<T, E>,
+    ) -> crate::Result<ArenaOutcome<T, E>> {
+        lowmem::with_arena_outcome(bytes, false, f)
     }
 
     #[doc(hidden)]

@@ -14,6 +14,10 @@ fn diagnostics_keep_code_domains_and_sources() {
         error.source().unwrap().downcast_ref(),
         Some(&Win32Error(127))
     );
+    let error = Error::InvalidMappingAndRelease(INVALID);
+    assert!(error.to_string().contains("0xc000000d"));
+    assert_eq!(error.source().unwrap().downcast_ref(), Some(&INVALID));
+    assert_eq!(error.execution(), Execution::Unknown);
     let error = Error::Transport(INVALID);
     assert!(error.to_string().contains("0xc000000d"));
     assert_eq!(error.source().unwrap().downcast_ref(), Some(&INVALID));

@@ -97,14 +97,51 @@ fn release(base: *mut u8, verify: bool) -> i32 {
     })
 }
 
-/// The arena and all its blocks borrow the mapping. The closure cannot return them.
+/// Both results of an arena operation, after the mapping release was attempted.
+#[must_use = "check both the operation and the cleanup result"]
+#[derive(Debug)]
+pub struct ArenaOutcome<T, E> {
+    /// The closure's return value, unchanged even if releasing the mapping failed.
+    pub result: Result<T, E>,
+    /// `Err(Error::Release(status))` if the mapping could not be released.
+    pub cleanup: Result<(), Error>,
+}
+
+/// Preserve the original single-result policy for both convenience methods.
 pub fn with_arena<T, E: From<Error>>(
     len: u32,
     trace: bool,
     use_arena: impl FnOnce(&super::arena::Arena<'_>) -> Result<T, E>,
 ) -> Result<T, E> {
+    into_result(with_arena_outcome(len, trace, use_arena))
+}
+
+fn into_result<T, E: From<Error>>(outcome: Result<ArenaOutcome<T, E>, Error>) -> Result<T, E> {
+    let outcome = outcome.map_err(|error| match error {
+        Error::InvalidMappingAndRelease(status) => {
+            eprintln!("{}", Error::Release(status));
+            Error::InvalidPointer
+        }
+        other => other,
+    })?;
+    match (outcome.result, outcome.cleanup) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(cleanup)) => Err(cleanup.into()),
+        (Err(primary), Err(cleanup)) => {
+            eprintln!("{cleanup}");
+            Err(primary)
+        }
+    }
+}
+
+/// The arena and all its blocks borrow the mapping. The closure cannot return them.
+pub fn with_arena_outcome<T, E>(
+    len: u32,
+    trace: bool,
+    use_arena: impl FnOnce(&super::arena::Arena<'_>) -> Result<T, E>,
+) -> Result<ArenaOutcome<T, E>, Error> {
     if len == 0 {
-        return Err(Error::InvalidLayout.into());
+        return Err(Error::InvalidLayout);
     }
     let mut info = SystemBasicInfo::default();
     let mut base = ptr::null_mut();
@@ -134,7 +171,7 @@ pub fn with_arena<T, E: From<Error>>(
         )
     });
     if status != 0 {
-        return Err(Error::Map(NtStatus(status)).into());
+        return Err(Error::Map(NtStatus(status)));
     }
 
     // Check the entire page-rounded mapping, not just the address we narrow to u32.
@@ -154,21 +191,66 @@ pub fn with_arena<T, E: From<Error>>(
         }
         // The arena owns the exclusive borrow until every guest call has returned.
         let storage = unsafe { slice::from_raw_parts_mut(base.cast(), len as usize) };
-        use_arena(&super::arena::Arena::new(storage))
+        Some(use_arena(&super::arena::Arena::new(storage)))
     } else {
-        Err(Error::InvalidPointer.into())
+        None
     };
-    // Even a failed callback must release the allocation before leaving the Wine thread.
+    // Release exactly once, including after validation or closure failure.
     let status = release(base, trace);
-    if status != 0 {
-        let cleanup = Error::Release(NtStatus(status));
-        if result.is_err() {
-            eprintln!("{cleanup}");
-        }
-        return result.and(Err(cleanup.into()));
-    }
-    if trace {
+    if trace && status == 0 {
         println!("WoW64 buffer: MEM_FREE verified");
     }
-    result
+    finish(result, status)
+}
+
+fn finish<T, E>(result: Option<Result<T, E>>, status: i32) -> Result<ArenaOutcome<T, E>, Error> {
+    let Some(result) = result else {
+        return Err(match status {
+            0 => Error::InvalidPointer,
+            code => Error::InvalidMappingAndRelease(NtStatus(code)),
+        });
+    };
+    let cleanup = match status {
+        0 => Ok(()),
+        code => Err(Error::Release(NtStatus(code))),
+    };
+    Ok(ArenaOutcome { result, cleanup })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FAILED: i32 = 0xc000000d_u32 as i32;
+
+    #[test]
+    fn release_does_not_erase_the_closure_result() {
+        for result in [Ok(13), Err(Error::ArenaExhausted)] {
+            for status in [0, FAILED] {
+                let outcome = finish(Some(result), status).unwrap();
+                let cleanup = if status == 0 {
+                    Ok(())
+                } else {
+                    Err(Error::Release(NtStatus(FAILED)))
+                };
+                assert_eq!(outcome.result, result);
+                assert_eq!(outcome.cleanup, cleanup);
+                assert_eq!(
+                    into_result(Ok(outcome)),
+                    result.and_then(|v| cleanup.map(|()| v))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_mapping_never_produces_a_closure_result() {
+        let invalid = |status| finish::<(), Error>(None, status);
+        assert_eq!(invalid(0).unwrap_err(), Error::InvalidPointer);
+        assert_eq!(
+            invalid(FAILED).unwrap_err(),
+            Error::InvalidMappingAndRelease(NtStatus(FAILED))
+        );
+        assert_eq!(into_result(invalid(FAILED)), Err(Error::InvalidPointer));
+    }
 }

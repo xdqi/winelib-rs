@@ -187,8 +187,9 @@ pub(super) fn check(startup: &Startup, arena: &Arena<'_>, tid: i32) -> Result<()
             if gettid() != tid
                 || arg.addr() != cookie_ptr.addr()
                 || view.addr() != ptr.addr()
-                || (*view.as_ptr()).name.len != 3
-                || *(*view.as_ptr()).name.data.as_ptr() != b'a'
+                || view.try_with_ref(|row| {
+                    row.name.data.try_with_slice(row.name.len, |s| s == b"abc")
+                }) != Ok(Ok(true))
                 || startup.api().GetCurrentThreadId().map(|r| r.value) != Ok(startup.windows_tid)
             {
                 return -1;

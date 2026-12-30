@@ -55,6 +55,9 @@ pub enum Error {
     ArenaExhausted,
     AllocationFailed,
     Map(NtStatus),
+    /// The mapping failed range validation before the closure ran. Releasing
+    /// that allocation also failed, with the given NTSTATUS.
+    InvalidMappingAndRelease(NtStatus),
     Release(NtStatus),
     Transport(NtStatus),
     ProtocolMismatch,
@@ -89,7 +92,8 @@ impl fmt::Display for Error {
             Self::MissingExport { name, code } => write!(f, "cannot resolve export {name}: {code}"),
             Self::Unload(e) => write!(f, "FreeLibrary failed: {e}"),
             Self::InvalidLayout => f.write_str("empty or invalid guest layout"),
-            Self::InvalidPointer => f.write_str("unaligned or out-of-range guest address"),
+            Self::InvalidPointer => f.write_str("null, unaligned or out-of-range guest address"),
+            Self::InvalidMappingAndRelease(e) => write!(f, "invalid guest mapping; release also failed: {e}"),
             Self::ArenaExhausted => f.write_str("no aligned space left in the guest arena"),
             Self::AllocationFailed => f.write_str("host allocation failed"),
             Self::Map(e) => write!(f, "guest mapping failed: {e}"),
@@ -109,6 +113,7 @@ impl core::error::Error for Error {
         match self {
             Self::Module(e) | Self::MissingExport { code: e, .. } | Self::Unload(e) => Some(e),
             Self::Map(e)
+            | Self::InvalidMappingAndRelease(e)
             | Self::Release(e)
             | Self::Transport(e)
             | Self::WrongThread(e)
