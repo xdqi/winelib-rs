@@ -71,9 +71,36 @@ struct Encoder<'a> {
     names: &'a BTreeSet<String>,
     functions: BTreeMap<String, &'a TypeBareFn>,
     nullable: BTreeSet<String>,
+    aliases: BTreeMap<String, &'a Type>,
 }
 
 impl Encoder<'_> {
+    // A transparent scalar/pointer alias keeps its WinMD name. By-value
+    // records and arrays still require a calling convention adapter.
+    fn terminal(&self, name: &str) -> Result<String, String> {
+        let mut name = name.to_owned();
+        for _ in 0..=self.aliases.len() {
+            let Some(Type::Path(p)) = self.aliases.get(&name) else {
+                return Ok(name);
+            };
+            let Some(id) = p.path.get_ident() else {
+                return Ok(name);
+            };
+            name = id.to_string();
+        }
+        Err("cyclic ABI alias".into())
+    }
+
+    fn scalar_alias(&self, name: &str) -> Result<bool, String> {
+        let name = self.terminal(name)?;
+        Ok(primitive(&name).is_some()
+            || self.functions.contains_key(&name)
+            || self
+                .aliases
+                .get(&name)
+                .is_some_and(|ty| matches!(ty, Type::Ptr(_)) || option_inner(ty).is_some()))
+    }
+
     fn ty(&mut self, ty: &Type, by_value: bool) -> Result<Md, String> {
         match ty {
             Type::Ptr(p) => {
@@ -109,7 +136,7 @@ impl Encoder<'_> {
                     if self.functions.contains_key(&name) {
                         return Ok(Md::class_named(TYPES, &name));
                     }
-                    if !by_value && self.names.contains(&name) {
+                    if self.names.contains(&name) && (!by_value || self.scalar_alias(&name)?) {
                         return Ok(Md::value_named(TYPES, &name));
                     }
                 }
@@ -122,7 +149,7 @@ impl Encoder<'_> {
                 if let Some(Type::Path(inner)) = option_inner(ty) {
                     if let Some(id) = inner.path.get_ident().filter(|_| inner.qself.is_none()) {
                         let name = id.to_string();
-                        if self.functions.contains_key(&name) {
+                        if self.functions.contains_key(&self.terminal(&name)?) {
                             self.nullable.insert(name.clone());
                             return Ok(Md::value_named(TYPES, &format!("{NULLABLE}{name}")));
                         }
@@ -207,11 +234,14 @@ pub(super) fn encode(
         names,
         functions: BTreeMap::new(),
         nullable: BTreeSet::new(),
+        aliases: BTreeMap::new(),
     };
     for item in &types.items {
         if let Item::Type(t) = item {
             if let Type::BareFn(f) = &*t.ty {
                 enc.functions.insert(t.ident.to_string(), f);
+            } else {
+                enc.aliases.insert(t.ident.to_string(), &t.ty);
             }
         }
     }
@@ -220,15 +250,27 @@ pub(super) fn encode(
     let mut signatures = BTreeMap::new();
     for item in &types.items {
         match item {
-            Item::Struct(s) => {
-                let name = s.ident.to_string();
+            Item::Struct(_) | Item::Union(_) => {
+                let (name, fields, union) = match item {
+                    Item::Struct(s) => (
+                        s.ident.to_string(),
+                        s.fields.iter().collect::<Vec<_>>(),
+                        false,
+                    ),
+                    Item::Union(u) => (u.ident.to_string(), u.fields.named.iter().collect(), true),
+                    _ => unreachable!(),
+                };
                 let td = file.TypeDef(
                     TYPES,
                     &name,
                     value,
                     TypeAttributes::Public
                         | TypeAttributes::Sealed
-                        | TypeAttributes::SequentialLayout,
+                        | if union {
+                            TypeAttributes::ExplicitLayout
+                        } else {
+                            TypeAttributes::SequentialLayout
+                        },
                 );
                 if let Some(n) = alignments.get(&name) {
                     attribute(
@@ -239,10 +281,14 @@ pub(super) fn encode(
                         &[Value::I32(*n)],
                     );
                 }
-                for field in &s.fields {
+                for field in fields {
                     public(&field.vis, &field.attrs)?;
                     let name = field.ident.as_ref().unwrap().to_string();
-                    file.Field(&name, &enc.ty(&field.ty, false)?, FieldAttributes::Public);
+                    let row =
+                        file.Field(&name, &enc.ty(&field.ty, false)?, FieldAttributes::Public);
+                    if union {
+                        file.FieldLayout(row, 0);
+                    }
                 }
             }
             Item::Type(t) => {
@@ -275,12 +321,13 @@ pub(super) fn encode(
             _ => unreachable!(),
         }
     }
-    for name in enc.nullable {
-        typedef(
-            &mut file,
-            &format!("{NULLABLE}{name}"),
-            &Md::class_named(TYPES, &name),
-        );
+    for name in std::mem::take(&mut enc.nullable) {
+        let ty = if enc.functions.contains_key(&name) {
+            Md::class_named(TYPES, &name)
+        } else {
+            Md::value_named(TYPES, &name)
+        };
+        typedef(&mut file, &format!("{NULLABLE}{name}"), &ty);
     }
     if !exports.is_empty() {
         let object = TypeDefOrRef::TypeRef(file.TypeRef("System", "Object"));
@@ -291,7 +338,9 @@ pub(super) fn encode(
             TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::Abstract,
         );
         for (symbol, alias) in exports {
-            let name = alias.to_string();
+            // Keep all public typedefs, but bind the export to the underlying
+            // delegate. A transparent alias has no Invoke method of its own.
+            let name = enc.terminal(&alias.to_string())?;
             let sig = signatures.get(&name).ok_or_else(|| {
                 format!("{symbol}: expected a function pointer alias, got {alias}")
             })?;

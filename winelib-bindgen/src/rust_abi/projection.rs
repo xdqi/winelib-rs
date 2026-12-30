@@ -93,14 +93,18 @@ impl Metadata {
                     }
                     name
                 }
-                Item::Struct(s) => {
-                    let name = s.ident.to_string();
+                Item::Struct(_) | Item::Union(_) => {
+                    let (name, attributes) = match &mut item {
+                        Item::Struct(s) => (s.ident.to_string(), &mut s.attrs),
+                        Item::Union(u) => (u.ident.to_string(), &mut u.attrs),
+                        _ => unreachable!(),
+                    };
                     let attrs = self
                         .derives
                         .get(&name)
                         .ok_or_else(|| format!("unexpected WinMD record {name}"))?;
-                    s.attrs.retain(|a| a.path().is_ident("repr"));
-                    s.attrs.extend(attrs.iter().cloned());
+                    attributes.retain(|a| a.path().is_ident("repr"));
+                    attributes.extend(attrs.iter().cloned());
                     name
                 }
                 // Only retain the declaration's derives. In particular, sys's
