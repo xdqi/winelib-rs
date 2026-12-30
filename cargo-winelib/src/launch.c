@@ -21,6 +21,13 @@ struct artifact {
     ino_t ino;
 };
 #include "launch.h"
+#ifdef SINGLE_ELF
+#include <sys/auxv.h>
+#if !WOW64
+extern const char __wine_spec_pe_header[];
+#define NATIVE_PE_HEADER (((uintptr_t)__wine_spec_pe_header + 65535UL) & ~65535UL)
+#endif
+#endif
 
 static void *image;
 static int ready;
@@ -31,7 +38,7 @@ static int check_files(const char *dir)
 {
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
         struct artifact *f = &files[i];
-        if (dir && asprintf(&f->path, "%s/%s", dir, f->name) < 0) return 0;
+        if (dir && f->name && asprintf(&f->path, "%s/%s", dir, f->name) < 0) return 0;
         int fd = open(f->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd < 0) return 0;
         struct stat st;
@@ -43,9 +50,18 @@ static int check_files(const char *dir)
         close(fd);
         if (data == MAP_FAILED) return 0;
         unsigned char digest[SHA256_DIGEST_LENGTH];
-        int ok = SHA256(data, st.st_size, digest) && !memcmp(digest, f->digest, sizeof(digest));
+        int ok = SHA256(data, st.st_size, digest) != NULL;
         munmap(data, st.st_size);
-        if (!ok || (!dir && (st.st_dev != f->dev || st.st_ino != f->ino))) return 0;
+#ifdef SINGLE_ELF
+        if (dir && !i) {
+            struct stat self;
+            if (stat("/proc/self/exe", &self) || st.st_dev != self.st_dev || st.st_ino != self.st_ino)
+                return 0;
+            if (!ok) return 0;
+            memcpy(f->digest, digest, sizeof(digest));
+        }
+#endif
+        if (!ok || memcmp(digest, f->digest, sizeof(digest)) || (!dir && (st.st_dev != f->dev || st.st_ino != f->ino))) return 0;
         if (dir) {
             f->dev = st.st_dev;
             f->ino = st.st_ino;
@@ -75,10 +91,10 @@ static int mapped(const ElfW(Phdr) *load, uintptr_t addr, uintptr_t last,
         if (end <= cursor) continue;
         if (start > cursor) break;
         uintptr_t next = end < last + 1 ? end : last + 1;
-#if NATIVE_PE_HEADER
+#if !WOW64
         /* Native Wine installs the PE header in winebuild's .init padding.
          * This is not Rust code or data. No exception before Wine starts. */
-        if (ready && cursor == NATIVE_PE_HEADER && start == cursor && end - start == 4096 &&
+        if (ready && NATIVE_PE_HEADER && cursor == NATIVE_PE_HEADER && start == cursor && end - start == 4096 &&
             load->p_flags == (PF_R | PF_X) && !ino && !strcmp(mode, "rw-p") &&
             !memcmp((void *)cursor, "MZ", 2)) {
             cursor = next;
@@ -112,8 +128,12 @@ static int check_image(const void *anchor, uintptr_t limit)
     struct link_map *map;
     const ElfW(Phdr) *ph;
     int count = dlinfo(image, RTLD_DI_PHDR, &ph);
-    if (count <= 0 || dlinfo(image, RTLD_DI_LINKMAP, &map) ||
-        strcmp(map->l_name, files[0].path)) return 0;
+    if (count <= 0 || dlinfo(image, RTLD_DI_LINKMAP, &map)) return 0;
+#ifdef SINGLE_ELF
+    if (map->l_name[0] || (uintptr_t)ph != getauxval(AT_PHDR)) return 0;
+#else
+    if (strcmp(map->l_name, files[0].path)) return 0;
+#endif
     if (anchor) {
         Dl_info info;
         void *owner = NULL;
@@ -153,6 +173,21 @@ int winelib_verify_image_v3(const void *anchor, uintptr_t limit)
     return ready && anchor && check_image(anchor, limit);
 }
 
+#ifdef SINGLE_ELF
+int winelib_prepare_image(void)
+{
+    files[0].path = realpath("/proc/self/exe", NULL);
+    if (!files[0].path) return 0;
+    char *dir = strdup(files[0].path);
+    if (!dir) return 0;
+    *strrchr(dir, '/') = 0;
+    image = dlopen(NULL, RTLD_NOW);
+    ready = image && check_files(dir) && check_image(NULL, IMAGE_LIMIT);
+    free(dir);
+    if (!ready) fprintf(stderr, "winelib: invalid main ELF placement or application artifact\n");
+    return ready;
+}
+#else
 static void *load(const char *path)
 {
     void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
@@ -203,3 +238,4 @@ int main(int argc, char **argv)
     fprintf(stderr, "winelib: Wine startup unexpectedly returned\n");
     return 1;
 }
+#endif

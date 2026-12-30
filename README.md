@@ -40,7 +40,7 @@ The command prints the selected prefix. It uses `bin/winegcc` and `bin/winebuild
 | --- | --- | --- | --- |
 | `x86_64` | x86_64-unknown-linux-gnu | direct Win64 | `native`, `low31`, `low32` |
 | `i386` | i686-unknown-linux-gnu | direct Win32 | `native` |
-| `wow64` | x86_64-unknown-linux-gnu | paired PE32 | `mixed`, `low31`, `low32` |
+| `wow64` | x86_64-unknown-linux-gnu | PE32 via WoW64 | `mixed`, `low31`, `low32` |
 
 An explicit target resets the policy to its default unless you also specify
 `--memory`. Without a target, `cargo winelib` uses the effective development
@@ -75,9 +75,53 @@ rustup target add i686-unknown-linux-gnu
 cargo winelib run --target i386 --manifest-path hello-wine/Cargo.toml --release --frozen
 ```
 
+## Single-ELF startup (experimental)
+
+Add `--single-elf` to `build` or `run` to package the Rust application and
+its bootstrap as one directly executable Linux ELF. No application launcher,
+`.exe.so`, PE32 bridge DLL or Unix application DSO is needed at runtime. The
+`.dll` suffix preserves Wine's native module name lookup; it does **not**
+mean this is a DLL to load in Windows. Use the normal tool prerequisites for
+the selected ABI, GNU binutils, GCC and glibc on Linux x86 with 4 KiB pages.
+
+```sh
+cargo winelib run --single-elf --target x86_64 --manifest-path hello-wine/Cargo.toml --release --frozen
+cargo winelib run --single-elf --target i386 --manifest-path hello-wine/Cargo.toml --release --frozen
+cargo winelib build --single-elf --target wow64 --manifest-path hello-wow64/Cargo.toml --release --frozen
+```
+
+The `Winelib:` line gives the executable path. The new output directory is
+`single/app/` next to the usual `app/`, so the two packages can coexist.
+For example, with the default Cargo target directory, the last command writes
+`hello-wow64/target/winelib/wow64/release/hello_wow64/single/app/hello_wow64.dll`.
+Copy the executable out of that managed directory to move or rename it; keep
+the `.dll` suffix. From its directory, launch it as `./hello_wow64.dll`.
+**Direct execution is not isolated**: like Wine, it uses your environment and
+prefix. Use `cargo winelib run --single-elf` for the disposable sandbox.
+
+- Native x86-64 and i386 use a same-bitness Wine EXE descriptor inside the
+  main ELF. The startup code resolves the executable through the prefix drive
+  mappings and checks that Wine can reuse it. i386 still needs the Linux
+  i686 Rust target, multilib and a 32-bit Unix Wine installation.
+- WoW64 uses an ELF64 Rust static library and embeds a MinGW PE32 bootstrap.
+  At startup it prepares a sealed, locked anonymous `memfd` and uses Wine's
+  private dispatcher on the same thread. This needs Linux `/proc`, `memfd`,
+  `MAP_32BIT` and enough `RLIMIT_MEMLOCK` for the PE32 image. There is no
+  named temporary-file fallback. A per-launch ticket binds the PE to live
+  process-local data; the embedded PE is not a standalone application.
+  Windows sees the bootstrap's proc-fd path, **not** the ELF path. Do not
+  assume main-module-relative resources or DLL lookup work. `--dll` still
+  stages separate business DLLs under `i386-windows/`; the example's provider
+  test uses the isolated runner's `Z:\app` layout.
+- All supported memory selections apply, including fixed-address `low31` and
+  `low32` with the [extra checks](#wow64-runtime) and OpenSSL development
+  files. This is not a self-contained Wine distribution. Build with the
+  intended Wine installation; the WoW64 executable has an ELF runpath to
+  its Unix library directory. Tested on WineHQ Staging 12.0-rc3 only.
+
 ## WoW64 runtime
 
-The application is an ELF64 `cdylib` with `panic=abort`. A paired PE32 launcher
+By default the application is an ELF64 `cdylib` with `panic=abort`. A paired PE32 launcher
 enters Rust, which owns the loop and calls PE32 synchronously on the same thread,
 including nested calls. No i686 Linux userspace or Windows Rust target is needed
 for the caller. `mixed` does **not** select simultaneous PE32 and PE64 loading.
@@ -86,7 +130,7 @@ Packaging requires GNU binutils, `i686-w64-mingw32-gcc`, `winebuild` and the
 matching new WoW64 installation. `WINE_LIBDIR` selects the Unix Wine library
 root. The default is `<prefix>/lib/wine`, with `<prefix>/lib64/wine` for split
 installations such as WineHQ 10. Both `i386-windows/libwinecrt0.a` and
-`x86_64-unix/ntdll.so` must be available from that installation. For Wine 10
+`x86_64-unix/ntdll.so` must be available from that installation for paired packaging. `--single-elf` does not use the PE32 `libwinecrt0.a`. For Wine 10
 the isolated runner uses the 64-bit loader with `WINEARCH=win64` and presents
 PE32 modules alongside the ELF64 runtime, without a 32-bit Linux loader.
 Use the [isolated runner prerequisites](#quick-start) for `run`.
@@ -410,6 +454,11 @@ This requires a [matching Wine toolchain](#selecting-an-installed-wine) plus GNU
 - The linking helper currently handles a single application per invocation and a small fixed set of native linker libraries. Avoid concurrent builds of the same output. No publishing or deployment is performed.
 
 ## Checks
+
+`cargo test --frozen -p cargo-winelib --test single_elf -- --ignored --test-threads=2`
+exercises the optional direct executables in fresh prefixes, including the real
+WoW64 provider, callback rounds and a rebuild without that DLL. Use
+`--skip native_i386` after `--` if i686 Linux Rust std is unavailable.
 
 ```sh
 cargo fmt --all --check

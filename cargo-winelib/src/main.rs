@@ -1,4 +1,4 @@
-//! Cargo subcommand for native Winelib and paired WoW64 applications.
+//! Cargo subcommand for native Winelib and WoW64 applications.
 mod image;
 mod link;
 mod manifest;
@@ -15,7 +15,7 @@ use std::{
 };
 use winelib_bindgen::Target;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "cargo winelib <build|run> [--target x86_64|i386|wow64] [--memory native|mixed|low31|low32] [--release] [--manifest-path PATH] [--frozen]\nWoW64 only: [--dll PATH]... [--large-address-aware|--no-large-address-aware]";
+const HELP: &str = "cargo winelib <build|run> [--target x86_64|i386|wow64] [--memory native|mixed|low31|low32] [--single-elf] [--release] [--manifest-path PATH] [--frozen]\nWoW64 only: [--dll PATH]... [--large-address-aware|--no-large-address-aware]";
 fn check(c: &mut Command) -> Result<()> {
     let status = c.status()?;
     if !status.success() {
@@ -53,6 +53,7 @@ fn run() -> Result<()> {
     let mut memory = None;
     let mut laa = None;
     let mut options = wow64::Options::default();
+    let mut single = false;
     let mut release = false;
     let mut lock = "--offline";
     while let Some(arg) = args.next() {
@@ -77,6 +78,7 @@ fn run() -> Result<()> {
                     return Err("conflicting large-address-aware switches".into());
                 }
             }
+            "--single-elf" if !single => single = true,
             "--release" => release = true,
             "--frozen" => lock = "--frozen",
             _ => return Err(HELP.into()),
@@ -151,7 +153,7 @@ fn run() -> Result<()> {
     }
     let tools = if wow64 {
         Some(wow64::Tools::configure(
-            &wine, &mut cmd, release, selection,
+            &wine, &mut cmd, release, selection, single,
         )?)
     } else {
         cmd.args(["--crate-type", "staticlib"]);
@@ -161,7 +163,7 @@ fn run() -> Result<()> {
     let mut runtimes = std::collections::BTreeSet::new();
     let mut artifact = None;
     let mut out_dir = None;
-    let suffix = if wow64 { ".so" } else { ".a" };
+    let suffix = if wow64 && !single { ".so" } else { ".a" };
     for line in String::from_utf8(output(&mut cmd)?)?.lines() {
         let msg: Value = serde_json::from_str(line)?;
         if msg["reason"] == "build-script-executed" {
@@ -200,22 +202,35 @@ fn run() -> Result<()> {
     let staging = root.join(format!("link-{}-{nonce}", std::process::id()));
     fs::create_dir_all(&root)?;
     fs::create_dir(&staging)?;
-    let app = root.join("app");
+    let app = if single {
+        root.join("single/app")
+    } else {
+        root.join("app")
+    };
     let exe = format!("{name}.exe");
-    let built = if let Some(tools) = tools {
-        tools
-            .package(
+    let built = (|| -> Result<()> {
+        if single {
+            fs::create_dir(staging.join("app"))?;
+        }
+        if let Some(tools) = tools {
+            tools.package(
                 &staging,
-                &exe,
+                name,
                 &artifact,
                 out_dir.as_deref(),
                 &options,
                 &wine,
-            )
-            .and_then(|_| wow64::publish(&staging, &app))
-    } else {
-        link::package(&staging, &exe, &artifact, &app, selection, &wine)
-    };
+            )?;
+            if !single {
+                return wow64::publish(&staging, &app);
+            }
+        } else if single {
+            link::single(&staging, name, &artifact, selection, &wine)?;
+        } else {
+            return link::package(&staging, &exe, &artifact, &app, selection, &wine);
+        }
+        wow64::publish_single(&staging, &root.join("single"), name)
+    })();
     if let Err(error) = built {
         // If rollback itself failed, leave the previous bundle intact.
         let previous = staging.join("previous");
@@ -227,7 +242,12 @@ fn run() -> Result<()> {
         return Err(error);
     }
     fs::remove_dir_all(staging)?;
-    let (launcher, wine_arch) = if wow64 {
+    let (launcher, wine_arch) = if single {
+        (
+            format!("{name}.dll"),
+            if wow64 { "wow64" } else { arch.wine_arch() },
+        )
+    } else if wow64 {
         let path = if selection.base().is_some() {
             "launch".to_owned()
         } else {

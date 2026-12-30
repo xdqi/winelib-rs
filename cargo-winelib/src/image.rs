@@ -2,7 +2,7 @@
 use crate::{check as run, output, selection::Selection, wine::Wine, Result};
 use std::{fmt::Write as _, fs, io::Read, os::unix::ffi::OsStrExt, path::Path, process::Command};
 
-// Only little-endian x86-64 ET_DYN is supported. Check each table extent
+// Little-endian x86-64 DSOs, PIE and fixed-address executables. Check each table extent
 // before indexing a fixed-size header; reject extended numbering.
 pub(crate) fn half(h: &[u8], at: usize) -> usize {
     u16::from_le_bytes(h[at..at + 2].try_into().unwrap()) as usize
@@ -23,14 +23,14 @@ pub(crate) fn range(data: &[u8], offset: u64, size: u64) -> Result<&[u8]> {
 pub(crate) fn loads(elf: &[u8]) -> Result<impl Iterator<Item = &[u8]>> {
     if elf.len() < 64
         || &elf[..7] != b"\x7fELF\x02\x01\x01"
-        || half(elf, 16) != 3
+        || !matches!(half(elf, 16), 2 | 3)
         || half(elf, 18) != 62
         || word(elf, 20) != 1
         || half(elf, 52) != 64
         || half(elf, 54) != 56
         || half(elf, 56) == 0xffff
     {
-        return Err("expected a linked x86-64 ELF DSO".into());
+        return Err("expected a linked x86-64 ELF image".into());
     }
     let programs = range(elf, wide(elf, 32), (half(elf, 56) * 56) as u64)?;
     let segments = || programs.chunks_exact(56).filter(|ph| word(ph, 0) == 1);
@@ -65,6 +65,14 @@ pub(crate) fn loads(elf: &[u8]) -> Result<impl Iterator<Item = &[u8]>> {
 }
 
 pub fn check(file: &Path, selection: Selection) -> Result<()> {
+    validate(file, selection, false)
+}
+
+pub fn check_single(file: &Path, selection: Selection) -> Result<()> {
+    validate(file, selection, true)
+}
+
+fn validate(file: &Path, selection: Selection, single: bool) -> Result<()> {
     let mut header = [0; 64];
     fs::File::open(file)?.read_exact(&mut header)?;
     let (class, machine) = if selection.target == "i386" {
@@ -72,13 +80,24 @@ pub fn check(file: &Path, selection: Selection) -> Result<()> {
     } else {
         (2, 62)
     };
+    let kind = if single && selection.base().is_some() {
+        2
+    } else {
+        3
+    };
     if &header[..4] != b"\x7fELF"
         || header[4..7] != [class, 1, 1]
-        || header[16..20] != [3, 0, machine, 0]
+        || header[16..20] != [kind, 0, machine, 0]
+        || (single
+            && if class == 1 {
+                word(&header, 24) == 0
+            } else {
+                wide(&header, 24) == 0
+            })
     {
-        return Err(format!("expected a matching ET_DYN image: {}", file.display()).into());
+        return Err(format!("expected a matching ELF image: {}", file.display()).into());
     }
-    selection.check_artifact(file)?;
+    selection.check_symbols(file, !single && selection.target == "wow64")?;
     if let Some(base) = selection.base() {
         // Ensure the linker actually honored the hint. The launcher and the
         // runtime must check again with the real bias and effective limit.
@@ -103,7 +122,7 @@ pub fn check(file: &Path, selection: Selection) -> Result<()> {
     Ok(())
 }
 
-fn c_string(bytes: &[u8]) -> String {
+pub(crate) fn c_string(bytes: &[u8]) -> String {
     let mut result = String::from("\"");
     for byte in bytes {
         write!(result, "\\x{byte:02x}").unwrap();
@@ -165,23 +184,7 @@ pub fn launcher(
             }
         }
     }
-    config.push_str("static struct artifact files[] = {\n");
-    for file in files {
-        let digest = output(Command::new("sha256sum").arg("--zero").arg(app.join(&file)))?;
-        let hex = digest.get(..64).ok_or("missing SHA-256 digest")?;
-        let digest = hex
-            .chunks_exact(2)
-            .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
-            .collect::<Result<Vec<u8>>>()?;
-        writeln!(
-            config,
-            "    {{ .name = {}, .digest = {} }},",
-            c_string(file.as_bytes()),
-            c_string(&digest)
-        )?;
-    }
-    config.push_str("};\n");
-    fs::write(stage.join("launch.h"), config)?;
+    write_config(stage, app, config, files, false)?;
     fs::write(stage.join("launch.c"), include_str!("launch.c"))?;
     run(Command::new("cc")
         .current_dir(stage)
@@ -201,4 +204,59 @@ pub fn launcher(
             "-o",
         ])
         .arg(app.join(if wow64 { "launch" } else { exe })))
+}
+
+fn write_config(
+    stage: &Path,
+    app: &Path,
+    mut config: String,
+    files: Vec<String>,
+    single: bool,
+) -> Result<()> {
+    config.push_str("static struct artifact files[] = {\n");
+    if single {
+        config.push_str("    { .name = NULL },\n");
+    }
+    for file in files {
+        let digest = output(Command::new("sha256sum").arg("--zero").arg(app.join(&file)))?;
+        let hex = digest.get(..64).ok_or("missing SHA-256 digest")?;
+        let digest = hex
+            .chunks_exact(2)
+            .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
+            .collect::<Result<Vec<u8>>>()?;
+        writeln!(
+            config,
+            "    {{ .name = {}, .digest = {} }},",
+            c_string(file.as_bytes()),
+            c_string(&digest)
+        )?;
+    }
+    config.push_str("};\n");
+    fs::write(stage.join("launch.h"), config)?;
+    Ok(())
+}
+
+/// For a constrained executable the main ELF is its own verifier. Pin its
+/// identity at entry; build-time digests are only needed for external DLLs.
+pub fn single_verifier(stage: &Path, selection: Selection) -> Result<()> {
+    let base = selection.base().ok_or("expected a constrained image")?;
+    let app = stage.join("app");
+    let mut files = Vec::new();
+    if app.join("i386-windows").is_dir() {
+        for entry in fs::read_dir(app.join("i386-windows"))? {
+            files.push(format!(
+                "i386-windows/{}",
+                entry?.file_name().to_str().ok_or("invalid DLL name")?
+            ));
+        }
+        files.sort();
+    }
+    let config = format!(
+        "#define SINGLE_ELF 1\n#define IMAGE_BASE {base:#x}UL\n#define IMAGE_LIMIT {:#x}UL\n#define WOW64 {}\n",
+        if selection.memory == "low31" { 0x7fff_ffffu64 } else { 0xffff_ffff },
+        u8::from(selection.target == "wow64")
+    );
+    write_config(stage, &app, config, files, true)?;
+    fs::write(stage.join("verify.c"), include_str!("launch.c"))?;
+    Ok(())
 }

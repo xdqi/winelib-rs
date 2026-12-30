@@ -1,4 +1,5 @@
-//! Package an ELF64 application with its PE32 Wine builtin and launcher.
+//! Package an ELF64 application with a paired or embedded PE32 bootstrap.
+mod single;
 use super::{check, image, selection::Selection, wine::Wine, Result};
 use std::{
     collections::BTreeSet,
@@ -69,7 +70,7 @@ fn check_exe(path: &Path, laa: bool) -> Result<()> {
 }
 
 pub struct Tools {
-    crt: PathBuf,
+    crt: Option<PathBuf>,
     selection: Selection,
 }
 
@@ -79,6 +80,7 @@ impl Tools {
         cmd: &mut Command,
         release: bool,
         selection: Selection,
+        single: bool,
     ) -> Result<Self> {
         let lib = wine.unix_libdir();
         let crt = if lib == wine.root.join("lib64/wine") && !lib.join("i386-windows").is_dir() {
@@ -87,7 +89,10 @@ impl Tools {
             lib.join("i386-windows/libwinecrt0.a")
         };
         let unix = lib.join("x86_64-unix");
-        for file in [&crt, &unix.join("ntdll.so")] {
+        for file in [unix.join("ntdll.so")]
+            .iter()
+            .chain((!single).then_some(&crt))
+        {
             if !file.is_file() || !file.canonicalize()?.starts_with(&wine.root) {
                 return Err(format!(
                     "missing or foreign WoW64 library {} (check WINE_LIBDIR and WINELIB_WINE_ROOT)",
@@ -97,9 +102,19 @@ impl Tools {
             }
         }
         let profile = if release { "release" } else { "dev" };
-        cmd.args(["--crate-type", "cdylib", "--config"])
-            .arg(format!("profile.{profile}.panic=\"abort\""))
-            .args(["--", "-C", "link-arg=-Wl,-z,defs", "-L"])
+        cmd.args([
+            "--crate-type",
+            if single { "staticlib" } else { "cdylib" },
+            "--config",
+        ])
+        .arg(format!("profile.{profile}.panic=\"abort\""));
+        if single {
+            return Ok(Self {
+                selection,
+                crt: None,
+            });
+        }
+        cmd.args(["--", "-C", "link-arg=-Wl,-z,defs", "-L"])
             .arg(format!("native={}", unix.canonicalize()?.display()))
             .args(["-l", "dylib:+verbatim=ntdll.so"]);
         if let Some(base) = selection.base() {
@@ -108,14 +123,14 @@ impl Tools {
         }
         Ok(Self {
             selection,
-            crt: crt.canonicalize()?,
+            crt: Some(crt.canonicalize()?),
         })
     }
 
     pub fn package(
         &self,
         stage: &Path,
-        exe: &str,
+        name: &str,
         artifact: &Path,
         out: Option<&Path>,
         options: &Options,
@@ -140,12 +155,9 @@ impl Tools {
         let app = stage.join("app");
         let pe = app.join("i386-windows");
         let unix = app.join("x86_64-unix");
-        fs::create_dir_all(&pe)?;
-        fs::create_dir(&unix)?;
-        let so = unix.join("winelib_bridge.so");
-        fs::copy(artifact, &so)?;
-        image::check(&so, self.selection)?;
-        crate::manifest::generate(&so, stage)?;
+        if self.crt.is_some() || !options.dlls.is_empty() {
+            fs::create_dir_all(&pe)?;
+        }
         for dll in &options.dlls {
             fs::copy(dll, pe.join(dll.file_name().unwrap()))?;
         }
@@ -158,30 +170,47 @@ impl Tools {
                 .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]);
             cmd
         };
+        let laa = if self.selection.laa {
+            "-Wl,--large-address-aware"
+        } else {
+            "-Wl,--disable-large-address-aware"
+        };
+        let Some(crt) = &self.crt else {
+            let mut guest = cc();
+            guest
+                .arg("-DWINELIB_SINGLE")
+                .arg("-I")
+                .arg(generated)
+                .args([laa, "main.c", "bridge.c", "boot.c", "-lntdll"])
+                .args(libs.lines())
+                .args(["-o", "guest.exe"]);
+            return single::package(stage, name, artifact, self.selection, wine, guest);
+        };
+        let exe = format!("{name}.exe");
+        fs::create_dir(&unix)?;
+        let so = unix.join("winelib_bridge.so");
+        fs::copy(artifact, &so)?;
+        image::check(&so, self.selection)?;
+        crate::manifest::generate(&so, stage)?;
         let bridge = pe.join("winelib_bridge.dll");
         check(
             cc().arg("-I")
                 .arg(generated)
                 .args(["-shared", "bridge.c"])
-                .arg(&self.crt)
+                .arg(crt)
                 .arg("-lntdll")
                 .args(libs.lines())
                 .args(["-Wl,--out-implib,bridge.a", "-o"])
                 .arg(&bridge),
         )?;
         check(Command::new(&wine.winebuild).arg("--builtin").arg(&bridge))?;
-        let laa = if self.selection.laa {
-            "-Wl,--large-address-aware"
-        } else {
-            "-Wl,--disable-large-address-aware"
-        };
         check(
             cc().args([laa, "main.c", "bridge.a", "-o"])
-                .arg(pe.join(exe)),
+                .arg(pe.join(&exe)),
         )?;
-        check_exe(&pe.join(exe), self.selection.laa)?;
+        check_exe(&pe.join(&exe), self.selection.laa)?;
         if self.selection.base().is_some() {
-            image::launcher(stage, &app, exe, self.selection, wine)?;
+            image::launcher(stage, &app, &exe, self.selection, wine)?;
         }
         fs::write(app.join(".winelib-files"), inventory(&app)?)?;
         Ok(())
@@ -191,19 +220,28 @@ impl Tools {
 // A successful rebuild must not carry over a DLL omitted from --dll, or
 // silently remove files someone added by hand to a previous bundle.
 fn inventory(app: &Path) -> Result<String> {
+    contents(app, None)
+}
+
+fn contents(app: &Path, single: Option<&str>) -> Result<String> {
     let mut files = BTreeSet::new();
     for entry in fs::read_dir(app)? {
         let entry = entry?;
         let dir = entry.file_name();
-        if dir == ".winelib-files" && entry.file_type()?.is_file() {
+        if single.is_none() && dir == ".winelib-files" && entry.file_type()?.is_file() {
             continue;
         }
-        if dir == "launch" && entry.file_type()?.is_file() {
-            files.insert("launch\n".to_owned());
+        if dir == single.unwrap_or("launch") && entry.file_type()?.is_file() {
+            files.insert(format!("{}\n", dir.to_string_lossy()));
             continue;
         }
-        if !entry.file_type()?.is_dir() || (dir != "i386-windows" && dir != "x86_64-unix") {
+        if !entry.file_type()?.is_dir()
+            || (dir != "i386-windows" && (single.is_some() || dir != "x86_64-unix"))
+        {
             return Err(format!("unexpected bundle entry {dir:?}").into());
+        }
+        if single.is_some() {
+            files.insert(format!("{}/\n", dir.to_string_lossy()));
         }
         for file in fs::read_dir(entry.path())? {
             let file = file?;
@@ -221,14 +259,43 @@ fn inventory(app: &Path) -> Result<String> {
 }
 
 pub fn publish(stage: &Path, app: &Path) -> Result<()> {
+    replace(stage, &stage.join("app"), app, inventory)
+}
+
+// Publish the inventory atomically with the directory, outside the payload.
+// Without additional DLLs the application directory holds exactly one file.
+pub fn publish_single(stage: &Path, dest: &Path, name: &str) -> Result<()> {
+    let exe = format!("{name}.dll");
+    let next = stage.join("single");
+    fs::create_dir(&next)?;
+    fs::rename(stage.join("app"), next.join("app"))?;
+    fs::write(
+        next.join(".winelib-files"),
+        contents(&next.join("app"), Some(&exe))?,
+    )?;
+    replace(stage, &next, dest, |dir| {
+        if fs::read_dir(dir)?.count() != 2 || dir.join("app").is_symlink() {
+            return Err("refusing to replace modified single-ELF directory".into());
+        }
+        contents(&dir.join("app"), Some(&exe))
+    })
+}
+
+fn replace(
+    stage: &Path,
+    next: &Path,
+    app: &Path,
+    list: impl Fn(&Path) -> Result<String>,
+) -> Result<()> {
     let previous = stage.join("previous");
     if app.try_exists()? {
-        if app.is_symlink() || inventory(app)? != fs::read_to_string(app.join(".winelib-files"))? {
+        let record = app.join(".winelib-files");
+        if app.is_symlink() || record.is_symlink() || list(app)? != fs::read_to_string(record)? {
             return Err(format!("refusing to replace modified bundle {}", app.display()).into());
         }
         fs::rename(app, &previous)?;
     }
-    if let Err(error) = fs::rename(stage.join("app"), app) {
+    if let Err(error) = fs::rename(next, app) {
         if previous.exists() {
             fs::rename(previous, app)?;
         }
@@ -276,6 +343,26 @@ mod tests {
                 .to_string()
                 .contains("expected an i386 PE32 DLL"));
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn single_publish_protects_extra_files_and_keeps_metadata_outside_payload() {
+        let dir = env::temp_dir().join(format!("winelib-single-package-{}", std::process::id()));
+        let stage = dir.join("link");
+        let dest = dir.join("single");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir_all(stage.join("app")).unwrap();
+        fs::write(stage.join("app/demo.dll"), "first").unwrap();
+        publish_single(&stage, &dest, "demo").unwrap();
+        let app = dest.join("app");
+        assert_eq!(fs::read_dir(&app).unwrap().count(), 1);
+        fs::write(app.join("custom.dat"), "keep").unwrap();
+        fs::create_dir(stage.join("app")).unwrap();
+        fs::write(stage.join("app/demo.dll"), "new").unwrap();
+        assert!(publish_single(&stage, &dest, "demo").is_err());
+        assert_eq!(fs::read(app.join("demo.dll")).unwrap(), b"first");
+        assert_eq!(fs::read(app.join("custom.dat")).unwrap(), b"keep");
         fs::remove_dir_all(dir).unwrap();
     }
 

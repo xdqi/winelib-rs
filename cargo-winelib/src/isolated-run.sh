@@ -93,7 +93,9 @@ timeout -k 3s 60s bwrap --unshare-all --die-with-parent --new-session --clearenv
     "${WINELOADER%/*}/wineboot" -u; timeout 8s "$WINESERVER" -w
     status=0
     if [[ $2 == wow64 ]]; then
-        if [[ $1 == launch ]]; then
+        if [[ $1 == *.dll ]]; then
+            timeout 15s "/app/$1" || status=$?
+        elif [[ $1 == launch ]]; then
             WINEDLLPATH=/app timeout 15s /app/launch || status=$?
         else
             WINEDLLPATH=/app timeout 15s "$WINELOADER" "/app/$1" || status=$?

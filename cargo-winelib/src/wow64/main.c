@@ -1,7 +1,10 @@
 #include <windows.h>
 #include <stdio.h>
 
-__declspec(dllimport) int start_rust(void);
+#ifndef WINELIB_SINGLE
+__declspec(dllimport)
+#endif
+int start_rust(void);
 
 int main(void)
 {

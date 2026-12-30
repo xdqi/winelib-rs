@@ -171,8 +171,12 @@ impl Selection {
     }
 
     pub fn check_artifact(self, file: &Path) -> Result<bool> {
+        self.check_symbols(file, self.target == "wow64")
+    }
+
+    pub fn check_symbols(self, file: &Path, dynamic: bool) -> Result<bool> {
         let mut cmd = Command::new("nm");
-        if self.target == "wow64" {
+        if dynamic {
             cmd.arg("-D");
         }
         let symbols =

@@ -11,6 +11,10 @@ use std::{
 
 use winelib_bindgen::Target;
 
+mod single;
+mod soname;
+pub use single::single;
+
 pub const LINK_DIR: &str = "CARGO_WINELIB_LINK_DIR";
 
 pub fn relocatable(target: Target) -> Command {
@@ -23,6 +27,18 @@ pub fn relocatable(target: Target) -> Command {
     ld
 }
 
+fn extract_entry(dir: &Path, archive: &Path, selection: Selection) -> Result<()> {
+    let object = dir.join("entry.o");
+    let mut ld = relocatable(selection.arch());
+    ld.args(["-u", "main"]);
+    // Inspect the archive before extracting main: the marker can be in
+    // another codegen unit, including an unexpected marker in native mode.
+    if selection.check_artifact(archive)? {
+        ld.arg("-u").arg(selection.marker());
+    }
+    check(ld.arg("-o").arg(&object).arg(archive))
+}
+
 pub fn package(
     dir: &Path,
     exe: &str,
@@ -31,18 +47,9 @@ pub fn package(
     selection: Selection,
     wine: &wine::Wine,
 ) -> Result<()> {
-    let target = selection.arch();
-    let object = dir.join("entry.o");
-    let mut ld = relocatable(target);
-    ld.args(["-u", "main"]);
-    // Inspect the archive before extracting main: the marker can be in
-    // another codegen unit, including an unexpected marker in native mode.
-    if selection.check_artifact(archive)? {
-        ld.arg("-u").arg(selection.marker());
-    }
-    check(ld.arg("-o").arg(&object).arg(archive))?;
+    extract_entry(dir, archive, selection)?;
     let so = format!("{exe}.so");
-    link(dir, exe, target, wine, selection.base())?;
+    link(dir, exe, selection.arch(), wine, selection.base())?;
     if !dir.join(exe).is_file() || fs::metadata(dir.join(&so))?.len() == 0 {
         return Err("missing outputs from winegcc".into());
     }
@@ -173,6 +180,17 @@ pub fn winebuild(dir: &Path) -> Result<()> {
         .ok_or("winegcc did not locate the Wine Unix CRT archive")?;
     let root = env::var_os(wine::ROOT).ok_or("missing Wine installation prefix")?;
     wine::check_crt(Path::new(&root), crt_lib)?;
+    build_spec(dir, target, spec, crt_lib, builder.args(opts))
+}
+
+// Both winegcc and the direct ELF link must scan exactly the same inputs.
+fn build_spec(
+    dir: &Path,
+    target: Target,
+    spec: &Path,
+    crt_lib: &Path,
+    builder: &mut Command,
+) -> Result<()> {
     let lib_dir = crt_lib.parent().ok_or("missing Wine library directory")?;
     let undefined = symbols(&dir.join("entry.o"), "--undefined-only")?;
     let imports = imports(&undefined)?;
@@ -185,7 +203,7 @@ pub fn winebuild(dir: &Path) -> Result<()> {
             .arg(&crt)
             .arg(crt_lib),
     )?;
-    builder.args(opts).arg("--").arg(&crt);
+    builder.arg("--").arg(&crt);
     for (dll, exports) in imports.by_dll {
         let scan = dir.join(format!("scan-{dll}.o"));
         extract_imports(target, lib_dir, dll, &exports, &scan)?;

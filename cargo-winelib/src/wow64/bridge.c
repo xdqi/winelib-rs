@@ -1,13 +1,44 @@
-/* Wine 10 Unix-call ABI. The peer is an ELF64 Rust cdylib, not a PE import. */
+/* The same three Wine Unix calls serve both packaging modes. */
 #include <winsock2.h>
 #include <windows.h>
 #include <wtypesbase.h>
 #include <stdint.h>
 #include <stdio.h>
 
+#ifdef WINELIB_SINGLE
+#include "boot.h"
+typedef LONG (WINAPI *dispatch_fn)(uint64_t, unsigned, void *);
+static dispatch_fn __wine_unix_call_dispatcher;
+static uint64_t __wine_unixlib_handle;
+
+static int bind_application(void)
+{
+    const struct ticket *ticket = &winelib_ticket;
+    struct binding record;
+    SIZE_T n;
+    MEMORY_BASIC_INFORMATION info;
+    if (VirtualQuery(ticket, &info, sizeof(info)) != sizeof(info) ||
+        info.AllocationBase != GetModuleHandleW(NULL) || info.Protect != PAGE_READONLY ||
+        ticket->version != 1 || !ticket->page || ticket->page > INT32_MAX || ticket->page % 4096)
+        return 0;
+    /* A launch-specific, read-only page owned by the ELF. Use a checked
+     * copy so a detached/replayed PE cannot dereference an absent page. */
+    if (!ReadProcessMemory(GetCurrentProcess(), (const void *)(uintptr_t)ticket->page,
+                           &record, sizeof(record), &n) || n != sizeof(record) ||
+        memcmp(ticket, &record.ticket, sizeof(*ticket)) || !record.table || record.table % 8)
+        return 0;
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    dispatch_fn *slot = nt ? (void *)GetProcAddress(nt, "__wine_unix_call_dispatcher") : NULL;
+    if (!slot || !*slot) return 0;
+    __wine_unix_call_dispatcher = *slot;
+    __wine_unixlib_handle = record.table;
+    return 1;
+}
+#else
 extern LONG WINAPI __wine_init_unix_call(void);
 extern uint64_t __wine_unixlib_handle;
 extern LONG (WINAPI *__wine_unix_call_dispatcher)(uint64_t, unsigned int, void *);
+#endif
 #include "bridge.h"
 
 #if !defined(WINELIB_BRIDGE_VERSION) || WINELIB_BRIDGE_VERSION != 3
@@ -74,13 +105,24 @@ static LONG WINAPI create_worker(void *data, ULONG size)
     return NtCallbackReturn(&reply, sizeof(reply), 0);
 }
 
-__declspec(dllexport) int start_rust(void)
+#ifndef WINELIB_SINGLE
+__declspec(dllexport)
+#endif
+int start_rust(void)
 {
-    LONG status = __wine_init_unix_call();
+    LONG status;
+#ifdef WINELIB_SINGLE
+    if (!bind_application()) {
+        fputs("winelib: missing live WoW64 host or dispatcher\n", stderr);
+        return 1;
+    }
+#else
+    status = __wine_init_unix_call();
     if (status) {
         fprintf(stderr, "WoW64 Unix initialization failed: %#lx\n", (ULONG)status);
         return 1;
     }
+#endif
     const BYTE *exe = (const BYTE *)GetModuleHandleW(NULL);
     const IMAGE_NT_HEADERS *nt = (const void *)(exe + ((const IMAGE_DOS_HEADER *)exe)->e_lfanew);
     DWORD laa = !!(nt->FileHeader.Characteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE);
