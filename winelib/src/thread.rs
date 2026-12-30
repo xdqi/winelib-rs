@@ -26,17 +26,15 @@ pub(crate) fn current() -> u32 {
 
 #[doc(hidden)]
 pub fn active() -> bool {
-    if current() == 0 {
-        return false;
-    }
-    #[cfg(any(
-        winelib_memory = "low31",
-        winelib_memory = "low32",
-        winelib_target = "wow64"
-    ))]
-    return crate::stack::contains(&[std::hint::black_box(0)]);
+    let attached = current() != 0;
     #[cfg(winelib_memory = "native")]
-    true
+    {
+        attached
+    }
+    #[cfg(not(winelib_memory = "native"))]
+    {
+        attached && crate::stack::contains(&[std::hint::black_box(0)])
+    }
 }
 #[doc(hidden)]
 pub fn require() {
