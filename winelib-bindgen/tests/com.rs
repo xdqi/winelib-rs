@@ -416,6 +416,18 @@ fn runtime_fixture(dir: &Path, source: &str) -> Command {
 
 fn reverse_fixture(dir: &Path) {
     let mut rustc = runtime_fixture(dir, include_str!("com/reverse.rs"));
+    // The thread guard terminates the calling process, not just the worker.
+    let wrong = Command::new(dir.join("reverse"))
+        .current_dir(dir)
+        .arg("wrong-thread")
+        .output()
+        .unwrap();
+    let diagnostic = String::from_utf8_lossy(&wrong.stderr);
+    assert!(
+        !wrong.status.success()
+            && diagnostic.contains("winelib: COM callback on a different apartment thread"),
+        "{diagnostic}"
+    );
     let bad = rustc
         .args(["--cfg", "missing_method", "--emit=metadata"])
         .output()

@@ -44,6 +44,26 @@ impl com::IObjectArray_Impl for Collection {
     }
 }
 fn main() {
+    // A panic outside an ABI frame drops both the root and its secondary
+    // reference during unwinding. Never let an unwind cross a COM callback.
+    let unwound = Rc::new(Cell::new(false));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let object = unsafe {
+            Collection {
+                last: Cell::default(),
+                dropped: unwound.clone(),
+            }
+            .into_com()
+            .unwrap()
+        };
+        let _owner = object.cast::<com::IObjectArray>().unwrap();
+        drop(object);
+        assert!(!unwound.get());
+        std::panic::resume_unwind(Box::new(37u32));
+    }));
+    assert_eq!(result.unwrap_err().downcast_ref::<u32>(), Some(&37));
+    assert!(unwound.get());
+
     let dropped = Rc::new(Cell::new(false));
     unsafe {
         let host = Collection {
@@ -60,6 +80,18 @@ fn main() {
             Some(0x80004002u32 as i32)
         );
         let raw = array.as_raw();
+        if std::env::args().nth(1).as_deref() == Some("wrong-thread") {
+            // Keep both owners on the STA. Simulate a foreign caller using
+            // the published address; the adapter must stop before cloning Rc.
+            let address = raw.expose_provenance();
+            std::thread::spawn(move || {
+                let mut out = 0;
+                w::IObjectArray_GetCount(std::ptr::with_exposed_provenance_mut(address), &mut out)
+            })
+            .join()
+            .unwrap();
+            panic!("cross-thread callback returned");
+        }
         assert_eq!(
             w::IUnknown_QueryInterface(raw, &com::IUnknown::IID, std::ptr::null_mut()),
             0x80004003u32 as i32
