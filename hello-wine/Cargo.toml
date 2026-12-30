@@ -9,5 +9,8 @@ publish = false
 [lib]
 crate-type = ["staticlib"]
 
+[dependencies]
+winelib = { path = "../winelib" }
+
 [build-dependencies]
 winelib-bindgen = { path = "../winelib-bindgen" }

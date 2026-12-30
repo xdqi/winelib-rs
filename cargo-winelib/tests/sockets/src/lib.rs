@@ -24,8 +24,8 @@ fn check_unix() {
     assert!(socket.local_addr().unwrap().is_unnamed());
 }
 
-#[no_mangle]
-pub extern "C" fn main(_: i32, _: *mut *mut std::ffi::c_char) -> i32 {
+#[winelib::main]
+fn main() -> i32 {
     std::panic::catch_unwind(|| {
         check_unix();
         // SAFETY: on Wine's entry thread; the WSADATA buffer and socket are
