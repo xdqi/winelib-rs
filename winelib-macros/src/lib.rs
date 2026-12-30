@@ -172,3 +172,115 @@ pub fn main(attr: TokenStream, item: TokenStream) -> TokenStream {
         };
     }.into()
 }
+
+/// Emit a pointer to immutable, NUL-terminated UTF-16 storage.
+#[proc_macro]
+pub fn w(input: TokenStream) -> TokenStream {
+    let literal = parse_macro_input!(input as syn::LitStr);
+    if literal.value().contains('\0') {
+        return Error::new_spanned(literal, "embedded NUL in wide literal")
+            .to_compile_error()
+            .into();
+    }
+    let units: Vec<_> = literal.value().encode_utf16().chain([0]).collect();
+    let n = units.len();
+    quote!({ static TEXT: [u16; #n] = [#(#units),*]; TEXT.as_ptr() }).into()
+}
+
+#[proc_macro]
+pub fn abi(input: TokenStream) -> TokenStream {
+    let mut record = parse_macro_input!(input as syn::ExprStruct);
+    match project(&mut record) {
+        Ok(()) => quote!(#record).into(),
+        Err(e) => e.into_compile_error().into(),
+    }
+}
+
+fn project(record: &mut syn::ExprStruct) -> syn::Result<()> {
+    let path = &record.path;
+    if record.qself.is_some() {
+        return Err(Error::new_spanned(path, "expected a named ABI record"));
+    }
+    for field in &mut record.fields {
+        let syn::Member::Named(name) = &field.member else {
+            return Err(Error::new_spanned(field, "expected a named ABI field"));
+        };
+        let text = name.to_string();
+        if text.starts_with("__winelib_align_") {
+            continue;
+        }
+        let method = format_ident!("__winelib_abi_{}", text.trim_start_matches("r#"));
+        match &mut field.expr {
+            syn::Expr::Struct(inner) => project(inner)?,
+            syn::Expr::Macro(m) if m.mac.path.is_ident("struct_size") => {
+                if !m.mac.tokens.is_empty() {
+                    return Err(Error::new_spanned(m, "struct_size! takes no arguments"));
+                }
+                field.expr = syn::parse_quote!(const {
+                    let size = ::core::mem::size_of::<#path>();
+                    let field = size as _;
+                    assert!(field as usize == size, "record size does not fit field");
+                    field
+                });
+            }
+            _ => (),
+        }
+        let expr = &field.expr;
+        field.colon_token = Some(Default::default());
+        field.expr = syn::parse_quote!(<#path>::#method(#expr));
+    }
+    Ok(())
+}
+
+#[proc_macro_attribute]
+pub fn for_win32(attr: TokenStream, item: TokenStream) -> TokenStream {
+    specialize(attr, item, "win32")
+}
+#[proc_macro_attribute]
+pub fn for_win64(attr: TokenStream, item: TokenStream) -> TokenStream {
+    specialize(attr, item, "win64")
+}
+
+fn specialize(attr: TokenStream, item: TokenStream, selected: &str) -> TokenStream {
+    use syn::{punctuated::Punctuated, Ident, Item, Token};
+    let labels = parse_macro_input!(attr with Punctuated::<Ident,Token![,]>::parse_terminated);
+    let mut seen = std::collections::BTreeSet::new();
+    for label in &labels {
+        if !(label == "win32" || label == "win64") || !seen.insert(label.to_string()) {
+            return Error::new_spanned(label, "unknown or duplicate Windows ABI")
+                .to_compile_error()
+                .into();
+        }
+    }
+    let Some(label) = labels.iter().find(|l| *l == selected) else {
+        return quote!(compile_error!("no requested Windows ABI is available");).into();
+    };
+    match parse_macro_input!(item as Item) {
+        Item::Fn(mut f) => {
+            let name = f.sig.ident.clone();
+            f.sig.ident = label.clone();
+            let vis = std::mem::replace(&mut f.vis, syn::parse_quote!(pub));
+            quote!(#vis mod #name {
+                #[allow(unused_imports)] use super::*;
+                #[allow(unused_imports)] use super::#label as api;
+                #f
+            })
+            .into()
+        }
+        Item::Mod(m) if m.content.is_some() => {
+            let (_, contents) = m.content.unwrap();
+            let (vis, name, attrs) = (m.vis, m.ident, m.attrs);
+            quote!(#(#attrs)* #vis mod #name {
+                #[allow(unused_imports)] use super::*;
+                pub mod #label {
+                    #[allow(unused_imports)] use super::super::#label as api;
+                    #(#contents)*
+                }
+            })
+            .into()
+        }
+        item => Error::new_spanned(item, "expected a function or inline module")
+            .to_compile_error()
+            .into(),
+    }
+}
