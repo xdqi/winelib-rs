@@ -1,7 +1,9 @@
 //! Select PE32 declarations but emit only data that an ELF64 process can store.
+pub(crate) use crate::projection::Mode;
+use crate::projection::Types;
 use crate::{render, Import, Target};
-use std::collections::{BTreeMap, BTreeSet};
-use syn::{parse_quote, Attribute, Field, GenericArgument, Item, PathArguments, Type};
+use std::collections::BTreeSet;
+use syn::{parse_quote, Attribute, Field, Item};
 
 // The consumer is x86-64. Leaving a selected x86 cfg in the output would
 // silently discard that definition when rustc compiles the guest records.
@@ -14,48 +16,8 @@ fn select(attrs: &mut Vec<Attribute>) -> Result<bool, String> {
 fn fields(fields: &mut syn::punctuated::Punctuated<Field, syn::Token![,]>) -> Result<(), String> {
     for mut field in std::mem::take(fields) {
         if select(&mut field.attrs)? {
-            rewrite(&mut field.ty)?;
             fields.push(field);
         }
-    }
-    Ok(())
-}
-
-pub(super) fn rewrite(ty: &mut Type) -> Result<(), String> {
-    match ty {
-        Type::Ptr(pointer) => {
-            let elem = &mut *pointer.elem;
-            rewrite(elem)?;
-            *ty = parse_quote!(Ptr32<#elem>);
-        }
-        Type::Array(array) if matches!(array.len, syn::Expr::Lit(_)) => rewrite(&mut array.elem)?,
-        Type::Paren(paren) => rewrite(&mut paren.elem)?,
-        // An address in guest code is never a callable host function pointer.
-        Type::BareFn(_) => *ty = parse_quote!(u32),
-        Type::Path(path) if path.qself.is_none() => {
-            let last = path.path.segments.last().unwrap();
-            if last.ident == "Option" {
-                // Lower the whole nullable callback, not Option<u32> (eight bytes).
-                if let PathArguments::AngleBracketed(args) = &last.arguments {
-                    if args.args.len() == 1
-                        && matches!(args.args[0], GenericArgument::Type(Type::BareFn(_)))
-                    {
-                        *ty = parse_quote!(u32);
-                        return Ok(());
-                    }
-                }
-                return Err("unsupported guest32 Option type".into());
-            }
-            if path.path.segments.iter().any(|s| !s.arguments.is_none()) {
-                return Err(format!("unsupported generic guest32 type: {ty:?}"));
-            }
-            if last.ident == "usize" {
-                *ty = parse_quote!(u32);
-            } else if last.ident == "isize" {
-                *ty = parse_quote!(i32);
-            }
-        }
-        _ => return Err(format!("unsupported guest32 type: {ty:?}")),
     }
     Ok(())
 }
@@ -64,15 +26,14 @@ pub(super) struct Guest {
     pub code: String,
     pub names: BTreeSet<String>,
     pub imports: Vec<Import>,
-    // Preserve the pre-lowering aliases: callback slots later become plain u32.
-    pub aliases: BTreeMap<String, Type>,
+    pub types: Types,
+    pub c_checks: String,
 }
 
-pub(super) fn lower(raw: &str) -> Result<Guest, String> {
+pub(super) fn lower(raw: &str, mode: Mode) -> Result<Guest, String> {
     let mut file = syn::parse_file(raw).map_err(|e| e.to_string())?;
     let mut names = BTreeSet::new();
     let mut imports = Vec::new();
-    let mut aliases = BTreeMap::new();
     for mut item in std::mem::take(&mut file.items) {
         let name = match &mut item {
             Item::Macro(m) if m.mac.path == parse_quote!(windows_link::link) => {
@@ -105,8 +66,6 @@ pub(super) fn lower(raw: &str) -> Result<Guest, String> {
                 if !select(&mut t.attrs)? {
                     continue;
                 }
-                aliases.insert(t.ident.to_string(), (*t.ty).clone());
-                rewrite(&mut t.ty)?;
                 &t.ident
             }
             // Keep sys zero initializers, but not host pointer helpers or constants.
@@ -126,13 +85,43 @@ pub(super) fn lower(raw: &str) -> Result<Guest, String> {
         names.insert(name.to_string());
         file.items.push(item);
     }
+    let types = Types::new(&file.items, mode);
+    let (checks, c_checks) = crate::layout::checks(&file.items, Target::I386, Some(&types))?;
+    if mode == Mode::App {
+        crate::projection::helpers(&mut file.items, Some(&types))?;
+    }
+    for item in &mut file.items {
+        match item {
+            Item::Struct(s) => {
+                for f in &mut s.fields {
+                    f.ty = types.stored(&f.ty)?;
+                }
+            }
+            Item::Union(u) => {
+                for f in &mut u.fields.named {
+                    f.ty = types.stored(&f.ty)?;
+                }
+            }
+            Item::Type(t) => {
+                if mode == Mode::App {
+                    let name = &t.ident;
+                    *t.ty = types.surface(&parse_quote!(#name))?;
+                } else {
+                    *t.ty = types.stored(&t.ty)?;
+                }
+            }
+            _ => (),
+        }
+    }
+    file.items.extend(checks);
     // Natural i64/f64 alignment on x86-64 already matches Windows x86.
     let code = render(file, Target::X86_64);
     Ok(Guest {
         code,
         names,
         imports,
-        aliases,
+        types,
+        c_checks,
     })
 }
 
@@ -181,14 +170,37 @@ mod tests {
             #[cfg(target_arch = "x86")]
             pub union Value { pub code: unsafe extern "system" fn(), pub offset: isize }
         "#,
+            Mode::Layout,
         )
         .unwrap();
-        assert!(code.contains("pub data: [Ptr32<Ptr32<u32>>; 2]"));
+        assert!(code.contains("pub data: [ConstPtr32<Ptr32<u32>>; 2]"));
         assert!(code.contains("#[repr(C, packed(2))]"));
         assert!(code.contains("pub callback: u32"));
         assert!(code.contains("pub code: u32"));
         assert!(code.contains("pub offset: i32"));
         assert!(!code.contains("disabled") && !code.contains("#[cfg(target_arch"));
+    }
+
+    #[test]
+    fn rejects_unsupported_callbacks_and_ambiguous_helpers() {
+        for (raw, message) in [
+            (
+                r#"pub type Hook = unsafe extern "C" fn();"#,
+                "callback convention",
+            ),
+            (
+                "pub struct Row { pub __winelib_abi_len: usize }",
+                "reserved ABI field",
+            ),
+            (
+                "pub union Value { pub __winelib_align_1: u32 }",
+                "reserved ABI field",
+            ),
+            ("pub type A = B; pub type B = A;", "cyclic WoW64 type alias"),
+        ] {
+            let error = lower(raw, Mode::App).err().unwrap();
+            assert!(error.contains(message), "{raw}: {error}");
+        }
     }
 
     #[test]
@@ -200,7 +212,7 @@ mod tests {
             "pub struct Bad { #[cfg(unknown)] pub value: usize }",
             "unexpected!();",
         ] {
-            assert!(lower(raw).is_err(), "{raw}");
+            assert!(lower(raw, Mode::Layout).is_err(), "{raw}");
         }
     }
 }

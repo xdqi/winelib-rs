@@ -156,3 +156,233 @@ pub(super) fn align_i386(items: &mut Vec<Item>) -> Result<(), String> {
     }
     Ok(())
 }
+
+// Compute Windows facts from the selected declarations, not the Rust host or
+// the rewritten fields. Explicit packing caps member alignment, not stride.
+#[derive(Clone, Copy)]
+struct Shape {
+    size: usize,
+    align: usize,
+}
+
+impl Shape {
+    fn scalar(size: usize) -> Self {
+        Self { size, align: size }
+    }
+}
+
+struct Windows<'a> {
+    target: crate::Target,
+    aliases: BTreeMap<Ident, &'a Type>,
+    records: BTreeMap<Ident, Shape>,
+}
+
+impl Windows<'_> {
+    fn shape(&self, ty: &Type, depth: usize) -> Result<Option<Shape>, String> {
+        if depth > 128 {
+            return Err("cyclic or excessively nested ABI declaration".into());
+        }
+        let pointer = Shape::scalar(if self.target == crate::Target::I386 {
+            4
+        } else {
+            8
+        });
+        let shape = match ty {
+            Type::Ptr(_) | Type::BareFn(_) => pointer,
+            Type::Paren(t) => return self.shape(&t.elem, depth + 1),
+            Type::Array(a) => {
+                let Some(elem) = self.shape(&a.elem, depth + 1)? else {
+                    return Ok(None);
+                };
+                let syn::Expr::Lit(lit) = &a.len else {
+                    return Err("expected literal ABI array dimension".into());
+                };
+                let syn::Lit::Int(count) = &lit.lit else {
+                    return Err("expected integer ABI array dimension".into());
+                };
+                let count = count.base10_parse().map_err(|e| e.to_string())?;
+                Shape {
+                    size: elem.size.checked_mul(count).ok_or("ABI array overflow")?,
+                    ..elem
+                }
+            }
+            Type::Path(p) => {
+                let id = &p.path.segments.last().unwrap().ident;
+                if let Some(alias) = self.aliases.get(id) {
+                    return self.shape(alias, depth + 1);
+                }
+                match id.to_string().as_str() {
+                    "bool" | "u8" | "i8" => Shape::scalar(1),
+                    "u16" | "i16" => Shape::scalar(2),
+                    "u32" | "i32" | "f32" => Shape::scalar(4),
+                    "u64" | "i64" | "f64" => Shape::scalar(8),
+                    "usize" | "isize" | "Option" => pointer,
+                    _ => return Ok(self.records.get(id).copied()),
+                }
+            }
+            _ => return Err(format!("unsupported Windows layout: {ty:?}")),
+        };
+        Ok(Some(shape))
+    }
+}
+
+fn representation(attrs: &[syn::Attribute]) -> Result<(usize, usize), String> {
+    let (mut pack, mut align) = (usize::MAX, 1);
+    for repr in attrs.iter().filter(|a| a.path().is_ident("repr")) {
+        repr.parse_nested_meta(|m| {
+            if m.path.is_ident("packed") || m.path.is_ident("align") {
+                let mut n = 1;
+                if m.input.peek(syn::token::Paren) {
+                    let args;
+                    syn::parenthesized!(args in m.input);
+                    n = args.parse::<syn::LitInt>()?.base10_parse::<usize>()?;
+                }
+                if !n.is_power_of_two() {
+                    return Err(m.error("invalid ABI alignment"));
+                }
+                if m.path.is_ident("packed") {
+                    pack = n;
+                } else {
+                    align = align.max(n);
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    }
+    Ok((pack, align))
+}
+
+/// Emit assertions against the selected target before adding any marker fields
+/// or rewriting pointers. Paired dynamic exports deal only in scalars and void
+/// pointers. Only system headers also have named SDK records to check in C.
+pub(crate) fn checks(
+    items: &[Item],
+    target: crate::Target,
+    guest: Option<&crate::projection::Types>,
+) -> Result<(Vec<Item>, String), String> {
+    use std::fmt::Write;
+    let mut model = Windows {
+        target,
+        aliases: BTreeMap::new(),
+        records: BTreeMap::new(),
+    };
+    let mut pending = Vec::new();
+    for item in items {
+        match item {
+            Item::Type(t) => {
+                model.aliases.insert(t.ident.clone(), &*t.ty);
+            }
+            Item::Struct(s) => pending.push((
+                &s.ident,
+                &s.attrs,
+                false,
+                s.fields.iter().collect::<Vec<_>>(),
+            )),
+            Item::Union(u) => {
+                pending.push((&u.ident, &u.attrs, true, u.fields.named.iter().collect()))
+            }
+            _ => (),
+        }
+    }
+    let mut rust = Vec::new();
+    let mut c = String::new();
+    while !pending.is_empty() {
+        let before = pending.len();
+        'record: for (name, attrs, union, fields) in std::mem::take(&mut pending) {
+            let (pack, mut align) = representation(attrs)?;
+            let mut size = 0usize;
+            let mut offsets = Vec::new();
+            for field in &fields {
+                if !target.enabled(&field.attrs)? {
+                    continue;
+                }
+                let Some(shape) = model.shape(&field.ty, 0)? else {
+                    pending.push((name, attrs, union, fields));
+                    continue 'record;
+                };
+                let member = pack.min(shape.align);
+                align = align.max(member);
+                let offset = if union {
+                    0
+                } else {
+                    size.checked_next_multiple_of(member)
+                        .ok_or("ABI offset overflow")?
+                };
+                size = size.max(offset.checked_add(shape.size).ok_or("ABI size overflow")?);
+                offsets.push((field, offset, shape));
+            }
+            size = size
+                .checked_next_multiple_of(align)
+                .ok_or("ABI padding overflow")?;
+            model.records.insert(name.clone(), Shape { size, align });
+            let sdk = guest.is_some()
+                && matches!(
+                    name.to_string().as_str(),
+                    "WNDCLASSEXW"
+                        | "WNDCLASSEXA"
+                        | "WNDCLASSW"
+                        | "WNDCLASSA"
+                        | "MSG"
+                        | "POINT"
+                        | "RECT"
+                        | "SYSTEMTIME"
+                        | "FILETIME"
+                        | "OVERLAPPED"
+                        | "SYSTEM_INFO"
+                        | "UNICODE_STRING"
+                        | "STARTUPINFOW"
+                        | "STARTUPINFOA"
+                        | "PROCESS_INFORMATION"
+                        | "SECURITY_ATTRIBUTES"
+                        | "WSADATA"
+                );
+            if sdk {
+                if name == "UNICODE_STRING" {
+                    c.push_str("#include <winternl.h>\n");
+                }
+                writeln!(c, "_Static_assert(sizeof({name}) == {size} && _Alignof({name}) == {align}, \"{name} layout\");").unwrap();
+            }
+            let mut assertions = Vec::<syn::Stmt>::new();
+            let mut types = Vec::<syn::Stmt>::new();
+            for (field, offset, shape) in offsets {
+                let Some(id) = &field.ident else { continue };
+                let size = shape.size;
+                let ty = if let Some(g) = guest {
+                    g.stored(&field.ty)?
+                } else {
+                    field.ty.clone()
+                };
+                assertions
+                    .push(parse_quote!(assert!(::core::mem::offset_of!(#name, #id) == #offset);));
+                assertions.push(parse_quote!(assert!(::core::mem::size_of::<#ty>() == #size);));
+                // Size and offset alone can miss a smaller field followed by
+                // padding. Check the actual field without taking a reference
+                // (packed fields can be unaligned), even for union members.
+                types.push(parse_quote!(let _: *const #ty = ::core::ptr::addr_of!((*record).#id);));
+                if sdk && id != "Anonymous" {
+                    writeln!(c,"_Static_assert(offsetof({name}, {id}) == {offset} && sizeof((({name} *)0)->{id}) == {size}, \"{name}.{id}\");").unwrap();
+                }
+            }
+            if !types.is_empty() {
+                rust.push(parse_quote! {
+                    const _: fn(*const #name) = |record| unsafe { #(#types)* };
+                });
+            }
+            rust.push(parse_quote! {
+                const _: () = {
+                    assert!(::core::mem::size_of::<#name>() == #size);
+                    assert!(::core::mem::align_of::<#name>() == #align);
+                    #(#assertions)*
+                };
+            });
+        }
+        if pending.len() == before {
+            return Err(format!(
+                "unresolved or cyclic ABI layout for {}",
+                pending[0].0
+            ));
+        }
+    }
+    Ok((rust, c))
+}

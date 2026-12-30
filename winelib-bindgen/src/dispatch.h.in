@@ -1,13 +1,16 @@
 /* Generated from WinMD by winelib-bindgen. Include after the SDK declarations. */
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
+@CHECKS@
 NTSYSAPI LONG NTAPI NtCallbackReturn(void *, ULONG, LONG);
 @REPLY@
 
 /* Wine copies the callback arguments to a guest stack. Don't assume alignment. */
 static LONG WINAPI winelib_wow64_dispatch(void *data, ULONG size)
 {
+    DWORD incoming = GetLastError();
     uint64_t words[@WORDS@];
     struct winelib_reply reply = {0};
     if (!data || size < 16) return NtCallbackReturn(NULL, 0, (LONG)0xc000000d);

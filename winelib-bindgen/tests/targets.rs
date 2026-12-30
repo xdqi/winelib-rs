@@ -61,6 +61,7 @@ fn builder_accumulates_filters_and_reports_changes() {
     let output = dir.join("bindings.rs");
     let mut bindings = winelib_bindgen::builder();
     bindings
+        .standalone()
         .target(winelib_bindgen::Target::X86_64)
         .output(&output)
         .filter("Windows.Win32.GetSystemTime")
@@ -76,4 +77,23 @@ fn builder_accumulates_filters_and_reports_changes() {
         .unwrap()
         .contains("pub fn GetTickCount("));
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cli_rejects_unknown_and_duplicate_mode_flags() {
+    for flags in [&["--unknown"][..], &["--guest32", "--guest32"]] {
+        let result = Command::new(env!("CARGO_BIN_EXE_winelib-bindgen"))
+            .args(flags)
+            .arg("--out")
+            .arg(std::env::temp_dir().join(format!("removed-mode-{}.rs", std::process::id())))
+            .arg("MulDiv")
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && error.contains("usage:"),
+            "{error}"
+        );
+        assert!(error.contains("--guest32") && !error.contains("--unknown"));
+    }
 }

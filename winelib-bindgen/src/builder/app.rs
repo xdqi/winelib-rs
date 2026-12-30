@@ -3,7 +3,7 @@
 use super::{calls, valid_name, write_changed, Bindgen};
 use std::{collections::BTreeSet, env, fmt::Write, fs, path::Path};
 
-/// Select system and/or dynamic bindings for `#[winelib::main(wow64)]`.
+/// Select system and/or dynamic bindings for `#[winelib::main]`.
 ///
 /// ```no_run
 /// winelib_bindgen::wow64_app()
@@ -18,8 +18,8 @@ pub fn wow64_app() -> Wow64App {
 pub struct Wow64App(Vec<(String, Bindgen)>);
 
 impl Wow64App {
-    /// Register a module on this application thread. System bindings expose
-    /// `bind(wine)`; dynamic DLLs expose `Api::load(wine, path)` directly.
+    /// Register a process-wide module. System bindings expose free functions;
+    /// dynamic DLLs expose `Api::load(path)`.
     pub fn bindings(&mut self, module: &str, bindings: &Bindgen) -> &mut Self {
         self.0.push((module.to_owned(), bindings.clone()));
         self
@@ -28,12 +28,14 @@ impl Wow64App {
     /// Generate both halves under Cargo's OUT_DIR. Panics on invalid input.
     #[track_caller]
     pub fn write(&self) {
+        let (target, memory) = crate::configure();
+        assert_eq!(target, "wow64", "wow64_app requires WINELIB_TARGET=wow64");
         let out = env::var_os("OUT_DIR").expect("wow64_app requires Cargo's OUT_DIR");
-        self.generate(Path::new(&out))
+        self.generate(Path::new(&out), memory)
             .unwrap_or_else(|e| panic!("winelib-bindgen: {e}"));
     }
 
-    fn generate(&self, out: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    fn generate(&self, out: &Path, memory: &str) -> Result<(), Box<dyn std::error::Error>> {
         let count = u32::try_from(self.0.len())?;
         if count == 0 {
             return Err("wow64_app requires at least one binding".into());
@@ -62,35 +64,25 @@ impl Wow64App {
         }
         let dir = out.join("winelib");
         fs::create_dir_all(&dir)?;
-        let mut rust = String::new();
+        let mut rust = format!(
+            "const _: () = assert!(::winelib::matches_selection(\"wow64\", {memory:?}));\n"
+        );
         let mut header = String::new();
-        let mut routes = String::new();
         let mut table = Vec::new();
         let mut pair = Pairing::default();
         for (slot, (name, binding)) in self.0.iter().enumerate() {
             pair.slot = slot;
             binding
                 .clone()
-                .wow64()
                 .output(dir.join(format!("slot{slot}.rs")))
-                .generate(Some(&mut pair))?;
+                .generate(Some(&mut pair), None)?;
             writeln!(
                 rust,
-                r#"#[allow(dead_code, non_camel_case_types, non_snake_case, clippy::upper_case_acronyms)]
+                r#"#[allow(dead_code, non_camel_case_types, non_snake_case, clippy::upper_case_acronyms, clippy::type_complexity)]
 pub mod {name} {{ include!("winelib/slot{slot}.rs"); }}"#
             )?;
             let dispatch = if let Some(api) = &binding.dynamic {
                 writeln!(header, "#include \"slot{slot}.pe32.h\"")?;
-                if pair.callbacks {
-                    writeln!(
-                        header,
-                        r#"static LONG winelib_{api}_callback(void *packet) {{
-    uint32_t route[] = {{ {slot}, (uintptr_t)packet }};
-    return __wine_unix_call_dispatcher(__wine_unixlib_handle, 1, route);
-}}"#
-                    )?;
-                    writeln!(routes, "    if _slot == {slot} {{ return unsafe {{ {name}::dispatch_callback(_packet) }}; }}")?;
-                }
                 format!("winelib_{api}_dispatch")
             } else {
                 let dispatch = format!("winelib_system_dispatch_{slot}");
@@ -101,18 +93,15 @@ pub mod {name} {{ include!("winelib/slot{slot}.rs"); }}"#
         }
         // Include ordering, ABI layouts, callbacks and export policy in the
         // pairing key. It detects accidental mixups, not malicious input.
-        let tag = calls::tag(format!("app-v2:{rust}:{header}:{:?}", pair.keys));
+        let tag = calls::tag(format!(
+            "app-v3:worker-handshake:{rust}:{header}:{:?}",
+            pair.keys
+        ));
         writeln!(
             rust,
             "const __WINELIB_TAG: u32 = {tag};\nconst __WINELIB_COUNT: u32 = {count};"
         )?;
-        writeln!(
-            rust,
-            r#"unsafe fn __winelib_dispatch(_slot: u32, _packet: *mut ::core::ffi::c_void) -> i32 {{
-{routes}    0xc000000d_u32 as i32
-}}"#
-        )?;
-        writeln!(header, "#define WINELIB_BRIDGE_VERSION 2u\n#define WINELIB_TAG {tag}u\n#define WINELIB_COUNT {count}u\n#define WINELIB_DISPATCHERS {}", table.join(", "))?;
+        writeln!(header, "#define WINELIB_BRIDGE_VERSION 3u\n#define WINELIB_TAG {tag}u\n#define WINELIB_COUNT {count}u\n#define WINELIB_DISPATCHERS {}", table.join(", "))?;
         write_changed(&dir.join("bridge.h"), header)?;
         write_changed(
             &dir.join("bridge.libs"),
@@ -126,14 +115,12 @@ pub mod {name} {{ include!("winelib/slot{slot}.rs"); }}"#
 #[derive(Default)]
 pub(super) struct Pairing {
     pub(super) slot: usize,
-    callbacks: bool,
     libraries: BTreeSet<String>,
     keys: Vec<(u32, u32)>,
 }
 
 impl Pairing {
     pub(super) fn register(&mut self, pe: &calls::Pe, code: &str) {
-        self.callbacks = pe.callbacks;
         self.libraries
             .extend(pe.libraries.split_inclusive('\n').map(str::to_owned));
         self.keys.push((calls::tag(&pe.header), calls::tag(code)));
@@ -166,7 +153,10 @@ mod tests {
                 "sets its own",
             ),
         ] {
-            let error = app.generate(Path::new("unused")).unwrap_err().to_string();
+            let error = app
+                .generate(Path::new("unused"), "mixed")
+                .unwrap_err()
+                .to_string();
             assert!(error.contains(message), "{error}");
         }
     }

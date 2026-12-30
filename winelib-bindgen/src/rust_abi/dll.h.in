@@ -12,20 +12,13 @@ struct wd_module {
     struct wd_module *next;
     HMODULE handle;
     BOOL resident;
-    DWORD tid;
+    uint32_t active;
     uint32_t id;
     FARPROC symbols[@COUNT@];
-};
-struct wd_frame {
-    struct wd_frame *next;
-    struct wd_module *module;
-    LONG status;
-    uint32_t tag;
 };
 static SRWLOCK wd_lock = SRWLOCK_INIT;
 static uint32_t wd_last_id;
 static struct wd_module *wd_modules;
-static struct wd_frame *wd_frames;
 
 /* Retire the binding even if the DLL must stay loaded. Preserve the primary
  * lookup/registration error on rollback; only explicit close reports unload. */
@@ -42,7 +35,6 @@ static uint64_t wd_open(const WCHAR *path, BOOL resident, DWORD *error)
     struct wd_module *m = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*m));
     uint32_t mask = 0;
     if (!m) { *error = ERROR_NOT_ENOUGH_MEMORY; return 0; }
-    m->tid = GetCurrentThreadId();
     m->resident = resident;
     m->handle = LoadLibraryW(path);
     if (!m->handle) {
@@ -66,52 +58,45 @@ static uint64_t wd_open(const WCHAR *path, BOOL resident, DWORD *error)
         wd_dispose(m, NULL);
         return 0;
     }
-    m->id = ++wd_last_id;
+    uint32_t id = m->id = ++wd_last_id;
     m->next = wd_modules;
     wd_modules = m;
     ReleaseSRWLockExclusive(&wd_lock);
     *error = 0;
-    return ((uint64_t)mask << 32) | m->id;
+    return ((uint64_t)mask << 32) | id;
 }
 
-/* Register this invocation before calling foreign code. Each thread's first
- * frame is the currently active one, including when the observer re-enters. */
-static struct wd_module *wd_enter(uint32_t id, struct wd_frame *frame)
+/* A process-wide module reference is pinned for a whole invocation, including
+ * re-entry. Only an idle module can be unlinked for close. */
+static struct wd_module *wd_enter(uint32_t id, BOOL closing)
 {
-    DWORD tid = GetCurrentThreadId();
     AcquireSRWLockExclusive(&wd_lock);
     struct wd_module **p = &wd_modules;
-    while (*p && ((*p)->id != id || (*p)->tid != tid)) p = &(*p)->next;
+    while (*p && (*p)->id != id) p = &(*p)->next;
     struct wd_module *m = *p;
-    if (m && frame) {
-        frame->next = wd_frames;
-        frame->module = m;
-        frame->status = 0;
-        wd_frames = frame;
-    } else if (m) {
-        for (struct wd_frame *f = wd_frames; f; f = f->next)
-            if (f->module == m) { m = NULL; break; }
-        if (m) *p = m->next;
+    if (m && !closing && m->active != UINT32_MAX) {
+        ++m->active;
+    } else if (m && closing && !m->active) {
+        *p = m->next;
+    } else {
+        m = NULL;
     }
     ReleaseSRWLockExclusive(&wd_lock);
     return m;
 }
 
-static void wd_leave(struct wd_frame *frame)
+static void wd_leave(struct wd_module *m)
 {
     AcquireSRWLockExclusive(&wd_lock);
-    struct wd_frame **p = &wd_frames;
-    while (*p != frame) p = &(*p)->next;
-    *p = frame->next;
+    --m->active;
     ReleaseSRWLockExclusive(&wd_lock);
 }
 
-@CALLBACKS@
 static LONG WINAPI wd_dispatch(void *data, ULONG size)
 {
+    DWORD incoming = GetLastError();
     uint64_t words[@WORDS@];
     struct winelib_reply reply = {0};
-    struct wd_frame frame;
     if (!data || size < 16) return NtCallbackReturn(NULL, 0, (LONG)0xc000000d);
     memcpy(words, data, 16);
     reply.tag = (uint32_t)(words[1] >> 32);
@@ -135,29 +120,26 @@ static LONG WINAPI wd_dispatch(void *data, ULONG size)
     if (words[2] > UINT32_MAX || size > sizeof(words)) goto invalid;
     if (reply.tag == @CLOSE@) {
         if (size != 24) goto invalid;
-        struct wd_module *m = wd_enter((uint32_t)words[2], NULL);
+        struct wd_module *m = wd_enter((uint32_t)words[2], TRUE);
         if (!m) goto invalid;
         reply.value = wd_dispose(m, &reply.last_error);
         goto done;
     }
     memcpy(words, data, size);
-    frame.tag = reply.tag;
-    struct wd_module *m = wd_enter((uint32_t)words[2], &frame);
+    struct wd_module *m = wd_enter((uint32_t)words[2], FALSE);
     if (!m) goto invalid;
     switch (reply.tag) {
 @CASES@    default:
         goto reject;
     }
     reply.last_error = GetLastError();
-    wd_leave(&frame);
-    if (frame.status) {
-        reply.outcome = WINELIB_CALLBACK_FAILED;
-        reply.status = frame.status;
-    }
+    incoming = reply.last_error;
+    wd_leave(m);
 done:
+    SetLastError(incoming);
     return NtCallbackReturn(&reply, sizeof(reply), 0);
 reject:
-    wd_leave(&frame);
+    wd_leave(m);
 invalid:
     return winelib_reject(reply.tag, WINELIB_REJECTED);
 }

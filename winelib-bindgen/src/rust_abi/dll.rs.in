@@ -1,44 +1,46 @@
-pub struct @API@<'a@GENERIC@> {
-    wine: @BINDING@,
+pub struct @API@ {
     module: u32,
     // A required-only contract has no presence probes.
     #[allow(dead_code)]
     available: u32,
-    thread: ::core::marker::PhantomData<*mut ()>,
 }
 
 #[allow(non_snake_case, clippy::too_many_arguments, clippy::type_complexity)]
-impl<'a@GENERIC@> @API@<'a@ARG@> {
+impl @API@ {
     /// Load a matching PE32 DLL and resolve the selected exports on this Wine thread.
     /// # Safety
-    /// The path, dependency search path, DLL and any custom transport must be trusted.
+    /// Trust the DLL, path and dependency search path. Final detach must be
+    /// safe on any participating Wine thread.
     /// Use matching generated halves. No asynchronous work or borrows may outlive the DLL.
-    pub unsafe fn load(wine: @CONTEXT@, path: &str) -> winelib_error::Result<Self> {
-        unsafe { Self::@LOAD_HELPER@(wine, path, @OPEN@) }
+    pub unsafe fn load(path: &str) -> winelib_error::Result<Self> {
+        unsafe { Self::@LOAD_HELPER@(path, @OPEN@) }
     }
 
     /// Retain the module reference from LoadLibraryW until process exit, even on
     /// export lookup failure. Closing the binding still retires its instance ID.
     /// # Safety
     /// As for `load`. Residency does not extend callback or guest data lifetimes.
-    pub unsafe fn load_resident(wine: @CONTEXT@, path: &str) -> winelib_error::Result<Self> {
-        unsafe { Self::@LOAD_HELPER@(wine, path, @RESIDENT@) }
+    pub unsafe fn load_resident(path: &str) -> winelib_error::Result<Self> {
+        unsafe { Self::@LOAD_HELPER@(path, @RESIDENT@) }
     }
 
-    unsafe fn @LOAD_HELPER@(wine: @CONTEXT@, path: &str, tag: u32) -> winelib_error::Result<Self> {
+    unsafe fn @LOAD_HELPER@(path: &str, tag: u32) -> winelib_error::Result<Self> {
+        ::winelib::thread::require();
         if path.is_empty() || path.contains('\0') || path.len() > 3 * 32767 {
             return Err(winelib_error::Error::InvalidPath);
         }
         let len = path.encode_utf16().count() + 1;
         if len > 32768 { return Err(winelib_error::Error::InvalidPath); }
         // Wine copies this self-contained little-endian path into the guest stack.
-        let mut words = vec![0u64; 3 + len.div_ceil(4)];
+        let count = 3 + len.div_ceil(4);
+        let mut words = Vec::new();
+        words.try_reserve_exact(count).map_err(|_| winelib_error::Error::AllocationFailed)?;
+        words.resize(count, 0u64);
         words[2] = len as u64;
         for (i, unit) in path.encode_utf16().enumerate() {
             words[3 + i / 4] |= u64::from(unit) << (16 * (i % 4));
         }
-        @BIND@
-        let reply = unsafe { wine.__winelib_exchange(tag, None, &mut words) }?;
+        let reply = unsafe { ::winelib::wow64::exchange(@SLOT@, tag, &mut words) }?;
         let module = reply.value as u32;
         let high = (reply.value >> 32) as u32;
         if module == 0 {
@@ -47,14 +49,14 @@ impl<'a@GENERIC@> @API@<'a@ARG@> {
             let name = *exports.get((high - 1) as usize).ok_or(winelib_error::Error::ProtocolMismatch)?;
             return Err(winelib_error::Error::MissingExport { name, code: winelib_error::Win32Error(reply.last_error) });
         }
-        Ok(Self { wine, module, available: high, thread: ::core::marker::PhantomData })
+        Ok(Self { module, available: high })
     }
 
     fn __release(&mut self) -> winelib_error::Result<()> {
         let id = ::core::mem::take(&mut self.module);
         if id != 0 {
             // SAFETY: the live owner retains the original binding and instance ID.
-            let reply = unsafe { self.wine.__winelib_invoke(@CLOSE@, None, [0, 0, u64::from(id)]) }?;
+            let reply = unsafe { ::winelib::wow64::exchange(@SLOT@, @CLOSE@, &mut [0, 0, u64::from(id)]) }?;
             match (reply.value, reply.last_error) {
                 (1, 0) => (),
                 (0, code) => return Err(winelib_error::Error::Unload(winelib_error::Win32Error(code))),
@@ -70,6 +72,6 @@ impl<'a@GENERIC@> @API@<'a@ARG@> {
     @METHODS@
 }
 
-impl<'a@GENERIC@> Drop for @API@<'a@ARG@> {
-    fn drop(&mut self) { let _ = self.__release(); }
+impl Drop for @API@ {
+    fn drop(&mut self) { if !::winelib::thread::active() { return; } let _ = self.__release(); }
 }

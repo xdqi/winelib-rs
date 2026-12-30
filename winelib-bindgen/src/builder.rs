@@ -26,7 +26,6 @@ pub struct Bindgen {
     target: Option<Target>,
     output: Option<PathBuf>,
     guest32: bool,
-    wow64: bool,
     standalone: bool,
     abi: Option<String>,
     dynamic: Option<String>,
@@ -36,7 +35,7 @@ pub struct Bindgen {
 impl Bindgen {
     /// Encode a shared Rust Windows ABI module as WinMD. A `no_std` build
     /// dependency can expose the very file it compiles as `include_str!(...)`.
-    /// Use `dynamic_library_name` for native or `wow64` calls, or `guest32`
+    /// Use `dynamic_library_name` for native or `wow64_app` calls, or `guest32`
     /// alone for PE32 layouts.
     pub fn abi(&mut self, declarations: &str) -> &mut Self {
         self.abi = Some(declarations.to_owned());
@@ -51,15 +50,14 @@ impl Bindgen {
     }
 
     /// Embed error types for a native dynamic loader without a `winelib` dependency.
-    /// Hand-wired `.wow64()` and `.guest32()` already use embedded types.
+    /// System calls stay raw imports. `.guest32()` is always standalone.
     pub fn standalone(&mut self) -> &mut Self {
         self.standalone = true;
         self
     }
 
     /// Allow a selected export to be absent and add a `has_<name>()` probe.
-    /// Returns `Option<T>` natively or `winelib_error::Result<Option<Wow64Result<T>>>`
-    /// across WoW64. Other exports are required.
+    /// Returns `Option<T>` on both backends. Other exports are required.
     pub fn optional(&mut self, name: &str) -> &mut Self {
         self.optional.insert(name.to_owned());
         self
@@ -72,17 +70,8 @@ impl Bindgen {
         self
     }
 
-    /// Generate guest layouts, ELF64 call wrappers and a matching PE32 C dispatcher.
-    /// Include the `.pe32.h` output in a MinGW bridge and link its `.pe32.libs`.
-    /// With `abi` and `dynamic_library_name` the PE32 side resolves the DLL
-    /// at run time and can forward scoped callbacks over the Unix call table.
-    pub fn wow64(&mut self) -> &mut Self {
-        self.wow64 = true;
-        self
-    }
-
-    /// Select a native Win32 function (including its A/W suffix), a WinMD guest
-    /// type, or an export from a dynamic Rust ABI. Omit for all ABI exports.
+    /// Select a Win32 function (including its A/W suffix), a WinMD type for an
+    /// application or guest, or a dynamic Rust ABI export. Omit for all ABI exports.
     /// Signature dependencies are included automatically.
     pub fn filter(&mut self, name: &str) -> &mut Self {
         self.filters([name])
@@ -116,10 +105,26 @@ impl Bindgen {
     }
 
     fn try_write(&self) -> Result<bool, Box<dyn std::error::Error>> {
-        self.generate(None)
+        let selection = if self.standalone || self.guest32 {
+            None
+        } else {
+            let (backend, memory) = crate::configure();
+            if backend == "wow64" {
+                return Err("use wow64_app() for a WoW64 application".into());
+            }
+            if self.target.is_some_and(|t| Ok(t) != backend.parse()) {
+                return Err("explicit binding target conflicts with the application".into());
+            }
+            Some((backend, memory))
+        };
+        self.generate(None, selection)
     }
 
-    fn generate(&self, app: Option<&mut app::Pairing>) -> Result<bool, Box<dyn std::error::Error>> {
+    fn generate(
+        &self,
+        app: Option<&mut app::Pairing>,
+        selection: Option<(&str, &str)>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
         let target = match self.target {
             Some(target) => target,
             None => env::var("TARGET")
@@ -131,13 +136,9 @@ impl Bindgen {
             None => PathBuf::from(env::var_os("OUT_DIR").ok_or("set OUT_DIR or call .output()")?)
                 .join("bindings.rs"),
         };
-        if self.guest32 && self.wow64 {
-            return Err("choose either guest32 layouts or wow64 calls".into());
-        }
-        if (self.guest32 || self.wow64) && target != Target::X86_64 {
+        if (self.guest32 || app.is_some()) && target != Target::X86_64 {
             return Err("Win32 guest bindings require a Linux x86-64 consumer".into());
         }
-        let app_slot = app.as_ref().map(|pair| pair.slot);
         if let Some(source) = &self.abi {
             if self.guest32
                 && (self.dynamic.is_some() || !self.optional.is_empty() || !self.filters.is_empty())
@@ -153,19 +154,20 @@ impl Bindgen {
                 &self.filters,
                 &self.optional,
             )?;
-            if self.wow64 {
+            if let Some(app) = app {
                 let (code, pe) = contract.wow64(
                     self.dynamic.as_deref().unwrap(),
                     &self.optional,
                     &metadata.bytes,
-                    app_slot,
+                    app.slot,
                 )?;
                 let mut changed = write_changed(&output.with_extension("winmd"), &metadata.bytes)?;
                 changed |= write_pair(&output, code, pe, app)?;
                 return Ok(changed);
             }
-            let (code, libraries) = if let Some(name) = &self.dynamic {
-                let mut code = contract.native(target, name, &self.optional)?;
+            let (mut code, libraries) = if let Some(name) = &self.dynamic {
+                let mut code =
+                    contract.native(target, name, &self.optional, selection.is_some())?;
                 guest::add_errors(&mut code, !self.standalone);
                 let mut imports = windows_bindgen::builder();
                 imports.sys().filters([
@@ -174,6 +176,9 @@ impl Bindgen {
                     "FreeLibrary",
                     "GetLastError",
                 ]);
+                if selection.is_some() {
+                    imports.filter("SetLastError");
+                }
                 if target == Target::I386 {
                     // Only the inactive x64 FARPROC needs this alias; x86 returns i32.
                     imports.filter("!Windows.Win32.INT_PTR");
@@ -183,7 +188,7 @@ impl Bindgen {
                     .write_diff();
                 let loader = lower(&raw, target)?;
                 (
-                    crate::rust_abi::with_loader(code, loader.code),
+                    crate::rust_abi::with_loader(code, loader.code, selection.is_some()),
                     loader
                         .libraries
                         .iter()
@@ -191,10 +196,11 @@ impl Bindgen {
                         .collect(),
                 )
             } else {
-                let mut code = contract.guest()?;
+                let mut code = contract.guest(guest::Mode::Layout)?;
                 guest::add_pointer(&mut code, false);
                 (code, String::new())
             };
+            native_prelude(&mut code, selection);
             write_changed(&output.with_extension("imports.txt"), &libraries)?;
             let changed = write_changed(&output.with_extension("winmd"), &metadata.bytes)?;
             return Ok(write_changed(&output, &code)? || changed);
@@ -215,25 +221,34 @@ impl Bindgen {
             .filters(&self.filters)
             .output(output.with_extension("raw.rs"))
             .write_diff();
-        if self.guest32 || self.wow64 {
-            let mut guest = guest::lower(&raw)?;
+        if self.guest32 || app.is_some() {
+            let mode = if self.guest32 {
+                guest::Mode::Layout
+            } else {
+                guest::Mode::App
+            };
+            let mut guest = guest::lower(&raw, mode)?;
             for name in &self.filters {
                 if !guest.names.contains(short_name(name)) {
                     return Err(format!("missing {name} for Win32 x86 guest").into());
                 }
             }
-            if self.wow64 {
+            if let Some(app) = app {
                 let requested = self.filters.iter().map(|s| short_name(s)).collect();
-                let pe = calls::generate(&mut guest, &requested, app_slot)?;
+                let pe = calls::generate(&mut guest, &requested, app.slot)?;
                 return write_pair(&output, guest.code, pe, app);
             }
             guest::add_pointer(&mut guest.code, false);
             write_changed(&output.with_extension("imports.txt"), "")?;
             return Ok(write_changed(&output, &guest.code)?);
         }
-        let result = lower(&raw, target)?;
+        let mut result = crate::lower_native(&raw, target, selection.is_some())?;
+        native_prelude(&mut result.code, selection);
         for name in &self.filters {
-            if !result.imports.contains(short_name(name)) {
+            let short = short_name(name);
+            if !(result.imports.contains(short)
+                || (selection.is_some() && result.types.contains(short)))
+            {
                 return Err(format!("missing {name} for {}", target.triple()).into());
             }
         }
@@ -253,21 +268,26 @@ impl Bindgen {
     }
 }
 
+fn native_prelude(code: &mut String, selection: Option<(&str, &str)>) {
+    if let Some((backend, memory)) = selection {
+        code.push_str(&format!(
+            r#"
+#[allow(unused_imports)] pub use ::winelib::native as mem;
+const _: () = assert!(::winelib::matches_selection({backend:?}, {memory:?}));
+"#
+        ));
+    }
+}
+
 fn write_pair(
     output: &Path,
     mut code: String,
     pe: calls::Pe,
-    app: Option<&mut app::Pairing>,
+    app: &mut app::Pairing,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    guest::add_pointer(&mut code, app.is_some());
-    if let Some(app) = app {
-        code.push_str("\nuse ::winelib::wow64::Reply as Wow64Reply;\n");
-        app.register(&pe, &code);
-    } else {
-        code.push_str("\nmod __winelib_reply {\n");
-        code.push_str(include_str!("../../winelib/src/wow64/reply.rs"));
-        code.push_str("}\npub use self::__winelib_reply::Wow64Reply;\n");
-    }
+    guest::add_pointer(&mut code, true);
+    code.push_str("\n#[allow(unused_imports)] pub use ::winelib::wow64 as mem;\n");
+    app.register(&pe, &code);
     let mut changed = write_changed(&output.with_extension("pe32.h"), pe.header)?;
     changed |= write_changed(&output.with_extension("pe32.libs"), pe.libraries)?;
     changed |= write_changed(&output.with_extension("imports.txt"), "")?;
@@ -293,20 +313,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reject_reply_module_as_a_dynamic_api_name() {
-        let dir = env::temp_dir().join(format!("winelib-reply-name-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        let err = builder().target(Target::X86_64).output(dir.join("api.rs"))
-            .abi(r#"pub type F = unsafe extern "system" fn(); pub mod exports { pub use super::F as f; }"#)
-            .dynamic_library_name("__winelib_reply").wow64().try_write().unwrap_err();
-        fs::remove_dir_all(dir).unwrap();
-        assert!(err
-            .to_string()
-            .contains("reserved WoW64 binding name __winelib_reply"));
-    }
-
-    #[test]
-    fn reject_loader_method_collisions_on_both_backends() {
+    fn reject_native_loader_method_collisions() {
         let dir = env::temp_dir().join(format!("winelib-load-names-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         for name in ["load", "load_resident"] {
@@ -317,16 +324,15 @@ mod tests {
             let mut bindings = builder();
             bindings
                 .target(Target::X86_64)
+                .standalone()
                 .output(dir.join("api.rs"))
                 .abi(&contract)
                 .dynamic_library_name("Sample");
-            for result in [bindings.try_write(), bindings.wow64().try_write()] {
-                let error = result.unwrap_err().to_string();
-                assert!(
-                    error.contains(&format!("export {name} conflicts")),
-                    "{error}"
-                );
-            }
+            let error = bindings.try_write().unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("export {name} conflicts")),
+                "{error}"
+            );
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -336,6 +342,7 @@ mod tests {
         let mut bindings = builder();
         bindings
             .target(Target::X86_64)
+            .standalone()
             .output("unused.rs")
             .dynamic_library_name("Api");
         for (source, expected) in [
@@ -355,12 +362,6 @@ mod tests {
         bindings.abi("pub type F = unsafe extern \"system\" fn(); pub mod exports { pub use super::F as f; }");
         bindings.optional("typo");
         assert!(bindings
-            .try_write()
-            .unwrap_err()
-            .to_string()
-            .contains("typo"));
-        assert!(bindings
-            .wow64()
             .try_write()
             .unwrap_err()
             .to_string()

@@ -6,6 +6,7 @@ mod builder;
 mod calls;
 mod guest;
 mod layout;
+mod projection;
 mod rust_abi;
 mod target;
 pub use builder::{builder, wow64_app, Bindgen, Wow64App};
@@ -97,6 +98,7 @@ struct Output {
     code: String,
     libraries: BTreeSet<String>,
     imports: BTreeSet<String>,
+    types: BTreeSet<String>,
     abi_count: usize,
 }
 // On 32-bit Windows these pointer-sized user32 APIs are aliases, not exports.
@@ -132,10 +134,35 @@ fn export_name(
     ))
 }
 
+// The x86 metadata for the eight validated user32 aliases above describes
+// the *export*, i.e. LONG/DWORD rather than LONG_PTR/ULONG_PTR. Keep the
+// requested API's semantics at the application boundary, not the export's.
+fn user32_pointer_signature(sig: &mut Signature) -> Result<(), String> {
+    match &mut sig.output {
+        syn::ReturnType::Type(_, ty) if **ty == parse_quote!(LONG) => **ty = parse_quote!(isize),
+        syn::ReturnType::Type(_, ty) if **ty == parse_quote!(DWORD) => **ty = parse_quote!(usize),
+        _ => return Err(format!("unexpected x86 {} result", sig.ident)),
+    }
+    if sig.ident.to_string().starts_with("Set") {
+        match sig.inputs.last_mut() {
+            Some(syn::FnArg::Typed(arg)) if *arg.ty == parse_quote!(LONG) => {
+                *arg.ty = parse_quote!(isize)
+            }
+            _ => return Err(format!("unexpected x86 {} parameter", sig.ident)),
+        }
+    }
+    Ok(())
+}
+
 fn lower(raw: &str, target: Target) -> Result<Output, String> {
+    lower_native(raw, target, false)
+}
+
+fn lower_native(raw: &str, target: Target, app: bool) -> Result<Output, String> {
     let mut file = syn::parse_file(raw).map_err(|e| e.to_string())?;
     let mut libraries = BTreeSet::new();
     let mut imports = BTreeSet::new();
+    let mut types = BTreeSet::new();
     // Filter before parsing link! bodies, visiting ABIs or recording libraries.
     // A disabled declaration can have a different signature or import grammar.
     for mut item in std::mem::take(&mut file.items) {
@@ -158,12 +185,15 @@ fn lower(raw: &str, target: Target) -> Result<Output, String> {
                     dll,
                     abi,
                     renamed,
-                    sig,
+                    mut sig,
                 } = m.mac.parse_body::<Import>().map_err(|e| e.to_string())?;
                 let lib = dll.value().to_ascii_lowercase();
                 let name = lib.strip_suffix(".dll").ok_or("not a DLL")?;
                 let rust_name = sig.ident.to_string();
                 let export = export_name(target, name, &rust_name, renamed)?;
+                if app && export != rust_name {
+                    user32_pointer_signature(&mut sig)?;
+                }
                 if !valid_name(name) || !valid_name(&export) {
                     return Err(format!("unsupported import {lib}!{export}"));
                 }
@@ -174,7 +204,16 @@ fn lower(raw: &str, target: Target) -> Result<Output, String> {
                     #(#attrs)* unsafe extern #abi { #[link_name = #link_name] pub #sig; }
                 };
             }
-            Item::Type(_) | Item::Const(_) | Item::Struct(_) | Item::Union(_) | Item::Impl(_) => (),
+            Item::Type(t) => {
+                types.insert(t.ident.to_string());
+            }
+            Item::Struct(s) => {
+                types.insert(s.ident.to_string());
+            }
+            Item::Union(u) => {
+                types.insert(u.ident.to_string());
+            }
+            Item::Const(_) | Item::Impl(_) => (),
             _ => return Err("unexpected item in raw WinMD output".into()),
         }
         file.items.push(item);
@@ -187,13 +226,48 @@ fn lower(raw: &str, target: Target) -> Result<Output, String> {
     if !abi.errors.is_empty() {
         return Err(abi.errors.join("; "));
     }
+    let (checks, _) = layout::checks(&file.items, target, None)?;
+    if app {
+        projection::helpers(&mut file.items, None)?;
+        for item in &mut file.items {
+            let Item::ForeignMod(foreign) = item else {
+                continue;
+            };
+            let [syn::ForeignItem::Fn(function)] = &mut foreign.items[..] else {
+                return Err("expected a single native import".into());
+            };
+            let sig = function.sig.clone();
+            let args = sig
+                .inputs
+                .iter()
+                .map(|a| match a {
+                    syn::FnArg::Typed(t) => Ok(&t.pat),
+                    _ => Err("unexpected receiver in WinMD import"),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            function.sig.ident = parse_quote!(__winelib_import);
+            function.vis = syn::Visibility::Inherited;
+            *item = parse_quote! {
+                /// # Safety
+                /// Uphold the Windows API contract, including thread affinity and lifetimes.
+                #[allow(non_snake_case, clippy::too_many_arguments)]
+                pub unsafe #sig {
+                    #foreign
+                    ::winelib::thread::require();
+                    unsafe { __winelib_import(#(#args),*) }
+                }
+            };
+        }
+    }
     if target == Target::I386 {
         layout::align_i386(&mut file.items)?;
     }
+    file.items.extend(checks);
     Ok(Output {
         code: render(file, target),
         libraries,
         imports,
+        types,
         abi_count: abi.count,
     })
 }

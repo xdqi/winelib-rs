@@ -14,6 +14,7 @@ fn i386_winmd_layout() {
             "VariantInit",
             "GlobalMemoryStatusEx",
         ])
+        .standalone()
         .target(Target::I386)
         .output(dir.join("bindings.rs"))
         .write();

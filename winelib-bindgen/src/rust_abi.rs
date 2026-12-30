@@ -92,12 +92,21 @@ impl Metadata {
                     public(&t.vis, &t.attrs)?;
                     t.ident.to_string()
                 }
-                Item::Struct(s)
-                    if s.generics == syn::Generics::default()
-                        && matches!(s.fields, syn::Fields::Named(_)) =>
-                {
+                Item::Struct(_) | Item::Union(_) => {
+                    let (ident, attrs, vis, empty) = match &item {
+                        Item::Struct(s)
+                            if s.generics == syn::Generics::default()
+                                && matches!(s.fields, syn::Fields::Named(_)) =>
+                        {
+                            (&s.ident, &s.attrs, &s.vis, s.fields.is_empty())
+                        }
+                        Item::Union(u) if u.generics == syn::Generics::default() => {
+                            (&u.ident, &u.attrs, &u.vis, u.fields.named.is_empty())
+                        }
+                        _ => return Err("expected an ABI record with named fields".into()),
+                    };
                     let mut repr_c = false;
-                    for attr in &s.attrs {
+                    for attr in attrs {
                         if attr.path().is_ident("repr") {
                             attr.parse_nested_meta(|m| {
                                 if m.path.is_ident("C") {
@@ -114,7 +123,7 @@ impl Metadata {
                                         return Err(m.error("invalid ABI alignment"));
                                     }
                                     alignments
-                                        .entry(s.ident.to_string())
+                                        .entry(ident.to_string())
                                         .and_modify(|v: &mut i32| *v = (*v).max(n))
                                         .or_insert(n);
                                 } else {
@@ -124,36 +133,39 @@ impl Metadata {
                             })
                             .map_err(|e| e.to_string())?;
                         } else if !attr.path().is_ident("doc") && !attr.path().is_ident("derive") {
-                            return Err("unsupported ABI struct attribute".into());
+                            return Err("unsupported ABI record attribute".into());
                         }
                     }
-                    if !repr_c || !matches!(s.vis, Visibility::Public(_)) {
-                        return Err(format!("{} requires public #[repr(C)]", s.ident));
+                    if !repr_c || !matches!(vis, Visibility::Public(_)) {
+                        return Err(format!("{} requires public #[repr(C)]", ident));
                     }
                     // WinMD projects an empty record as a byte, shifting enclosing fields.
-                    if s.fields.is_empty() {
-                        return Err(format!("{} requires at least one field", s.ident));
+                    if empty {
+                        return Err(format!("{} requires at least one field", ident));
                     }
                     derives.insert(
-                        s.ident.to_string(),
-                        s.attrs
+                        ident.to_string(),
+                        attrs
                             .iter()
                             .filter(|a| !a.path().is_ident("repr"))
                             .cloned()
                             .collect(),
                     );
-                    s.ident.to_string()
+                    ident.to_string()
                 }
                 _ => {
                     return Err(
-                        "expected ABI structs, type aliases or a single exports module".into(),
+                        "expected ABI records, type aliases or a single exports module".into(),
                     )
                 }
             };
             if metadata::primitive(&name).is_some()
                 || name.starts_with(metadata::NULLABLE)
                 || !valid_name(&name)
-                || matches!(name.as_str(), "Option" | "Ptr32" | "winelib_error" | "core")
+                || matches!(
+                    name.as_str(),
+                    "Option" | "Ptr32" | "ConstPtr32" | "winelib_error" | "core" | "mem"
+                )
                 || !names.insert(name.clone())
             {
                 return Err(format!("reserved or duplicate ABI type {name}"));
@@ -166,21 +178,8 @@ impl Metadata {
 }
 
 impl Contract {
-    pub(super) fn guest(mut self) -> Result<String, String> {
-        // Validated Option<CallbackAlias> has the same single guest address as
-        // Option<extern fn>. Do not lower it to an eight-byte Option<u32>.
-        struct Nullable;
-        impl VisitMut for Nullable {
-            fn visit_type_mut(&mut self, ty: &mut Type) {
-                if matches!(ty, Type::Path(p) if p.path.segments[0].ident == "Option") {
-                    *ty = parse_quote!(u32);
-                } else {
-                    syn::visit_mut::visit_type_mut(self, ty);
-                }
-            }
-        }
-        Nullable.visit_file_mut(&mut self.types);
-        let guest = guest::lower(&prettyplease::unparse(&self.types))?;
+    pub(super) fn guest(self, mode: guest::Mode) -> Result<String, String> {
+        let guest = guest::lower(&prettyplease::unparse(&self.types), mode)?;
         Ok(guest.code)
     }
 
@@ -196,10 +195,11 @@ impl Contract {
     fn api_name(&self, name: &str) -> Result<Ident, String> {
         let api = ident(name)?;
         if !valid_name(name)
-            || name == "winelib_error"
+            || matches!(name, "winelib_error" | "mem" | "Ptr32" | "ConstPtr32")
             || self.types.items.iter().any(|i| match i {
                 Item::Type(t) => t.ident == api,
                 Item::Struct(s) => s.ident == api,
+                Item::Union(u) => u.ident == api,
                 _ => false,
             })
         {
@@ -216,6 +216,7 @@ impl Contract {
         target: Target,
         name: &str,
         optional: &BTreeSet<String>,
+        app: bool,
     ) -> Result<String, String> {
         let api = self.api_name(name)?;
         let load_helper = ident(&self.load_helper())?;
@@ -227,9 +228,14 @@ impl Contract {
         if !abi.errors.is_empty() {
             return Err(abi.errors.join("; "));
         }
+        let (checks, _) = layout::checks(&self.types.items, target, None)?;
+        if app {
+            crate::projection::helpers(&mut self.types.items, None)?;
+        }
         if target == Target::I386 {
             layout::align_i386(&mut self.types.items)?;
         }
+        self.types.items.extend(checks);
         let mut fields = Vec::<syn::Field>::new();
         let mut init = Vec::<syn::FieldValue>::new();
         let mut methods = Vec::<syn::ImplItemFn>::new();
@@ -270,7 +276,7 @@ impl Contract {
                 fields.push(parse_quote!(#id: #alias));
                 init.push(parse_quote!(#id: unsafe { ::core::mem::transmute::<*const (), #alias>(#lookup?) }));
             }
-            methods.push(method(&id, fun, is_optional)?);
+            methods.push(method(&id, fun, is_optional, app)?);
         }
         self.types.items.push(parse_quote! {
             #[allow(non_snake_case)]
@@ -285,7 +291,8 @@ impl Contract {
                     /// # Safety
                     /// Use a trusted DLL and search path. Exports must match the declared
                     /// Windows ABI. All outstanding work, callbacks and references into the
-                    /// module must end before dropping this object, which calls FreeLibrary.
+                    /// module must end before dropping this object. Final detach must be safe
+                    /// on any participating Wine thread.
                     pub unsafe fn load(path: &str) -> winelib_error::Result<Self> {
                         unsafe { Self::#load_helper(path, false) }
                     }
@@ -316,7 +323,12 @@ fn ident(name: &str) -> Result<Ident, String> {
     syn::parse_str(name).map_err(|_| format!("expected Rust identifier, got {name:?}"))
 }
 
-fn method(name: &Ident, fun: &TypeBareFn, optional: bool) -> Result<syn::ImplItemFn, String> {
+fn method(
+    name: &Ident,
+    fun: &TypeBareFn,
+    optional: bool,
+    app: bool,
+) -> Result<syn::ImplItemFn, String> {
     let args = (0..fun.inputs.len())
         .map(|i| ident(&format!("arg{i}")))
         .collect::<Result<Vec<_>, _>>()?;
@@ -332,15 +344,64 @@ fn method(name: &Ident, fun: &TypeBareFn, optional: bool) -> Result<syn::ImplIte
     } else {
         parse_quote!(unsafe { (self.#name)(#(#args),*) })
     };
+    let require: Option<syn::Stmt> = app.then(|| parse_quote!(::winelib::thread::require();));
     Ok(parse_quote! {
         /// # Safety
-        /// Uphold the DLL's contract, including pointer and callback lifetimes.
-        pub unsafe fn #name(&self, #(#args: #types),*) #result { #body }
+        /// Uphold the DLL contract including concurrency, affinity and callback lifetimes.
+        pub unsafe fn #name(&self, #(#args: #types),*) #result { #require #body }
     })
 }
 
-pub(super) fn with_loader(code: String, imports: String) -> String {
-    let loader = include_str!("loader.rs.in");
+pub(super) fn with_loader(code: String, imports: String, app: bool) -> String {
+    let loader = include_str!("loader.rs.in")
+        .replace(
+            "@REQUIRE@",
+            if app {
+                "::winelib::thread::require();"
+            } else {
+                ""
+            },
+        )
+        .replace(
+            "@SAVE@",
+            if app {
+                "let _saved = SavedError(unsafe { GetLastError() });"
+            } else {
+                ""
+            },
+        )
+        .replace(
+            "@DROP@",
+            if app {
+                r#"
+            if !::winelib::thread::active() { return; }
+            let _saved = SavedError(unsafe { GetLastError() });
+            unsafe { FreeLibrary(self.handle) };"#
+            } else {
+                "unsafe { FreeLibrary(self.handle) };"
+            },
+        )
+        .replace(
+            "@SHARED@",
+            if app {
+                r#"
+// SAFETY: an HMODULE is a process-wide, immutable loader reference, not
+// a borrow of a thread, stack, or DLL memory. Rust ownership pins the
+// module through each shared call. Invocation is unsafe and scope-checked;
+// the loader contract requires safe final detach on any Wine thread.
+unsafe impl Send for Module {}
+unsafe impl Sync for Module {}
+
+// Only implicit loader work restores the incoming value. A business call's
+// last error belongs to the target, even on a zero or null return.
+struct SavedError(u32);
+impl Drop for SavedError {
+    fn drop(&mut self) { unsafe { SetLastError(self.0) } }
+}"#
+            } else {
+                ""
+            },
+        );
     format!(
         "{code}\nmod __winelib_loader {{
     #[allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
