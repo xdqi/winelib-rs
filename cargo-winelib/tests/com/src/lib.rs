@@ -128,6 +128,21 @@ unsafe fn roundtrip(thread: u32) {
     let root = builder.build().unwrap();
     let persist = root.cast::<IPersist>().unwrap();
     assert_ne!(root.as_raw(), persist.as_raw());
+    // The policy applies to our Rust allocations, not arbitrary Wine objects
+    // such as the external stream or Automation strings.
+    #[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
+    {
+        let limit = if cfg!(winelib_memory = "low31") {
+            i32::MAX as usize
+        } else {
+            u32::MAX as usize
+        };
+        assert!(c"com".as_ptr().addr() <= limit);
+        assert!(ptr::addr_of!(root).addr() <= limit);
+        assert!(ptr::from_ref(&*root).addr() <= limit);
+        assert!(root.as_raw().addr() <= limit);
+        assert!(persist.as_raw().addr() <= limit);
+    }
     assert_eq!(root.reference_count(), 2);
     {
         let collection = persist.cast::<IObjectCollection>().unwrap();
@@ -209,8 +224,9 @@ fn main() {
     let worker = winelib::thread::spawn(apartment).join().unwrap();
     assert_ne!(worker, startup);
     println!(
-        "COM PASS backend={} slot={} apartments=2 nested=32 written=8 destroyed=2",
+        "COM PASS backend={} memory={} slot={} apartments=2 nested=32 written=8 destroyed=2 bstr=ok",
         winelib::WINELIB_TARGET,
+        winelib::WINELIB_MEMORY,
         size_of::<Slot>()
     );
 }
