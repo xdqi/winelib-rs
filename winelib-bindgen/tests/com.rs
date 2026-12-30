@@ -332,6 +332,9 @@ fn shared_owners() {
 fn runtime_fixture(dir: &Path, source: &str) -> Command {
     let exe = env::current_exe().unwrap();
     let build = exe.parent().unwrap().parent().unwrap().join("runtime-com");
+    // This fixture runs the generated x64 bindings. Pin both compilers so a
+    // configured build.target cannot redirect only the nested Cargo build.
+    let target = "x86_64-unknown-linux-gnu";
     let status = Command::new(env!("CARGO"))
         .args([
             "build",
@@ -339,6 +342,8 @@ fn runtime_fixture(dir: &Path, source: &str) -> Command {
             "-p",
             "winelib",
             "--lib",
+            "--target",
+            target,
             "--target-dir",
         ])
         .arg(&build)
@@ -347,6 +352,7 @@ fn runtime_fixture(dir: &Path, source: &str) -> Command {
         .status()
         .unwrap();
     assert!(status.success());
+    let debug = build.join(target).join("debug");
     fs::write(dir.join("reverse.rs"), source).unwrap();
     let mut rustc = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
     rustc
@@ -355,10 +361,15 @@ fn runtime_fixture(dir: &Path, source: &str) -> Command {
             "--edition=2021",
             "-Dwarnings",
             "-O",
+            "--target",
+            target,
             "reverse.rs",
             "--extern",
         ])
-        .arg(format!("runtime={}/debug/libwinelib.rlib", build.display()))
+        .arg(format!("runtime={}/libwinelib.rlib", debug.display()))
+        .arg("-L")
+        .arg(format!("dependency={}/deps", debug.display()))
+        // Cargo builds proc macros for the host, outside the target subtree.
         .arg("-L")
         .arg(format!("dependency={}/debug/deps", build.display()));
     assert!(rustc.status().unwrap().success());
