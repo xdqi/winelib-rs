@@ -1,0 +1,528 @@
+//! Offline acceptance and rejection controls for the paired COM experiment.
+use std::{
+    env, fs,
+    path::Path,
+    process::{Command, Output},
+};
+use winelib_bindgen::{builder, wow64_app};
+
+fn generate(dir: &Path, case: &str) -> Output {
+    Command::new(env::current_exe().unwrap())
+        .args(["--exact", "named_com_slots", "--nocapture"])
+        .env("COM_BINDGEN_TEST_CASE", case)
+        .env("TARGET", "x86_64-unknown-linux-gnu")
+        .env("WINELIB_TARGET", "wow64")
+        .env("WINELIB_MEMORY", "mixed")
+        .env("OUT_DIR", dir)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn named_com_slots() {
+    if let Ok(case) = env::var("COM_BINDGEN_TEST_CASE") {
+        let mut b = builder();
+        b.filter("CoCreateInstance");
+        match case.as_str() {
+            "ok" => b
+                .com_interface(
+                    "msctf.h",
+                    "ITfSource",
+                    &["QueryInterface", "AddRef", "Release", "AdviseSink"],
+                    false,
+                )
+                .com_interface("msctf.h", "ITfThreadMgrEventSink", &[], true)
+                .com_interface("msctf.h", "ITfKeyEventSink", &["OnKeyDown"], true)
+                .com_interface("msctf.h", "ITfUIElementSink", &[], true)
+                .com_interface(
+                    "msctf.h",
+                    "ITfThreadMgrEx",
+                    &["ActivateEx", "Deactivate", "Release"],
+                    true,
+                )
+                .com_interface("textstor.h", "ITextStoreACP", &["GetSelection"], true)
+                .com_interface("msctf.h", "ITfContext", &["GetSelection"], false),
+            "missing" => b.com_interface("msctf.h", "ITfSource", &["NoSuchMethod"], false),
+            "header" => b.com_interface("../msctf.h", "ITfSource", &["AdviseSink"], false),
+            "missing-base" => {
+                b.com_interface("msctf.h", "ITfThreadMgrEx", &["NoSuchBaseMethod"], false)
+            }
+            "duplicate" => b
+                .com_interface("msctf.h", "ITfSource", &["AdviseSink"], false)
+                .com_interface("msctf.h", "ITfSource", &["UnadviseSink"], false),
+            "duplicate-method" => {
+                b.com_interface("msctf.h", "ITfSource", &["Release", "Release"], false)
+            }
+            _ => unreachable!(),
+        };
+        return wow64_app().bindings("com", &b).write();
+    }
+    let dir = env::temp_dir().join(format!("paired-com-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let ok = generate(&dir, "ok");
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let read = |file: &str| fs::read_to_string(dir.join("winelib").join(file)).unwrap();
+    let rust = read("slot0.rs");
+    let pe = read("slot0.pe32.h");
+    assert!(
+        !rust.contains("ITfSource_UnadviseSink") && !read("bridge.libs").contains("winelib_com")
+    );
+    for check in [
+        "->lpVtbl->AdviseSink(",
+        "offsetof(ITfSourceVtbl, QueryInterface) == 0",
+        "offsetof(ITfSourceVtbl, AddRef) == 4",
+        "offsetof(ITfSourceVtbl, Release) == 8",
+        "offsetof(ITfSourceVtbl, AdviseSink) == 12",
+        "sizeof(ITfThreadMgrEventSinkVtbl) == 32",
+        "offsetof(ITfKeyEventSinkVtbl, OnKeyDown) == 24",
+        "(uint32_t)words[4], (int32_t)words[5]",
+        "offsetof(ITfThreadMgrExVtbl, Release) == 8",
+        "offsetof(ITfThreadMgrExVtbl, ActivateEx) == 56",
+        "offsetof(ITfThreadMgrExVtbl, Deactivate) == 16",
+        "sizeof(ITfThreadMgrExVtbl) == 64",
+        "offsetof(ITextStoreACPVtbl, GetSelection) == 32",
+        "sizeof(TS_SELECTION_ACP) == 16",
+        "sizeof(TF_SELECTION) == 12",
+        "sizeof(TS_STATUS) == 8",
+    ] {
+        assert!(pe.contains(check), "missing {check}");
+    }
+    for check in [
+        "abi_at::<u32, _>(arg2, \"ITfKeyEventSink_OnKeyDown.arg2\")",
+        "abi_at::<i32, _>(arg3, \"ITfKeyEventSink_OnKeyDown.arg3\")",
+        "pub unsafe fn ITfSource_AdviseSink",
+        "pub unsafe fn ITfSource_Release",
+        "pub unsafe fn ITfThreadMgrEx_Release",
+        "pub struct ITfUIElementSink_Vtbl",
+        "pub struct ITextStoreACP_Vtbl",
+        "pub struct ITfThreadMgrEx_Vtbl",
+        "pub base__: IUnknown_Vtbl",
+        "pub range: Ptr32<core::ffi::c_void>",
+        "*mut TS_SELECTION_ACP",
+        "*mut ::winelib::wow64::Handle32",
+    ] {
+        assert!(rust.contains(check), "missing {check}");
+    }
+    for (case, message) in [
+        ("missing", "unknown methods"),
+        ("header", "invalid COM selection"),
+        ("missing-base", "unknown methods"),
+        ("duplicate", "invalid COM selection"),
+        ("duplicate-method", "duplicate COM method"),
+    ] {
+        let result = generate(&dir, case);
+        let diagnostic = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && diagnostic.contains(message),
+            "{case}: {diagnostic}"
+        );
+        assert_eq!(rust, read("slot0.rs"));
+        assert_eq!(pe, read("slot0.pe32.h"));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires the i686 MinGW SDK"]
+fn sdk_rejects_wrong_com_offsets() {
+    let dir = env::temp_dir().join(format!("paired-com-sdk-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let output = generate(&dir, "ok");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::write(
+        dir.join("check.c"),
+        "#include <windows.h>\n#include \"winelib/bridge.h\"\n",
+    )
+    .unwrap();
+    let mut cc = Command::new("i686-w64-mingw32-gcc");
+    cc.current_dir(&dir).args([
+        "-std=c11",
+        "-fsyntax-only",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "check.c",
+    ]);
+    assert!(cc.status().unwrap().success());
+    let header = dir.join("winelib/slot0.pe32.h");
+    let pe = fs::read_to_string(&header).unwrap();
+    for (field, wrong, message) in [
+        (
+            "ITfThreadMgrExVtbl, Deactivate) == 16",
+            "ITfThreadMgrExVtbl, Deactivate) == 20",
+            "ITfThreadMgrEx.Deactivate slot",
+        ),
+        (
+            "TF_SELECTION, style) == 4",
+            "TF_SELECTION, style) == 8",
+            "TF_SELECTION.style",
+        ),
+    ] {
+        assert!(pe.contains(field));
+        fs::write(&header, pe.replace(field, wrong)).unwrap();
+        let bad = cc.output().unwrap();
+        let diagnostic = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            !bad.status.success() && diagnostic.contains(message),
+            "{field}: {diagnostic}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shared_owners() {
+    if let Ok(case) = env::var("COM_OWNER_TEST_CASE") {
+        let mut b = builder();
+        b.filter("CoCreateInstance")
+            .com_interface(
+                "objectarray.h",
+                "IObjectArray",
+                &["GetCount", "GetAt"],
+                true,
+            )
+            .com_interface(
+                "objectarray.h",
+                "IObjectCollection",
+                &["GetCount", "AddRef"],
+                false,
+            );
+        if case != "missing-unknown" {
+            b.com_interface(
+                "unknwn.h",
+                "IUnknown",
+                &["QueryInterface", "AddRef", "Release"],
+                false,
+            );
+        }
+        let getter = ("IObjectArray", "GetCount");
+        match case.as_str() {
+            "wrong" => b.com_projection(&[("IObjectArray", "GetAt")]),
+            "duplicate" => b.com_projection(&[getter, getter]),
+            "absent" => b.com_projection(&[("IObjectCollection", "Clear")]),
+            _ => b.com_projection(&[getter, ("IObjectCollection", "GetCount")]),
+        };
+        match case.as_str() {
+            "reverse" => b.com_implement(&["IObjectArray"]),
+            "not-sink" => b.com_implement(&["IObjectCollection"]),
+            "repeat" => b.com_implement(&["IObjectArray", "IObjectArray"]),
+            _ => &mut b,
+        };
+        if env::var("WINELIB_TARGET").unwrap() == "wow64" {
+            wow64_app().bindings("w", &b).write();
+        } else {
+            b.write();
+        }
+        return;
+    }
+    let dir = env::temp_dir().join(format!("projected-com-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let generate = |target: &str, case: &str| {
+        Command::new(env::current_exe().unwrap())
+            .args(["--exact", "shared_owners", "--nocapture"])
+            .env("COM_OWNER_TEST_CASE", case)
+            .env(
+                "TARGET",
+                if target == "i386" {
+                    "i686-unknown-linux-gnu"
+                } else {
+                    "x86_64-unknown-linux-gnu"
+                },
+            )
+            .env("WINELIB_TARGET", target)
+            .env_remove("WINELIB_MEMORY")
+            .env("OUT_DIR", &dir)
+            .output()
+            .unwrap()
+    };
+    let read = |file: &str| fs::read_to_string(dir.join(file)).unwrap();
+    for (target, abi) in [("wow64", ""), ("i386", "stdcall"), ("x86_64", "win64")] {
+        let output = generate(target, "ok");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let code = if target == "wow64" {
+            let pe = read("winelib/slot0.pe32.h");
+            assert!(pe.contains("offsetof(IObjectCollectionVtbl, GetCount) == 12"));
+            assert!(pe.contains("->lpVtbl->GetCount("));
+            read("winelib/slot0.rs")
+        } else {
+            let code = read("bindings.rs");
+            assert!(code.contains(&format!("unsafe extern \"{abi}\" fn")));
+            assert!(code.contains("((*vt).GetCount)(arg0, arg1)"));
+            assert!(code.contains("((*vt).base__.AddRef)(arg0)"));
+            assert!(!code.contains("Ptr32") && !code.contains("winelib_com"));
+            assert!(!read("bindings.imports.txt").contains("winelib_com"));
+            code
+        };
+        assert!(code.contains("out_u32!(IObjectArray, GetCount, IObjectArray_GetCount)"));
+        assert!(code.contains("out_u32!(IObjectCollection, GetCount, IObjectCollection_GetCount)"));
+    }
+    let good = read("bindings.rs");
+    for case in ["missing-unknown", "wrong", "duplicate", "absent"] {
+        let result = generate("x86_64", case);
+        let msg = if case == "missing-unknown" {
+            "requires IUnknown"
+        } else {
+            "unique selected HRESULT"
+        };
+        assert!(!result.status.success() && String::from_utf8_lossy(&result.stderr).contains(msg));
+        assert_eq!(good, read("bindings.rs"));
+    }
+    fs::write(dir.join("check.rs"), include_str!("com/native.rs")).unwrap();
+    let mut rustc = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+    rustc
+        .current_dir(&dir)
+        .args(["--edition=2021", "-Dwarnings", "check.rs"]);
+    assert!(rustc.status().unwrap().success());
+    assert!(Command::new(dir.join("check")).status().unwrap().success());
+    let bad = rustc
+        .args(["--cfg", "reject_threads", "--emit=metadata"])
+        .output()
+        .unwrap();
+    let diag = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        !bad.status.success()
+            && diag.contains("cannot be sent")
+            && diag.contains("cannot be shared"),
+        "{diag}"
+    );
+    for case in ["not-sink", "repeat"] {
+        let result = generate("x86_64", case);
+        assert!(
+            !result.status.success()
+                && String::from_utf8_lossy(&result.stderr).contains("unique reverse table")
+        );
+        assert_eq!(good, read("bindings.rs"));
+    }
+    for target in ["wow64", "i386", "x86_64"] {
+        let output = generate(target, "reverse");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let code = read(if target == "wow64" {
+            "winelib/slot0.rs"
+        } else {
+            "bindings.rs"
+        });
+        assert!(
+            code.contains("pub trait IObjectArray_Impl")
+                && code.contains("fn __com_IObjectArray_GetAt")
+        );
+        assert!(!code.contains("pub trait IObjectCollection_Impl"));
+    }
+    reverse_fixture(&dir);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// Exercise the actual attribute and callback ABI with only the Wine thread
+// entry stubbed. This is deliberately independent of system COM availability.
+fn runtime_fixture(dir: &Path, source: &str) -> Command {
+    let exe = env::current_exe().unwrap();
+    let build = exe.parent().unwrap().parent().unwrap().join("runtime-com");
+    let status = Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--frozen",
+            "-p",
+            "winelib",
+            "--lib",
+            "--target-dir",
+        ])
+        .arg(&build)
+        .env("WINELIB_TARGET", "x86_64")
+        .env_remove("WINELIB_MEMORY")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fs::write(dir.join("reverse.rs"), source).unwrap();
+    let mut rustc = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+    rustc
+        .current_dir(dir)
+        .args([
+            "--edition=2021",
+            "-Dwarnings",
+            "-O",
+            "reverse.rs",
+            "--extern",
+        ])
+        .arg(format!("runtime={}/debug/libwinelib.rlib", build.display()))
+        .arg("-L")
+        .arg(format!("dependency={}/debug/deps", build.display()));
+    assert!(rustc.status().unwrap().success());
+    assert!(Command::new(dir.join("reverse"))
+        .status()
+        .unwrap()
+        .success());
+    rustc
+}
+
+fn reverse_fixture(dir: &Path) {
+    let mut rustc = runtime_fixture(dir, include_str!("com/reverse.rs"));
+    let bad = rustc
+        .args(["--cfg", "missing_method", "--emit=metadata"])
+        .output()
+        .unwrap();
+    let diag = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        !bad.status.success()
+            && diag.contains("not all trait items implemented")
+            && diag.contains("GetAt"),
+        "{diag}"
+    );
+}
+
+#[test]
+fn typed_methods() {
+    use winelib_bindgen::ComReturn::*;
+    if let Ok(case) = env::var("COM_TYPED_CASE") {
+        let mut b = builder();
+        b.filter("CoCreateInstance")
+            .com_interface(
+                "unknwn.h",
+                "IUnknown",
+                &["QueryInterface", "AddRef", "Release"],
+                false,
+            )
+            .com_interface(
+                "msctf.h",
+                "ITfUIElementMgr",
+                &["BeginUIElement", "GetUIElement", "EndUIElement"],
+                true,
+            );
+        if case != "no-element" {
+            b.com_interface("msctf.h", "ITfUIElement", &["GetDescription"], true);
+        }
+        if case != "no-projection" {
+            b.com_projection(&[]);
+        }
+        match case.as_str() {
+            "no-element" => b.com_typed("ITfUIElementMgr", &[("GetUIElement", Interface)]),
+            "as-string" => b.com_typed("ITfUIElementMgr", &[("GetUIElement", Bstr)]),
+            "as-interface" => b.com_typed("ITfUIElement", &[("GetDescription", Interface)]),
+            "extra-pointer" => b.com_typed("ITfUIElementMgr", &[("BeginUIElement", U32)]),
+            "no-output" => b.com_typed("ITfUIElementMgr", &[("EndUIElement", U32)]),
+            "unselected" => b.com_typed("ITfUIElementMgr", &[("UpdateUIElement", Status)]),
+            "missing" => b.com_typed("ITfUIElementMgr", &[("Missing", Status)]),
+            "duplicate" => b.com_typed("ITfUIElementMgr", &[("EndUIElement", Status); 2]),
+            "overlap" => b
+                .com_projection(&[("ITfUIElementMgr", "EndUIElement")])
+                .com_typed("ITfUIElementMgr", &[("EndUIElement", Status)]),
+            _ => {
+                if case != "no-len" {
+                    b.filter("SysStringLen");
+                }
+                if case != "no-free" {
+                    b.filter("SysFreeString");
+                }
+                if case != "read-only" {
+                    b.filter("SysAllocStringLen");
+                }
+                b.com_interface("msctf.h", "IEnumTfUIElements", &["Clone"], true)
+                    .com_implement(&["ITfUIElement", "ITfUIElementMgr", "IEnumTfUIElements"])
+                    .com_typed("IEnumTfUIElements", &[("Clone", Interface)])
+                    .com_typed("ITfUIElement", &[("GetDescription", Bstr)])
+                    .com_typed(
+                        "ITfUIElementMgr",
+                        &[
+                            ("BeginUIElement", InOutBoolU32),
+                            ("GetUIElement", Interface),
+                            ("EndUIElement", Status),
+                        ],
+                    )
+            }
+        };
+        if env::var("WINELIB_TARGET").unwrap() == "wow64" {
+            wow64_app().bindings("w", &b).write();
+        } else {
+            b.write();
+        }
+        return;
+    }
+    let dir = env::temp_dir().join(format!("typed-com-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let generate = |target: &str, case: &str| {
+        Command::new(env::current_exe().unwrap())
+            .args(["--exact", "typed_methods", "--nocapture"])
+            .env("COM_TYPED_CASE", case)
+            .env(
+                "TARGET",
+                if target == "i386" {
+                    "i686-unknown-linux-gnu"
+                } else {
+                    "x86_64-unknown-linux-gnu"
+                },
+            )
+            .env("WINELIB_TARGET", target)
+            .env_remove("WINELIB_MEMORY")
+            .env("OUT_DIR", &dir)
+            .output()
+            .unwrap()
+    };
+    for target in ["i386", "wow64", "x86_64"] {
+        let result = generate(
+            target,
+            if target == "i386" {
+                "read-only"
+            } else {
+                "good"
+            },
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let code = fs::read_to_string(dir.join(if target == "wow64" {
+            "winelib/slot0.rs"
+        } else {
+            "bindings.rs"
+        }))
+        .unwrap();
+        assert!(
+            code.contains("fn GetDescription(&self) -> Result<BSTR>")
+                && code.contains("Option<&ITfUIElement>")
+                && code.contains("inout: &mut i32")
+        );
+        assert!(code.contains("fn Clone(&self) -> Result<IEnumTfUIElements>"));
+        assert_eq!(code.contains("fn from_wide("), target != "i386");
+    }
+    let path = dir.join("bindings.rs");
+    let good = fs::read(&path).unwrap();
+    for (case, reason) in [
+        ("no-projection", "require com_projection"),
+        ("no-element", "mismatched typed signature"),
+        ("as-string", "mismatched typed signature"),
+        ("as-interface", "mismatched typed signature"),
+        ("extra-pointer", "mismatched typed signature"),
+        ("no-output", "mismatched typed signature"),
+        ("unselected", "typed COM method not available"),
+        ("missing", "unavailable typed COM method"),
+        ("duplicate", "duplicate typed COM method"),
+        ("overlap", "duplicate typed COM method"),
+        ("no-len", "requires SysStringLen"),
+        ("no-free", "requires SysFreeString"),
+    ] {
+        let bad = generate("x86_64", case);
+        let diag = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            !bad.status.success() && diag.contains(reason),
+            "{case}: {diag}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), good);
+    }
+    runtime_fixture(&dir, include_str!("com/typed.rs"));
+    fs::remove_dir_all(dir).unwrap();
+}
