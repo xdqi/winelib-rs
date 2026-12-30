@@ -34,205 +34,234 @@ The command prints the selected prefix. It uses `bin/winegcc` and `bin/winebuild
 
 `run` also requires `wine`, `wineboot` and `wineserver` in that `bin` directory. The sandbox uses the selected runtime, not the host's usual Wine prefix. For installations outside `/usr`, it mounts the Wine executables, Wine library directories and `share/wine` read-only, not the whole prefix. Uninstalled Wine build trees are not supported.
 
-### Target selection
+### Selecting the ABI and memory policy
 
-The default application target remains `x86_64-unknown-linux-gnu` (`--target x86_64`). For 32-bit x86, use `--target i386` or `--target i686-unknown-linux-gnu`. Here `i386` is Wine's architecture name, not a promise of compatibility with an 80386 CPU. The tools themselves still run on the host.
+| `--target` | Linux target | Windows calls | `--memory` (default first) |
+| --- | --- | --- | --- |
+| `x86_64` | x86_64-unknown-linux-gnu | direct Win64 | `native`, `low31`, `low32` |
+| `i386` | i686-unknown-linux-gnu | direct Win32 | `native` |
+| `wow64` | x86_64-unknown-linux-gnu | paired PE32 | `mixed`, `low31`, `low32` |
+
+An explicit target resets the policy to its default unless you also specify
+`--memory`. Without a target, `cargo winelib` uses the effective development
+selection in the package directory, falling back to `x86_64/native`. A memory
+option overrides just the policy. Use a package manifest, not a virtual workspace.
+Resolve relative arguments from the invocation directory. Cargo builds offline;
+run `cargo check` first to cache dependencies and refresh the lockfile.
+
+For development, set ordinary, non-forced defaults in `.cargo/config.toml`:
+
+```toml
+[env]
+WINELIB_TARGET = "wow64"
+WINELIB_MEMORY = "low32"
+```
+
+The environment takes precedence. In rust-analyzer use `rust-analyzer.cargo.extraEnv`
+with the same pair. Plain Cargo defaults to the native ABI of its Rust target.
+Run it **from the project**: `--manifest-path` alone does not change Cargo config
+search. A feature enables runtime support; it does not select an ABI.
+A package directly using `cfg(winelib_target = "wow64")`, `winelib_memory` or
+`winelib_pointer_width` (`"32"` or `"64"`) must call `winelib_bindgen::configure()`
+from its own build script. Application generation does this automatically.
+Crates just using attributes or existing bindings need no build script.
+Neither the Windows pointer width nor the memory policy changes Rust's `usize`.
+
+Native 32-bit builds require the Rust i686 target, multilib tools and **32-bit
+Unix Wine** (`i386-unix`). New WoW64 alone does not suffice. For example:
 
 ```sh
 rustup target add i686-unknown-linux-gnu
 cargo winelib run --target i386 --manifest-path hello-wine/Cargo.toml --release --frozen
 ```
 
-In addition to the Rust target, install a multilib C toolchain and the matching **32-bit Unix** Wine runtime and development archives (`i386-unix`). A 64-bit-only Wine installation that can run 32-bit PE files through WoW64 is not sufficient for an ELF32 Winelib application. The runner creates a fresh `win32` or `win64` prefix to match the application.
-
 ## WoW64 runtime
 
-`--target wow64` selects a **bundle**, not a Rust target. The application stays on `x86_64-unknown-linux-gnu`. A PE32 launcher enters Rust once on the Wine thread. Rust drives the loop and can call PE32 again, including from inside a synchronous DLL callback. No application C source, 32-bit Unix Wine libraries, `winegcc` or Windows Rust target is needed for the caller.
+The application is an ELF64 `cdylib` with `panic=abort`. A paired PE32 launcher
+enters Rust, which owns the loop and calls PE32 synchronously on the same thread,
+including nested calls. No i686 Linux userspace or Windows Rust target is needed
+for the caller. `mixed` does **not** select simultaneous PE32 and PE64 loading.
 
-Start with [hello-wow64](hello-wow64/). `cargo check` requires neither Wine nor MinGW. For packaging, install GNU `nm`, `i686-w64-mingw32-gcc`, `winebuild` and a matching new WoW64 installation. Set `WINELIB_WINE_ROOT` or put that installation's `winebuild` on `PATH`. `WINE_LIBDIR` defaults to `<prefix>/lib/wine` and must provide `i386-windows/libwinecrt0.a` and `x86_64-unix/ntdll.so` from that installation. `run` also needs the [isolated runner prerequisites](#quick-start).
+Packaging requires GNU binutils, `i686-w64-mingw32-gcc`, `winebuild` and the
+matching new WoW64 installation. `WINE_LIBDIR` selects the Unix Wine library
+root. The default is `<prefix>/lib/wine`, with `<prefix>/lib64/wine` for split
+installations such as WineHQ 10. Both `i386-windows/libwinecrt0.a` and
+`x86_64-unix/ntdll.so` must be available from that installation. For Wine 10
+the isolated runner uses the 64-bit loader with `WINEARCH=win64` and presents
+PE32 modules alongside the ELF64 runtime, without a 32-bit Linux loader.
+Use the [isolated runner prerequisites](#quick-start) for `run`.
 
 ```sh
-cargo check --locked --manifest-path hello-wow64/Cargo.toml
+(cd hello-wow64 && cargo check --locked)
 cargo build --locked -p cargo-winelib
 export PATH="$PWD/target/debug:$PATH"
-cargo winelib build --target wow64 --manifest-path hello-wow64/Cargo.toml --release --frozen
 cargo winelib run --target wow64 --manifest-path hello-wow64/Cargo.toml --release --frozen
-```
 
-This runs the system calls alone. To also exercise the optional DLL, build the [test provider](cargo-winelib/tests/dll/provider/) with the `i686-pc-windows-gnu` Rust target, then pass the DLL explicitly:
-
-```sh
+# Optional: build and stage a trusted Windows test provider.
 cargo build --locked --release --manifest-path cargo-winelib/tests/dll/Cargo.toml \
     -p sample-provider --target i686-pc-windows-gnu --target-dir target/provider
-cargo winelib run --target wow64 --manifest-path hello-wow64/Cargo.toml --release --frozen \
-    --large-address-aware --dll target/provider/i686-pc-windows-gnu/release/sample_provider.dll
+cargo winelib run --target wow64 --memory low31 --release --frozen \
+    --manifest-path hello-wow64/Cargo.toml \
+    --dll target/provider/i686-pc-windows-gnu/release/sample_provider.dll
 ```
 
-`--large-address-aware` opts into guest addresses with bit 31 set. Repeat `--dll PATH` to stage trusted PE32 DLLs by their ASCII basenames. The option copies files; it does not discover dependencies, generate bindings or select which library the application loads. Each invocation repackages the requested files, removing previously staged DLLs that were omitted. Do not add files manually or build the same output concurrently.
+Repeat `--dll PATH` for trusted PE32 files with ASCII basenames. The command
+copies files; it does not discover dependencies. Keep the whole generated
+`winelib/wow64/<profile>/<crate>/app/` directory together. Omitted DLLs are
+removed on rebuild. Do not add files manually or build the same output concurrently.
+The PE32 EXE is large-address-aware by default in `mixed`; use
+`--no-large-address-aware` for compatibility. `low31` forces LAA off and `low32`
+forces it on. Neither switch applies to native builds.
 
-Cargo builds a `cdylib` with `panic=abort`. Keep the entire `target/winelib/wow64/<profile>/<crate>/app/` directory together:
+### Application calls
 
-```text
-i386-windows/<crate>.exe
-i386-windows/winelib_bridge.dll
-i386-windows/<optional DLLs>
-x86_64-unix/winelib_bridge.so
-```
-
-`run` mounts this directory read-only at `/app`, sets `WINEARCH=wow64` and `WINEDLLPATH=/app`, and launches the EXE in a disposable prefix. The bridge checks the protocol version, dispatcher count and binding fingerprint before calling the application. This guards against accidental mixups, not untrusted code. The runtime uses private Wine interfaces; only Wine Staging 12.0-rc3 has been tested end to end.
-
-### Writing a WoW64 application
-
-Create a library package. Add `winelib` with its `wow64` feature to dependencies and `winelib-bindgen` to build dependencies. Use their normal crate names. The [example manifest](hello-wow64/Cargo.toml) also includes the optional shared DLL ABI. For system calls alone:
+Add `winelib` with feature `wow64` to dependencies, use `winelib-bindgen` as a
+build dependency and select `wow64` as in [hello-wow64](hello-wow64/).
 
 ```rust
 // build.rs
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     winelib_bindgen::wow64_app()
-        .bindings("windows", winelib_bindgen::builder().filter("MulDiv"))
+        .bindings("windows", winelib_bindgen::builder().filters(["GetSystemTime", "GetLastError"]))
         .write();
 }
 ```
 
 ```rust
 // src/lib.rs
-#[winelib::main(wow64)]
-fn main(wine: &winelib::Wow64) -> winelib::Result<()> {
-    let windows = windows::bind(wine);
-    let answer = unsafe { windows.MulDiv(14, 9, 3)? };
-    assert_eq!(answer.value, 42);
+#[winelib::main]
+fn main() -> winelib::Result<()> {
+    let mut time = windows::mem::new(windows::SYSTEMTIME::default())?;
+    // SAFETY: this output is writable and borrowed only during the call.
+    unsafe { windows::GetSystemTime(&mut *time) };
+    println!("year: {}", time.wYear);
     Ok(())
 }
 ```
 
-Register each binding once in [build.rs](hello-wow64/build.rs), using distinct Rust module and dynamic API names. The entry macro includes those modules and exports the Unix call table. Return `()`, an `i32` exit code, or a `Result` with a debug-printable error. An error is printed and exits with status 1. The context is neither `Send` nor `Sync` and cannot outlive `main`.
+`main` also accepts `()` and `i32` results. Required calls return the Windows
+result directly, including zero, null or `()`. Only an absent optional export
+returns `None`. Interpret business results and call the real `GetLastError` on
+the invoking thread **when the API specifies it**. Loading, explicit allocation
+and pointer preflight are fallible. An unrecoverable call or callback fault
+aborts, rather than inventing a result or replaying a possibly executed operation.
+Rebuild both halves together: the v3 startup/worker and callback contracts are
+not compatible with old bundles. The internal 24-byte v2 reply still distinguishes
+rejection, a returned result and uncertain execution in fault-injection tests.
 
-For a [shared DLL ABI](#binding-a-custom-dll-from-a-rust-abi), pass `builder().abi(sample_abi::ABI).dynamic_library_name("Sample").optional("scale_v2")` to `.bindings("sample", ...)`. Load the DLL directly from the runtime. Only system modules use `bind(wine)`:
+### Choosing storage
 
-```rust
-struct Host<'a> {
-    windows: windows::Binding<'a>,
-    dll: sample::Sample<'a>,
-}
+* `native` and `mixed` retain the application's ordinary Rust allocation policy.
+  In `mixed`, explicitly allocate low storage for **every** buffer PE32 borrows,
+  including the pointees inside records. A low owner does not deep-copy pointers.
+* `low31` and `low32` require the application ELF image, active application stacks
+  and new Rust global allocations on participating Wine threads below 2 or 4 GiB,
+  respectively. WoW64 also enforces the actual emulated user limit. This is a
+  ceiling, not an available capacity. There is no high fallback. Do not supply
+  a competing global allocator. Native x64 still uses normal 64-bit calls and
+  accepts valid external high pointers even in `low31`.
+* Constrained packaging needs glibc with `RTLD_DI_PHDR`, a C compiler, `sha256sum`
+  and OpenSSL development headers. The launcher needs `/proc/self/exe`, `maps`
+  and `map_files` to check the actual image and protections. Use the **generated
+  launcher**, not a direct Wine launch.
+  It loads the original ELF before Wine reserves address space, checks the staged
+  files and every loaded segment, then rechecks identity and placement at entry.
+  The preferred base reduces randomization. Occupied space can prevent startup.
+  ELF constructors and IFUNCs can run before Wine is initialized. Do not dispatch
+  from them. The launcher uses a private Wine entry point, not an ABI guarantee.
+* The low allocator keeps exclusive mimalloc heaps in Wine mappings, using
+  dedicated mappings for large or unusually aligned blocks. Low blocks stay low
+  across growth and thread transfer. Existing high blocks, ordinary Linux worker
+  stacks and allocations, external DSOs, libc and live TLS cells have no such
+  guarantee. Put an owner in TLS, not a pointer to the TLS cell in a PE32 record.
+  Winelib and its allocator remain resident until process exit.
 
-fn load_sample(wine: &winelib::Wow64) -> winelib::Result<Host<'_>> {
-    // SAFETY: the bundle contains the trusted, matching provider.
-    let dll = unsafe { sample::Sample::load(wine, r"Z:\app\i386-windows\sample_provider.dll") }?;
-    Ok(Host { windows: windows::bind(wine), dll })
-}
-```
-
-Both fields borrow the runtime, not a local binding or the DLL path. They stay on the Wine thread. When migrating from `Sample<'a, F>`, remove the transport parameter and the dynamic module's `bind` step. For a custom transport, use [standalone generation](#dynamic-pe32-dlls-from-elf64) instead.
-
-### Guest allocations
-
-The [example application](hello-wow64/src/lib.rs) gives the generated text record its own conversion. The library does not guess whether a DLL counts bytes, code units or a terminator.
-
-```rust
-use winelib::Ptr32;
-
-impl From<(Ptr32<u8>, u32)> for sample::Text {
-    fn from((data, len): (Ptr32<u8>, u32)) -> Self {
-        Self { data, len }
-    }
-}
-
-// With a loaded sample DLL on the Wine thread:
-wine.with_arena(65536, |arena| {
-    let text = arena.str("abc")?;
-    let row = arena.alloc(sample::Row { tag: 9, score: 1.5, name: text.view() })?;
-    // SAFETY: the provider only reads the live records during this call.
-    unsafe { dll.visit_v1(row.as_ptr32(), None, Ptr32::null()) }?;
-    Ok(())
-})?;
-```
-
-`alloc(value)` returns a `WowBox`. The other helpers return `WowSlice<'_, T>` owners that dereference to `[T]`:
-
-- `slice_copy(&items)` copies `Copy` elements. `alloc_slice::<T>(len)` initializes each element with `T::default()`. Neither converts layouts or follows pointers. Zero-sized elements are invalid.
-- `str` and `wstr` preserve embedded NULs in UTF-8 and UTF-16 respectively. `cstr` and `wstr_z` reject embedded NULs with `Error::InteriorNul` and append one zero unit **outside** the visible slice. `len()` and `view()` exclude that unit. Empty sequences still have a non-null address; use `Ptr32::null()` for an absent value.
-- `WowSlice::view()` converts the address and `u32` element count using `From`, as above.
-
-For both `WowBox` and `WowSlice`, use `as_ptr32()` for input and `as_mut_ptr32()` for writable storage. All application modules share the same non-owning `winelib::Ptr32<T>` type. The address itself does not enforce read-only access. Foreign writes must preserve valid values and cannot overlap Rust borrows.
-
-**Keep each owner alive**, not just its view: dropping an owner allows immediate reuse of its range, even before the arena releases the mapping. Callbacks must finish on the same thread before the DLL call returns.
-
-Use `with_arena` for closures returning `winelib::Result<T>`. If the closure also needs to return an application error, implement `From<winelib::Error>` for that type and use `try_with_arena`. For example, with the sample provider and no observer:
+Every application binding re-exports `mem`. On native targets `mem::Box` and
+`mem::Vec` are the standard types. WoW64 uses `Wow64Box` and `Wow64Vec` with
+`Wow64Allocator` (allocator-api2 on stable, std on nightly). No caller feature
+attribute is needed. Construction is fallible; standard infallible growth can
+still abort on OOM.
 
 ```rust
-wine.try_with_arena(65536, |arena| -> Result<(), AppError> {
-    let text = arena.str("abc")?;
-    let row = arena.alloc(sample::Row { tag: 9, score: 1.5, name: text.view() })?;
-    // SAFETY: the provider borrows both owners only for this call.
-    let result = unsafe { dll.visit_v1(row.as_ptr32(), None, Ptr32::null()) }?;
-    if result.value != 17 {
-        return Err(AppError::UnexpectedVisit(result.value));
-    }
-    Ok(())
-})?;
+use windows::mem;
+let name = mem::wstr("ImeHostWindow")?;
+let wc = mem::new(winelib::abi!(windows::WNDCLASSEXW {
+    cbSize: struct_size!(),
+    lpfnWndProc: Some(window_proc),
+    lpszClassName: name.as_ptr(),
+    ..Default::default()
+}))?;
+let mut buffer: mem::Vec<u16> = mem::vec![0u16; 256]?;
 ```
 
-Both methods attempt release on success or error. A closure error takes precedence over a release error, but a release error replaces a successful value.
+`wstr` and `cstr` take `&str`, reject embedded NULs and append one NUL. Lengths
+exclude it and count UTF-16 units or UTF-8 bytes respectively, not characters or
+an ANSI code page. Use an initialized vector for counted, unterminated data or
+writable output. Empty vectors and zero-sized values may use a dangling sentinel;
+pass null where permitted or supply real storage. Keep every owner live and
+stable until the last borrow ends. Windows borrows **contents**, not ownership
+or the right to resize, release, decommit or reprotect the storage. APIs needing
+Windows allocation metadata or ownership transfer require their own contracts.
 
-For calls with side effects, use `with_arena_outcome` to keep both results. The outer `Err` means the closure never ran. After the closure returns, `ArenaOutcome<T, E>` holds its exact `result: Result<T, E>` and a separate `cleanup: winelib::Result<()>`. `E` does not need to implement `From<winelib::Error>`.
+### Pointers, records and callbacks
 
-```rust
-let outcome = wine.with_arena_outcome(65536, |arena| -> winelib::Result<i32> {
-    let text = arena.str("abc")?;
-    let row = arena.alloc(sample::Row { tag: 9, score: 1.5, name: text.view() })?;
-    // SAFETY: the provider only reads these live owners during the call.
-    Ok(unsafe { dll.visit_v1(row.as_ptr32(), None, Ptr32::null()) }?.value)
-})?;
-if let Err(error) = outcome.cleanup {
-    eprintln!("Guest memory cleanup failed: {error}");
-}
-let value = outcome.result?; // Still available even if release failed.
-```
+Direct arguments use native Rust raw pointers, `usize` and `isize`. PE32
+**storage** uses `ConstPtr32<T>`, `Ptr32<T>`, `u32` and `i32` recursively:
+a writable `T **` is a native outer pointer to a four-byte slot. Use
+`ConstPtr32::try_from_ptr` or `Ptr32::try_from_ptr` before an infallible call
+when rejection is recoverable. Never truncate to `u32` first. For checked scoped
+reads, unsafe `try_with_ref` and `try_with_slice` reject invalid numeric ranges
+before calling the closure. A zero count supplies an empty slice. The caller
+must guarantee provenance, mappings, initialized values, access, lifetimes and
+aliasing across re-entry. No pointer chasing or automatic marshaling occurs.
 
-`Error::InvalidMappingAndRelease(status)` means the runtime rejected the mapping before entering the closure and the release attempt also failed. No cleanup error implies rollback, permits a retry, or extends the lifetime of arena data.
+An opaque `wow64::Handle` is a token, not a data pointer. Canonical sign-extended
+sentinels and zero-extended 32-bit values are accepted. `LPARAM` remains signed;
+for a message carrying an address, validate the address as data, then sign-extend
+its checked bits through `i32`. Width checks are independent of LAA.
 
-### Reading guest pointers
+`winelib::abi!(Type { ... })` uses generated typed field helpers, including for
+directly nested records. `struct_size!()` means the padded size of the immediately
+enclosing record. Use `winelib::abi(value)` for an unambiguous individual field.
+`winelib::w!("text")` yields a static UTF-16 pointer, not a low allocation.
+`#[winelib::for_abi(win32, win64)]` on a function or inline module emits only the
+available specialization (`make::win32()` or `make::win64()`, for example).
+Import the binding under that name; refer to it as `api` inside the item.
 
-Use `Ptr32::try_with_ref` and `try_with_slice` to read a DLL result or synchronous callback argument. The closure may return a copy, not the borrowed reference. For example, given a `view: Ptr32<sample::Row>` from the matching provider:
+Use `#[winelib::callback]` on a named plain or unsafe function. On native builds
+it produces a Windows function item (realigned on i386); on WoW64 it produces a
+typed static token, not a callable host pointer. Pass the name or `Some(name)`
+for a nullable callback. The packager discovers retained descriptors in the
+linked ELF and creates distinct PE32 entries. No callback list or borrowed
+closure adapter is needed. Retained callbacks still need application-managed
+registration, synchronization and teardown. The example exercises a timer
+**after** registration returns, and nested calls through one shared DLL owner.
 
-```rust
-// SAFETY: the provider keeps the record and its bytes live, initialized and
-// immutable for this callback. Finish the copy before calling the DLL again.
-let (data, len) = unsafe { view.try_with_ref(|row| (row.name.data, row.name.len)) }?;
-let bytes = unsafe { data.try_with_slice(len, |s| s.to_vec()) }?;
-```
+### Threads and binding lifetime
 
-`len` counts elements. Zero length supplies `&[]` without examining the address, even for null. Test `is_null()` first if the ABI distinguishes absence from an empty value. Nonempty reads reject zero-sized elements and impossible array layouts (`InvalidLayout`), null, misalignment and ranges crossing 4 GiB (`InvalidPointer`). The checks do **not** establish mapping, provenance, initialization, layout compatibility or ownership. The caller must guarantee a single readable allocation and no conflicting access for the whole borrow, including during re-entry. Nested pointers require their own checks. These helpers also appear in standalone `.guest32()` and `.wow64()` output.
+`winelib::thread::spawn` takes an owned `Send + 'static` closure on a live
+Winelib thread and runs it on a new Wine thread in the same process. Each chain
+has its own Windows TID, TLS, last error and stack. Use `winelib::startup_thread_id()`
+for the original Windows thread, not for the current caller. Use `try_spawn`
+to handle startup failure without a panic. It waits for entry or thread exit,
+then for Rust stack setup, not for the job to finish. A failed start does not
+run the closure. Do not spawn from `DllMain` or while holding the loader lock.
 
-### Errors and execution state
+`join()` waits for Linux thread exit including TLS destruction using
+`PIDFD_THREAD` (Linux 6.9+ with `pidfd_open` allowed), without joining Wine's
+pthread. A signaled Windows thread handle alone does not establish completion.
+Dropping the join handle detaches the job; Winelib still waits for it at
+application exit. End registrations and finish outstanding work before
+returning from `main`.
 
-Use `winelib::Result<T>` and `?` across `wow64_app()` modules, native dynamic
-loaders and guest memory operations. `winelib::Error` implements `Display` and
-`std::error::Error`. `NtStatus(i32)` and `Win32Error(u32)` retain the original
-codes. A successful bridge reply is **not** a decision about the DLL's own
-return value. In particular, `last_error` can be nonzero even on success.
-
-For a failed WoW64 call, inspect `error.execution()` **before** considering a
-fallback. The library never retries a call:
-
-- `Execution::NotExecuted`: `Rejected` or `WrongThread` arrived in a matching
-  reply. The dispatcher did not enter the target.
-- `Execution::Returned`: `CallbackFailed { status, value, last_error }` means
-  the DLL returned after a callback transport failure. `value` is the raw
-  64-bit return slot. An ordinary negative callback result is not this error.
-- `Execution::Unknown`: the transport failed or the reply could not be trusted.
-  The target may already have run. Other errors unrelated to dispatch also
-  report `Unknown`; this is not a transaction over multiple calls.
-
-**Migration from v1:** replace per-binding `LoadError` and call-site `i32`
-errors with `winelib::Error`. Remove `.ok_or(...)` from `WowBox::new_in`,
-`Arena::alloc_zeroed` and checked `Ptr32` conversions: these now return
-`Result`. Empty layouts, exhausted arenas and out-of-range pointers are
-separate errors. Mapping and release failures retain the NTSTATUS; a cleanup
-failure does not replace the closure's primary error. Rebuild the generated
-Rust **and** PE32 sides together. Startup and call keys are versioned; a v1
-reply is not a v2 reply. A startup mismatch fails before Rust main runs.
+`std::thread::spawn` stays a Linux thread: it can allocate, grow and release
+low owners without a Wine dispatcher, but **cannot** call Windows. Sharing a DLL
+owner does not waive an API's threading or affinity contract. Ordinary drop
+outside a live scope leaves the module for process teardown. `close()` on WoW64
+consumes the owner and reports retirement errors. Do not unload a DLL with
+outstanding callbacks or uses. `load_resident(path)` retains a successful load
+until process exit even if export lookup subsequently fails.
 
 ## Using native Winelib from another package
 
@@ -241,6 +270,9 @@ Start with [hello-wine](hello-wine/). Use a `staticlib` target and add the gener
 ```toml
 [lib]
 crate-type = ["staticlib"]
+
+[dependencies]
+winelib = { path = "../winelib-rs/winelib" }
 
 [build-dependencies]
 winelib-bindgen = { path = "../winelib-rs/winelib-bindgen" }
@@ -268,7 +300,7 @@ mod windows {
 }
 ```
 
-The builder selects Cargo's `TARGET` (not the build host). Standard Cargo commands take full target triples, e.g. `cargo check --target i686-unknown-linux-gnu`. Export a SysV `main` for the Wine CRT, as in the [example source](hello-wine/src/lib.rs). Run `cargo check` to update the application's lockfile and fetch dependencies before using `cargo winelib`, which resolves dependencies offline by default. `--frozen` requires an up-to-date lockfile. Specify the package manifest, not a virtual workspace manifest.
+The builder selects Cargo's `TARGET` (not the build host). Standard Cargo commands take full target triples, e.g. `cargo check --target i686-unknown-linux-gnu`. Use `#[winelib::main]` on a parameterless Rust function for the Wine CRT, as in the [example source](hello-wine/src/lib.rs). Run `cargo check` to update the application's lockfile and fetch dependencies before using `cargo winelib`, which resolves dependencies offline by default. `--frozen` requires an up-to-date lockfile. Specify the package manifest, not a virtual workspace manifest.
 
 The build script runs **before** the static library exists. Once Cargo produces the archive, `cargo winelib` extracts `main` and its dependencies into a relocatable object with `ld -r` and invokes `winegcc`. The resulting launcher and `.exe.so` live together under the target directory in `winelib/<profile>/<crate>/app/` (x86-64) or `winelib/i386/<profile>/<crate>/app/` (32-bit).
 
@@ -286,10 +318,10 @@ The generator uses Microsoft's `windows-bindgen` and its bundled metadata. Along
 For a native dynamic loader, add `winelib` as an application dependency
 (no `wow64` feature required). If the loader must compile without `winelib`,
 use `builder().standalone()` to embed the same error definitions. Standalone
-`.guest32()` and `.wow64()` already embed them. In standalone output, refer to
+`.guest32()` already embeds them. In standalone output, refer to
 `<module>::winelib_error::Error` and `Result`; each file owns its types.
 
-For a **same-bitness** DLL, share a small `no_std` crate between the Windows implementation and the Winelib application's **build dependencies**. For a third-party DLL you can instead supply the declarations yourself. No C header, import library for the custom DLL, or source tree discovery is needed. See the [complete example](cargo-winelib/tests/dll/).
+For a Windows DLL, share a small `no_std` crate between the Windows implementation and the Winelib application's **build dependencies**. For a third-party DLL you can instead supply the declarations yourself. No C header, import library for the custom DLL, or source tree discovery is needed. See the [complete example](cargo-winelib/tests/dll/).
 
 ```rust
 // sample-abi/src/lib.rs
@@ -335,137 +367,26 @@ let value: i64 = unsafe { api.scale_v1(20, 3) };
 let newer: Option<i64> = unsafe { api.scale_v2(20, 3) };
 ```
 
-`dynamic_library_name` names the Rust type. All exports are selected unless `.filter()` / `.filters()` selects a subset. `load` uses `LoadLibraryW` and resolves symbols immediately. A missing required symbol fails the load. An optional symbol missing with `ERROR_PROC_NOT_FOUND` yields `None`; `has_scale_v2()` tests availability without calling it. Other loader errors are not treated as absent exports. The object is thread-bound and calls `FreeLibrary` on drop. Use trusted absolute Windows paths and a trusted dependency search path. Ensure that the DLL can be unloaded, including after partial initialization, and never outlive it with outstanding calls, callbacks, or borrowed data.
+`dynamic_library_name` names the Rust type. All exports are selected unless `.filter()` / `.filters()` selects a subset. `load` uses `LoadLibraryW` and resolves symbols immediately. A missing required symbol fails the load. An optional symbol missing with `ERROR_PROC_NOT_FOUND` yields `None`; `has_scale_v2()` tests availability without calling it. Other loader errors are not treated as absent exports. The ordinary owner calls `FreeLibrary` on drop in a live Wine scope. Use trusted absolute Windows paths and a trusted dependency search path. Ensure that the DLL can be unloaded, including after partial initialization, and never outlive it with outstanding calls, callbacks, or borrowed data.
 
 This experimental input accepts public named `#[repr(C)]` structs with at least one field, public type aliases, and an inline `exports` module containing individual `pub use super::Type as symbol;` declarations. Use fixed-width scalars, `usize`/`isize`, raw pointers, `core::ffi::c_void`, literal-length arrays in records, and `unsafe extern "system" fn` aliases. Pass records by pointer. `Option<CallbackAlias>` describes a nullable callback argument, not an optional export. Use `#[winelib::callback]` on native callback implementations. Keep helpers, conditional compilation, and macros outside the declaration file. The generator does not expand arbitrary Rust or resolve external types.
 
 Use a separate builder and output path for system imports. `.abi(sample_abi::ABI).guest32()` emits all PE32 data layouts for an ELF64 consumer, with no callable imports. For cross-bitness calls use the paired mode below.
 
-### Resident DLLs
+For PE32 applications register the same dynamic builder via
+`wow64_app().bindings("sample", &builder).write()` and call
+`sample::Sample::load(path)` without a runtime argument. The optional export
+policy is unchanged. See [the paired example](hello-wow64/build.rs).
 
-Choose `load_resident` instead of `load` when the module may start work during initialization that makes `FreeLibrary` unsafe. It accepts the same arguments as `load` on each backend:
-
-```rust
-// Native Winelib:
-let api = unsafe { dll::Sample::load_resident(path) }?;
-// WoW64 application, or pass the custom binding in standalone mode:
-let api = unsafe { sample::Sample::load_resident(wine, path) }?;
-```
-
-Each successful `LoadLibraryW` retains a reference until process exit, **even if a required export is missing**. Repeated load attempts may accumulate references. Dropping the binding (or calling `close()` on WoW64) retires it without unloading the resident DLL. Do not use `ManuallyDrop`: the PE32 dispatch table and instance ID still need cleanup. Ordinary `load` continues to release its reference on failure or drop.
-
-Residency protects module code, not guest storage, callbacks or the Wine runtime. Synchronous callbacks still must not escape their call. Rebuild both sides of a WoW64 binding together to use the resident open operation.
-
-### Dynamic PE32 DLLs from ELF64
-
-For a hand-written bridge, add `.wow64()` to the dynamic builder. The [WoW64 runtime](#wow64-runtime) handles the following wiring automatically. This uses the same WinMD as the native DLL bindings and produces a Rust file, a PE32 header and a PE32 link list. The custom DLL is **not** a link dependency. This is a binding generator for the experimental [paired bridge](cargo-winelib/tests/wow64/), not a standalone Wine runtime.
-
-```rust
-// build.rs, targeting x86_64-unknown-linux-gnu
-winelib_bindgen::builder()
-    .abi(sample_abi::ABI)
-    .dynamic_library_name("Sample")
-    .wow64()
-    .optional("scale_v2")
-    .write();
-```
-
-```rust
-// On the Wine thread, using the generated Wow64 transport for this binding:
-let dll = unsafe { Sample::load(&wine, r"Z:\app\i386-windows\sample_provider.dll")? };
-let value = unsafe { dll.scale_v1(20, 3)? }.value;
-if dll.has_scale_v2() {
-    let newer = unsafe { dll.scale_v2(20, 3)? };
-    // newer is Some(Wow64Result<i64>).
-}
-dll.close()?;
-```
-
-Include the header after `windows.h`. Pass the PE32 address of `winelib_Sample_dispatch` and the Wine thread ID to the generated `Wow64::new`, with the same synchronous transport used for Win32 calls below. Keep each binding in its own Rust module. The PE32 side resolves names with `GetProcAddress` once and holds the function table. Only a thread-bound instance ID and availability bits return to Rust. Selection and optionality participate in the dispatch tags; use matching generated halves. The tags detect accidental mixups, not hostile input.
-
-`load`, calls and `close()` use the [shared errors](#errors-and-execution-state). Calls return `Result<Wow64Result<T>>` or `Result<Option<Wow64Result<T>>>` for optional symbols (up to 32 per binding). `Ok(None)` means unavailable and skips dispatch. `close()` reports transport or unload errors; dropping the object attempts release once.
-
-For a callback parameter the generator emits a real PE32 trampoline. Pass a borrowed `&dyn Fn(...) -> T` or `Option<&dyn Fn(...) -> T>` in Rust. For each callback-enabled binding, route `static LONG winelib_Sample_callback(void *packet)` through the Unix call table to `dispatch_callback(packet)` on the resumed application stack. This hook is shared by all the binding's callbacks. See [PE32 wiring](cargo-winelib/tests/wow64/bridge.c) and [Rust re-entry and calls](cargo-winelib/tests/wow64/dll.rs). The DLL must invoke callbacks only synchronously on this thread, never retain them, and never unwind across the boundary. Nested calls restore the suspended closure. Callback transport errors are reported after the DLL returns, not as a rollback of its effects.
-
-Supported call slots are integers up to 64 bits, guest pointers, direct callback parameters and void results. Pointees must have the guest layout and remain accessible; use `Ptr32`, not a truncated host address. The path is copied as UTF-16. There is no automatic copying of arbitrary objects, by-value aggregate or floating-point calling ABI, persistent callback registration, or arbitrary host-thread attachment.
-
-### Win32 guest data layouts on Linux x86-64
-
-Use `.guest32()` to select PE32 **types**, not callable imports. The Rust target stays `x86_64-unknown-linux-gnu`; `--target i386` still means an ELF32 application. Select Win32 types by name or use function names to pull in their signature dependencies:
-
-```rust
-// build.rs
-winelib_bindgen::builder()
-    .guest32()
-    .filters(["BLOB", "FileTimeToSystemTime", "WSADATA"])
-    .write();
-```
+### Win32 layout-only bindings
 
 ```sh
-cargo run --locked -p winelib-bindgen -- --guest32 --out target/guest.rs BLOB FileTimeToSystemTime WSADATA
+cargo run --locked -p winelib-bindgen -- --guest32 --out target/guest.rs BLOB SYSTEMTIME
 ```
 
-Include the file in its own module as above. It provides `Ptr32<T>` and selects WinMD declarations and fields for x86 before compiling the result on x86-64. Both `*const T` and `*mut T` become non-owning `Ptr32<T>` addresses. Pointer-sized integers become `i32` or `u32`; callback slots are opaque `u32` values, **not** host function pointers. The original access and lifetime rules still apply. This mode preserves record packing and does not emit DLL imports, constants or API wrappers. Its diagnostic import list is empty. It targets raw sys records, not arbitrary generic types or architecture-dependent array expressions.
-
-### Synchronous WoW64 calls from Linux x86-64
-
-For standalone generation without `wow64_app()`, use `.wow64()` **instead of** `.guest32()` to generate both sides of a call. This experimental mode requires the [WoW64 bridge](#experimental-wow64-round-trip), not a native Winelib import. It does not install a Wine runtime or turn a Linux thread into a Windows thread.
-
-```rust
-// build.rs
-winelib_bindgen::builder()
-    .wow64()
-    .filters(["MulDiv", "FileTimeToSystemTime"])
-    .write();
-```
-
-```sh
-cargo run --locked -p winelib-bindgen -- --wow64 --out target/api.rs MulDiv FileTimeToSystemTime
-```
-
-Use the outputs from the **same generation**:
-
-- Include `api.rs` in the ELF64 Rust library. It contains guest layouts, `Ptr32` and typed `unsafe` methods on `Wow64`. No Win32 DLL imports are linked into ELF64.
-- Include `api.pe32.h` after the relevant MinGW SDK headers in the [PE32 bridge](cargo-winelib/tests/wow64/bridge.c). Link the PE32 DLL with the flags in `api.pe32.libs` plus the bridge's own dependencies. Pass the address of `winelib_wow64_dispatch` and the Windows thread ID to Rust at startup.
-- Construct `Wow64::new(callback, windows_tid, invoke)` with a synchronous transport. The [runtime transport](winelib/src/wow64/transport.rs) switches to the Wine stack, passes the supplied word slice to `KeUserModeCallback` as bytes and immediately copies a `Wow64Reply` out of the guest stack. The raw transport still returns `Result<Wow64Reply, i32>`. The 24-byte v2 reply carries the return bits, last-error, tag, outcome and status. Return a complete matching reply unchanged, including rejections and callback failures. Only transport loss uses raw `Err(status)`.
-
-```rust
-// `api` is the initialized client; both owners live in the low-memory arena.
-let scaled = unsafe { api.MulDiv(-21, 4, 2)? }.value;
-let result = unsafe {
-    api.FileTimeToSystemTime(file.as_ptr32(), time.as_mut_ptr32())?
-};
-if result.value == 0 {
-    eprintln!("FileTimeToSystemTime failed: {}", result.last_error);
-}
-```
-
-`Err` reports a [library failure](#errors-and-execution-state). `Ok` preserves the API's raw return value and the immediately sampled `GetLastError()`; interpret both according to that API's contract. The generator marshals integers up to 64 bits, guest addresses and handles, and supports void returns. It does **not** copy arbitrary host objects, infer buffer lengths or extend lifetimes. Supply guest-layout pointees in PE32-accessible memory, pass explicit lengths and keep the storage alive for as long as Windows uses it. By-value aggregates, floating-point arguments or results, variadics and callback parameters are not supported. The dispatcher checks the thread, call tag, request size and pointer width, not the validity of pointed-to memory.
-
-### Windows callbacks
-
-Use `#[winelib::callback]` on functions that Windows calls back into, including callbacks passed to a third-party PE DLL. Add the [winelib](winelib/) crate to the **application** (adjust the checkout path and update the application's lockfile before building with `--frozen`):
-
-```toml
-[dependencies]
-winelib = { path = "../winelib-rs/winelib" }
-```
-
-For example, with `.filter("EnumSystemLocalesW")` in `build.rs`:
-
-```rust
-#[winelib::callback]
-unsafe fn locale(_name: *mut u16) -> i32 {
-    1 // Continue enumeration.
-}
-
-// On the Wine entry thread:
-let ok = unsafe { windows::EnumSystemLocalesW(Some(locale), 1) };
-```
-
-Replace any explicit `extern "stdcall"` / `extern "win64"` on the implementation with the attribute. Keep `unsafe` if the function has caller obligations. The macro emits `win64` directly on x86-64. On i386 a Windows caller may only provide four-byte stack alignment. The `stdcall` entry copies the argument slots to a 16-byte-aligned stack before calling the Rust body, then restores the original stack and pops the caller's arguments. It does not copy data behind pointers. **The generated callback type alone does not realign a hand-written `extern "stdcall"` function.**
-
-Use non-generic functions with fixed arguments. On i386 the macro accepts integer types up to 64 bits, `bool`, `f32`, `f64`, raw pointers to sized types and aliases of these types. It also accepts `()` as a return type. Pass records by pointer, not by value. As with any FFI callback, match the caller's signature, respect borrowed lifetimes and do not let panics escape.
+`.guest32()` has no dispatcher. Its numeric checks enforce representation, not
+a running Wine process's user range. Do not call guest-written code addresses
+as Rust function pointers. Use the paired application generator for calls.
 
 ### i386 data layout
 
@@ -481,10 +402,10 @@ This requires a [matching Wine toolchain](#selecting-an-installed-wine) plus GNU
 
 ## Boundaries
 
-- Tested x86-64 and i386 applications on a Debian 13 x86-64 host with Rust 1.94.1, GNU ld 2.44 and Wine Staging 12.0-rc3. Other Wine versions and ARM are not covered.
+- See [validation results](docs/wow64-memory-validation.md) for the tested Debian 13 x86-64 configurations, including the same application binaries on WineHQ 10.0, 11.0 and Staging 12.0-rc3. This is not a guarantee for other Wine builds, architectures or Windows hardware.
 - The bindings are raw and unsafe. The i386 field alignment adjustment does not change standalone scalar alignment or how Rust passes and returns aggregates by value. Verify unfamiliar layouts and calling conventions before use.
 - This is a Wine-launched ELF program, not a way to `dlopen` arbitrary PE DLLs from an ordinary Linux process. Wine owns runtime startup; Rust's usual executable entry is not used.
-- Use Wine-initialized threads for Windows calls. Linux worker threads are not automatically Windows threads. Native Winelib does not enforce this restriction. Do not unwind across the ABI or transfer Rust-owned objects between independent runtimes.
+- Use Wine-initialized threads for Windows calls. Linux worker threads are not automatically Windows threads. Application calls require a live scope; raw standalone bindings cannot enforce this restriction. Do not unwind across the ABI or transfer Rust-owned objects between independent runtimes.
 - The metadata does not describe arbitrary third-party exports. A successful generation is not a guarantee that a function is available or correctly implemented by Wine. Full COM projections and safe lifetime wrappers are out of scope.
 - The linking helper currently handles a single application per invocation and a small fixed set of native linker libraries. Avoid concurrent builds of the same output. No publishing or deployment is performed.
 
@@ -493,6 +414,7 @@ This requires a [matching Wine toolchain](#selecting-an-installed-wine) plus GNU
 ```sh
 cargo fmt --all --check
 cargo test --locked --workspace --all-features
+WINELIB_TARGET=wow64 cargo test --locked -p winelib --features wow64
 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 ```
 
@@ -521,7 +443,7 @@ The regression checks pointer width, a Windows callback, `GetWindowLongPtrW`, an
 
 ### Custom DLL integration
 
-`cargo test --locked -p cargo-winelib --test dll -- --ignored` builds the [sample provider](cargo-winelib/tests/dll/provider/) as a Windows GNU DLL and the caller as a Linux Winelib application. This requires the corresponding Windows GNU Rust targets and MinGW linkers in addition to the native runner prerequisites. Select `native_x64` or `native_i386` after `--ignored` for just one pair. Each runs in an isolated prefix and checks required and optional exports, a wide return value, nested data, synchronous callbacks and module release.
+`cargo test --locked -p cargo-winelib --test dll -- --ignored` builds the [sample provider](cargo-winelib/tests/dll/provider/) as a Windows GNU DLL and the caller as a Linux Winelib application. This requires the corresponding Windows GNU Rust targets and MinGW linkers in addition to the native runner prerequisites. Select `native_x64` or `native_i386` after `--ignored` for just one architecture. The x64 fixture switches one build cache between `native`, `low31` and `low32`; i386 uses `native`. Each run uses an isolated prefix and checks required and optional exports, a wide return value, nested callbacks on two Wine threads, last-error preservation and module release.
 
 ### WoW64 integration
 
@@ -529,9 +451,9 @@ The regression checks pointer width, a Windows callback, `GetWindowLongPtrW`, an
 
 ### Experimental WoW64 round trip
 
-This [standalone test](cargo-winelib/tests/wow64/) is separate from `cargo winelib --target i386`. It runs a **PE32** executable and builtin DLL paired with an **ELF64** Rust library under new WoW64. It does not build an ELF32 application or require an i686 Linux Rust target.
+This [paired release test](cargo-winelib/tests/wow64_gates.rs) is separate from `cargo winelib --target i386`. It runs a **PE32** executable and builtin DLL paired with an **ELF64** Rust library under new WoW64. It does not build an ELF32 application or require an i686 Linux Rust target.
 
-The script runs `winelib-bindgen --wow64` via `cargo run --frozen` before compiling the PE32 DLL and Rust library. If the locked dependencies are not cached, run `cargo fetch --locked` from the workspace root first.
+The script uses the same `wow64_app()` generator, packager, allocator and static callbacks as a downstream application. If the locked dependencies are not cached, run `cargo fetch --locked` from the workspace root first.
 
 ```sh
 bash cargo-winelib/tests/wow64/run.sh
@@ -541,15 +463,12 @@ In addition to the isolated runner prerequisites, use `i686-w64-mingw32-gcc`, `w
 
 The PE32 DLL enters [Rust](cargo-winelib/tests/wow64/app.rs) once through Wine's Unix call table. Rust owns the loop and exit code. It uses a guarded 8 MiB [application stack](winelib/src/wow64/stack.rs) on the same thread, switching back to the suspended Wine stack for `KeUserModeCallback`. Rust calls `MulDiv`, `FileTimeToSystemTime` and `SystemTimeToFileTime` via the generated dispatcher. A separate application callback then re-enters Rust below the suspended application frames and returns through `NtCallbackReturn`. The test checks thread IDs, results and two simultaneously live 2 MiB stack frames over 64 round trips. `cargo test -p cargo-winelib --test wow64_stack` exercises the stack switch alone without Wine.
 
-The [low-memory probe](winelib/src/wow64/lowmem.rs) runs normal and large-address-aware EXEs in separate prefixes. Each process obtains one 64 KiB region from `NtAllocateVirtualMemory` using the guest address limit. The [arena](winelib/src/wow64/arena.rs) serves aligned, zeroed `Layout` requests from gaps between live blocks. Dropping a block returns its space, not the whole mapping. Raw zero-sized layouts return `Error::InvalidLayout`; exhaustion returns `Error::ArenaExhausted`. The [typed sequence helpers](winelib/src/wow64/sequence.rs) reserve a slot even for an empty sequence. The arena is scoped to the calling thread, does not grow and does not replace the Rust global allocator.
-
-The [typed memory helpers](winelib/src/wow64/typed.rs) separate address representation from ownership. `Ptr32<T>` is a nullable four-byte address. `try_from_ptr` and `try_from_slice` check alignment and the full address range, not whether a mapping is live. `from_addr` preserves a raw guest value such as a pseudo-handle without those checks. `WowBox::new_in(value, arena)` owns an initialized, non-zero-sized `T` and drops it before returning the block. Copying a `Ptr32` does not extend that lifetime or translate the layout of `T`.
-
-Rust passes PE32 a `Ptr32<Packet>`. The packet contains a `BLOB` describing an 8,193-byte buffer and a `Ptr32<SYSTEMTIME>` pointing to the value owned by a separate `WowBox`. Rust uses the generated Win32 layouts for both `BLOB` and `SYSTEMTIME`; the PE32 code uses the MinGW headers. The generated time conversion calls read and write the shared objects directly. The application callback checks their ranges with `VirtualQuery`, modifies the bytes and stores the nested result. Rust checks every field against a deterministic UTC time, verifies both neighboring allocations, reclaims the full arena and checks `MEM_FREE` after release. The large-address-aware case must exercise bit 31. Run `cargo test -p cargo-winelib --test wow64_arena --test wow64_typed` without Wine on Linux x86-64.
-
-The [call checks](cargo-winelib/tests/wow64/calls.rs) cover signed and 64-bit values, a pseudo-handle, UTF-8 to UTF-16 conversion, Win32 errors and recovery after malformed requests. Run `cargo test -p winelib-bindgen --test wow64` to check generation and argument encoding without Wine.
-
-This is a synchronous experiment, not a general DLL loader. The mapping is not a new pthread stack. It does not make arbitrary Linux threads Wine threads or support unwinding, non-local exits or asynchronous callbacks across the switch. The Rust library is built with `panic=abort`.
+An [independent MinGW DLL](cargo-winelib/tests/wow64/gates/provider.c) writes
+through a four-byte pointer slot and swaps callback entries. The release test
+also checks retirement while another Wine thread is inside a callback,
+late TLS destruction and both PE32 address policies. A test-only linker wrapper
+can discard a completed reply or change a packet TID. There is no alternative
+application transport or allocator for these tests.
 
 #### Optional custom PE32 DLL test
 
@@ -558,7 +477,11 @@ rustup target add i686-pc-windows-gnu
 bash cargo-winelib/tests/wow64/run.sh --dll
 ```
 
-This variant adds a Rust-built PE32 DLL, **not** a 32-bit Linux target. It uses the [native fixture's ABI and provider](cargo-winelib/tests/dll/), compiles the generated dispatcher into the bridge and checks two independent Wine prefixes. The ELF64 caller loads the DLL by path, passes a nested low-memory record, and calls it again from inside a borrowed Rust observer. It checks wide results, optional exports, callback failure recovery, stale and in-flight module rejection, ordinary release on close and drop, and resident retention after close or a failed required export lookup. Neither the ordinary nor the mixed probe requires this Windows Rust target.
+This also runs the [Rust provider](cargo-winelib/tests/dll/) under both
+address policies. The application shares a binding across Wine threads,
+uses static callbacks for nested calls and checks wide and optional results.
+Additional subprocesses verify startup failure, callback termination and
+join behavior. Neither the default nor the mixed probe needs a Windows Rust target.
 
 #### Optional mixed PE64 and PE32 test
 
@@ -569,6 +492,6 @@ WINE_SOURCE=/path/to/wine-12.0-rc3 bash cargo-winelib/tests/wow64/run.sh --mixed
 
 The first command tests the version policy and COFF reader without Wine. The second also requires `x86_64-w64-mingw32-gcc`, the Wine i386 `libntdll.a` import library, and a trusted **Wine 12.0-rc3 source tree** at build time. The script checks the revision of `dlls/ntdll/tests/wow64.c` and uses a temporary copy of its x86 test harness with a local calling convention correction. It does not edit Wine, replace system DLLs or change your usual prefix. The default probe needs none of these extras.
 
-The [mixed probe](cargo-winelib/tests/wow64/mixed/) keeps the ELF64 Rust loop in control. Its PE32 test callback enters Win64 to initialize locale support once, then calls two PE64 samples (kernel32 only and the default MinGW CRT). Each writes a time value that PE32 converts at the same address. Both normal and large-address-aware runs check 64 calls per DLL, thread identity, locale results and the original round trips.
+The [mixed probe](cargo-winelib/tests/wow64/mixed/) keeps the ELF64 Rust loop in control. Its PE32 test DLL forwards an operation to the test launcher, which enters Win64 to initialize locale support once, then calls two PE64 samples (kernel32 only and the default MinGW CRT). Each writes a time value that PE32 converts at the same address. Both normal and large-address-aware runs check 64 calls per DLL, thread identity, locale results and the original round trips.
 
 Use only a trusted, matching Wine installation. The probe reads the mapped PE64 ntdll via `/proc/self/maps` and requires named COFF function symbols, not just the export table. Wine 10 and 11 through 11.17 need separate `actctx_init` and `locale_init` calls; from 11.18 the latter includes the former. The UI language query changed separately in 11.17. Unknown versions, mismatched exports or missing required symbols stop the mixed probe; there is no disassembly fallback. These are private, build-dependent interfaces: version checks cannot detect arbitrary downstream backports. Only Wine Staging 12.0-rc3 on Debian 13 x86-64 has been exercised end to end. The launcher does not support calling PE32 back from inside the native test entry.
