@@ -5,13 +5,36 @@ fn main() {
     wow64_app()
         .bindings(
             "windows",
-            builder().filters(["GetCurrentThreadId", "MulDiv"]),
+            builder().filters([
+                "GetCurrentThreadId",
+                "GetCurrentProcessId",
+                "GetCurrentProcess",
+                "GetProcessId",
+                "GetLastError",
+                "SetLastError",
+                "GetSystemTime",
+                "MulDiv",
+                "lstrlenA",
+                "SetTimer",
+                "KillTimer",
+                "PeekMessageW",
+                "DispatchMessageW",
+                "WNDCLASSEXW",
+                "RegisterClassExW",
+                "CreateWindowExW",
+                "GetModuleHandleW",
+                "DefWindowProcW",
+                "SendMessageW",
+                "DestroyWindow",
+                "UnregisterClassW",
+            ]),
         )
         .bindings(
             "sample",
             builder()
                 .abi(sample_abi::ABI)
                 .dynamic_library_name("Sample")
+                .optional("scale_v1")
                 .optional("scale_v2"),
         )
         .write();
