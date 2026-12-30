@@ -469,7 +469,9 @@ fn typed_methods() {
                 if case != "read-only" {
                     b.filter("SysAllocStringLen");
                 }
-                b.com_interface("msctf.h", "IEnumTfUIElements", &["Clone"], true)
+                b.com_interface("urlmon.h", "IUri", &["IsEqual"], false)
+                    .com_typed("IUri", &[("IsEqual", Bool)])
+                    .com_interface("msctf.h", "IEnumTfUIElements", &["Clone"], true)
                     .com_implement(&["ITfUIElement", "ITfUIElementMgr", "IEnumTfUIElements"])
                     .com_typed("IEnumTfUIElements", &[("Clone", Interface)])
                     .com_typed("ITfUIElement", &[("GetDescription", Bstr)])
@@ -536,6 +538,7 @@ fn typed_methods() {
                 && code.contains("inout: &mut i32")
         );
         assert!(code.contains("fn Clone(&self) -> Result<IEnumTfUIElements>"));
+        assert!(code.contains("fn IsEqual(&self, arg0: Option<&IUri>) -> Result<i32>"));
         assert_eq!(code.contains("fn from_wide("), target != "i386");
     }
     let path = dir.join("bindings.rs");

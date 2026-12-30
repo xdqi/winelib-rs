@@ -119,16 +119,20 @@ fn scalar<'a>(md: &'a Metadata, mut high: &'a Type, abi: &Type) -> bool {
     }
     false
 }
-fn interface(ty: &Type, selected: &[Interface]) -> Option<Ident> {
+// Both inputs and outputs refer to the slot's declaring interface, even
+// when the selected table is a derived interface with a different IID.
+fn interface(ty: &Type, declaring: &str, selected: &[Interface]) -> Option<Ident> {
     let Type::Path(path) = ty else { return None };
     let id = if *ty == parse_quote!(windows_core::IUnknown) {
         parse_quote!(IUnknown)
+    } else if path.path.is_ident("Self") {
+        Ident::new(declaring, ty.span())
     } else {
         path.path.get_ident()?.clone()
     };
     selected.iter().any(|s| id == s.name).then_some(id)
 }
-fn param(sig: &Signature, ty: &Type, selected: &[Interface]) -> Option<Ident> {
+fn param(sig: &Signature, ty: &Type, declaring: &str, selected: &[Interface]) -> Option<Ident> {
     for predicate in &sig.generics.where_clause.as_ref()?.predicates {
         let syn::WherePredicate::Type(bound) = predicate else {
             continue;
@@ -141,7 +145,11 @@ fn param(sig: &Signature, ty: &Type, selected: &[Interface]) -> Option<Ident> {
         };
         let path = &tr.path;
         let arg: Type = parse_quote!(#path);
-        return interface(generic(&arg, parse_quote!(windows_core::Param))?, selected);
+        return interface(
+            generic(&arg, parse_quote!(windows_core::Param))?,
+            declaring,
+            selected,
+        );
     }
     None
 }
@@ -228,17 +236,7 @@ impl Method {
                     } else {
                         generic(high, parse_quote!(Option)).ok_or_else(err)?
                     };
-                    // WinMD Self is the declaring interface even when this slot
-                    // is selected on a derived table. Do not reinterpret its IID.
-                    let concrete: Type;
-                    let ty = if *ty == parse_quote!(Self) {
-                        let owner = Ident::new(name, sig.ident.span());
-                        concrete = parse_quote!(#owner);
-                        &concrete
-                    } else {
-                        ty
-                    };
-                    let ty = interface(ty, selected).ok_or_else(err)?;
+                    let ty = interface(ty, name, selected).ok_or_else(err)?;
                     parse_quote!(#ty)
                 }
                 _ => return Err(err()),
@@ -270,7 +268,7 @@ impl Method {
                 m.call_args.push(parse_quote!(&mut *temp));
                 m.callback_args.push(parse_quote!(&mut temp));
             } else if *abi == parse_quote!(*mut core::ffi::c_void) {
-                let ty = param(sig, high, selected).ok_or_else(err)?;
+                let ty = param(sig, high, name, selected).ok_or_else(err)?;
                 m.inputs.push(parse_quote!(#arg: Option<&#ty>));
                 m.call_args
                     .push(parse_quote!(#arg.map_or(core::ptr::null_mut(), Interface::as_raw)));
