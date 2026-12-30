@@ -264,6 +264,59 @@ pub(crate) fn checks(
     checks_with_sdk(items, target, guest, &BTreeSet::new())
 }
 
+// A by-value SDK member can change its internal field offsets without
+// changing its parent's size. Follow aliases and arrays, never pointees or
+// callback signatures. Anonymous WinMD types have no standalone C name.
+fn embedded(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Array(a) => embedded(&a.elem),
+        Type::Paren(p) => embedded(&p.elem),
+        Type::Path(p) => Some(p.path.get_ident()?.to_string()),
+        _ => None,
+    }
+}
+
+fn sdk_closure(items: &[Item], roots: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut records = roots.clone();
+    if records.is_empty() {
+        return records;
+    }
+    // At this point guest lowering has already selected the x86 cfg fields.
+    loop {
+        let before = records.len();
+        for item in items {
+            let (name, fields) = match item {
+                Item::Type(t) => {
+                    if records.contains(&t.ident.to_string()) {
+                        records.extend(embedded(&t.ty));
+                    }
+                    continue;
+                }
+                Item::Struct(s) => {
+                    let Fields::Named(fields) = &s.fields else {
+                        continue;
+                    };
+                    (&s.ident, fields)
+                }
+                Item::Union(u) => (&u.ident, &u.fields),
+                _ => continue,
+            };
+            if records.contains(&name.to_string()) {
+                records.extend(
+                    fields
+                        .named
+                        .iter()
+                        .filter(|f| f.ident.as_ref().is_none_or(|id| id != "Anonymous"))
+                        .filter_map(|f| embedded(&f.ty)),
+                );
+            }
+        }
+        if records.len() == before {
+            return records;
+        }
+    }
+}
+
 pub(super) fn checks_with_sdk(
     items: &[Item],
     target: crate::Target,
@@ -271,6 +324,7 @@ pub(super) fn checks_with_sdk(
     sdk_records: &BTreeSet<String>,
 ) -> Result<(Vec<Item>, String), String> {
     use std::fmt::Write;
+    let sdk_records = sdk_closure(items, sdk_records);
     let mut model = Windows {
         target,
         aliases: BTreeMap::new(),
@@ -347,11 +401,17 @@ pub(super) fn checks_with_sdk(
                         | "WSADATA"
                 );
             let sdk = builtin || sdk_records.contains(&name.to_string());
+            // WinMD uses the tag for VARIANT and Rust-style casing for GUID.
+            let c_name = if name == "tagVARIANT" {
+                "VARIANT".into()
+            } else {
+                name.to_string()
+            };
             if sdk {
                 if name == "UNICODE_STRING" {
                     c.push_str("#include <winternl.h>\n");
                 }
-                writeln!(c, "_Static_assert(sizeof({name}) == {size} && _Alignof({name}) == {align}, \"{name} layout\");").unwrap();
+                writeln!(c, "_Static_assert(sizeof({c_name}) == {size} && _Alignof({c_name}) == {align}, \"{name} layout\");").unwrap();
             }
             let mut assertions = Vec::<syn::Stmt>::new();
             let mut types = Vec::<syn::Stmt>::new();
@@ -371,8 +431,11 @@ pub(super) fn checks_with_sdk(
                 // (packed fields can be unaligned), even for union members.
                 types.push(parse_quote!(let _: *const #ty = ::core::ptr::addr_of!((*record).#id);));
                 if sdk && id != "Anonymous" {
-                    let id = syn::ext::IdentExt::unraw(id);
-                    writeln!(c,"_Static_assert(offsetof({name}, {id}) == {offset} && sizeof((({name} *)0)->{id}) == {size}, \"{name}.{id}\");").unwrap();
+                    let mut id = syn::ext::IdentExt::unraw(id).to_string();
+                    if name == "GUID" {
+                        id[..1].make_ascii_uppercase();
+                    }
+                    writeln!(c,"_Static_assert(offsetof({c_name}, {id}) == {offset} && sizeof((({c_name} *)0)->{id}) == {size}, \"{name}.{id}\");").unwrap();
                 }
             }
             if !types.is_empty() {
@@ -396,4 +459,25 @@ pub(super) fn checks_with_sdk(
         }
     }
     Ok((rust, c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdk_members_follow_aliases_arrays_and_unions_but_not_pointers() {
+        let input: syn::File = parse_quote! {
+            struct Leaf { value: u32 }
+            union Nested { leaf: Leaf, bits: u32 }
+            type Alias = [Nested; 2];
+            struct Remote { other: u32 }
+            struct Root { items: Alias, ptr: *const Remote }
+        };
+        let roots = BTreeSet::from(["Root".to_owned()]);
+        let (_, c) = checks_with_sdk(&input.items, crate::Target::I386, None, &roots).unwrap();
+        assert!(c.contains("offsetof(Leaf, value)"));
+        assert!(c.contains("offsetof(Nested, leaf)"));
+        assert!(!c.contains("Remote"));
+    }
 }

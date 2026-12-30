@@ -87,6 +87,7 @@ fn named_com_slots() {
         "offsetof(ITextStoreACPVtbl, GetSelection) == 32",
         "sizeof(TS_SELECTION_ACP) == 16",
         "sizeof(TF_SELECTION) == 12",
+        "offsetof(TF_SELECTIONSTYLE, fInterimChar) == 4",
         "sizeof(TS_STATUS) == 8",
     ] {
         assert!(pe.contains(check), "missing {check}");
@@ -164,6 +165,11 @@ fn sdk_rejects_wrong_com_offsets() {
             "TF_SELECTION, style) == 4",
             "TF_SELECTION, style) == 8",
             "TF_SELECTION.style",
+        ),
+        (
+            "TF_SELECTIONSTYLE, fInterimChar) == 4",
+            "TF_SELECTIONSTYLE, fInterimChar) == 0",
+            "TF_SELECTIONSTYLE.fInterimChar",
         ),
     ] {
         assert!(pe.contains(field));
