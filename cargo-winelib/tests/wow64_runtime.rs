@@ -47,6 +47,8 @@ fn run(laa: bool) {
         .env("CARGO_TARGET_DIR", &target);
         if laa {
             cmd.args(["--release", "--large-address-aware"]);
+        } else {
+            cmd.arg("--no-large-address-aware");
         }
         cmd
     };
@@ -126,15 +128,28 @@ winelib-bindgen = {{ path = {:?} }}
         r#"
 fn main() {
     use winelib_bindgen::builder;
+    use std::io::Write;
     winelib_bindgen::wow64_app()
-        .bindings("win", builder().filter("GetCurrentThreadId"))
+        .bindings("win", builder().filters(["GetCurrentThreadId", "OpenThread", "WaitForSingleObject", "CloseHandle", "lstrlenA", "CreateThread", "GetLastError", "SetLastError", "CallWindowProcW"]))
         .bindings("math", builder().filter("MulDiv")).write();
+    // Only this fixture has a substitute worker entry and stack-release hook.
+    let header = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("winelib/bridge.h");
+    std::fs::OpenOptions::new().append(true).open(header).unwrap()
+        .write_all(include_bytes!("early.h")).unwrap();
+    println!("cargo::rustc-link-arg=-Wl,--wrap=munmap");
 }"#,
+    )
+    .unwrap();
+    fs::write(dir.join("early.h"), include_str!("wow64/early.h")).unwrap();
+    fs::write(
+        dir.join("src/lifecycle.rs"),
+        include_str!("wow64/lifecycle.rs"),
     )
     .unwrap();
     fs::write(
         dir.join("src/lib.rs"),
         r#"
+mod lifecycle;
 #[derive(Debug, PartialEq)]
 enum AppError {
     Library(winelib::Error),
@@ -145,30 +160,21 @@ impl From<winelib::Error> for AppError {
     fn from(error: winelib::Error) -> Self { Self::Library(error) }
 }
 
-fn checked(wine: &winelib::Wow64, bytes: u32, value: i32) -> Result<i32, AppError> {
-    wine.try_with_arena(bytes, |arena| {
-        let input = arena.alloc(value)?;
-        if *input < 0 { return Err(AppError::Negative(*input)); }
-        Ok(*input)
-    })
+fn checked(value: i32) -> Result<i32, AppError> {
+    let input = win::mem::new(value)?;
+    if *input < 0 { return Err(AppError::Negative(*input)); }
+    Ok(*input)
 }
 
-#[winelib::main(wow64)]
-fn main(wine: &winelib::Wow64) -> i32 {
-    use winelib::Error::{ArenaExhausted, InvalidLayout};
-    assert_eq!(checked(wine, 0, 1), Err(AppError::Library(InvalidLayout)));
-    assert_eq!(checked(wine, 1, 1), Err(AppError::Library(ArenaExhausted)));
-    assert_eq!(checked(wine, 4096, -7), Err(AppError::Negative(-7)));
-    assert_eq!(checked(wine, 4096, 9), Ok(9));
-    wine.with_arena(4096, |_| Ok(())).unwrap();
-    // The closure need not convert library errors, and setup must not call it.
-    let skipped = wine.with_arena_outcome(0, |_| -> Result<(), i32> { panic!("unexpected visit") });
-    assert_eq!(skipped.unwrap_err(), InvalidLayout);
-    let out: winelib::ArenaOutcome<(), i32> = wine.with_arena_outcome(4096, |_| Err(-7)).unwrap();
-    assert_eq!((out.result, out.cleanup), (Err(-7), Ok(())));
-    let tid = unsafe { win::bind(wine).GetCurrentThreadId().unwrap().value };
-    assert_eq!(tid, wine.current_thread_id());
-    let code = unsafe { math::bind(wine).MulDiv(74, 1, 2).unwrap().value };
+#[winelib::main]
+fn main() -> i32 {
+    assert!(matches!(win::mem::wstr("a\0b"),Err(winelib::Error::InteriorNul)));
+    assert_eq!(checked(-7), Err(AppError::Negative(-7)));
+    assert_eq!(checked(9), Ok(9));
+    let tid = unsafe { win::GetCurrentThreadId() };
+    assert_eq!(tid, winelib::startup_thread_id());
+    lifecycle::check();
+    let code = unsafe { math::MulDiv(74, 1, 2) };
     println!("returning code {code}");
     code
 }"#,
@@ -177,7 +183,7 @@ fn main(wine: &winelib::Wow64) -> i32 {
     let result = Command::new(env!("CARGO_BIN_EXE_cargo-winelib"))
         .current_dir(&dir)
         .env("CARGO_TARGET_DIR", dir.join("target"))
-        .args(["run", "--target", "wow64"])
+        .args(["run", "--release", "--target", "wow64"])
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&result.stdout);
@@ -186,6 +192,132 @@ fn main(wine: &winelib::Wow64) -> i32 {
         "{}\n{stdout}\n{}",
         result.status,
         String::from_utf8_lossy(&result.stderr)
+    );
+    let app = dir.join("target/winelib/wow64/release/exit_check/app");
+    assert!(Command::new("i686-w64-mingw32-gcc")
+        .args(["-O2", "-Wall", "-Werror", "-Wl,--large-address-aware"])
+        .arg(root.join("cargo-winelib/tests/wow64/late.c"))
+        .arg("-o")
+        .arg(app.join("i386-windows/late.exe"))
+        .status()
+        .unwrap()
+        .success());
+    let wine_root = env::var_os("WINELIB_WINE_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            env::split_paths(&env::var_os("PATH").unwrap())
+                .map(|p| p.join("winebuild"))
+                .find(|p| p.is_file())
+                .unwrap()
+                .canonicalize()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_owned()
+        });
+    // Each case has a private read-only marker and a fresh prefix. Do not
+    // share a mutable switch between concurrently running processes.
+    let run = |case: &str, exe: &str, trace: bool| {
+        let staged = dir.join(case);
+        fs::create_dir(&staged).unwrap();
+        for name in ["i386-windows", "x86_64-unix"] {
+            fs::create_dir(staged.join(name)).unwrap();
+            for file in fs::read_dir(app.join(name)).unwrap() {
+                let file = file.unwrap();
+                fs::copy(file.path(), staged.join(name).join(file.file_name())).unwrap();
+            }
+        }
+        match case {
+            "late" => (),
+            "early" | "cleanup" => fs::write(staged.join(case), b"").unwrap(),
+            _ => fs::write(staged.join("negative"), case).unwrap(),
+        }
+        let mut runner = include_str!("../src/isolated-run.sh").to_owned();
+        if trace {
+            // Only trace the application, not prefix creation.
+            runner = runner.replace(
+                "WINEDLLPATH=/app timeout",
+                "WINEDEBUG=+virtual WINEDLLPATH=/app timeout",
+            );
+        }
+        Command::new("bash")
+            .args(["-c", &runner, "lifecycle"])
+            .arg(staged)
+            .args([exe, "wow64"])
+            .arg(&wine_root)
+            .output()
+            .unwrap()
+    };
+    let reject = |case: &str, expected: &str| {
+        let failed = run(case, "i386-windows/exit_check.exe", false);
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            !failed.status.success()
+                && stderr.contains(expected)
+                && stderr.matches("oversized result body entered").count()
+                    == usize::from(case == "oversized")
+                && !stderr.contains("invalid callback entered")
+                && !stderr.contains("invalid call continued"),
+            "{case}: {}\n{stderr}",
+            failed.status
+        );
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| reject("foreign", "lstrlenA"));
+        reject("linux", "winelib:");
+    });
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            reject(
+                "oversized",
+                "oversized callback result: 2147483648 does not fit i32",
+            )
+        });
+        reject("wide-argument", "exceeds u32");
+    });
+    std::thread::scope(|s| {
+        for (case, marker, diagnostic) in [
+            (
+                "early",
+                "failed start returned ownership to creator",
+                "fixture: thread exited before worker entry",
+            ),
+            (
+                "cleanup",
+                "joined after uncertain stack release",
+                "failed to release application stack",
+            ),
+        ] {
+            let run = &run;
+            s.spawn(move || {
+                let out = run(case, "i386-windows/exit_check.exe", false);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    out.status.code() == Some(37)
+                        && stdout.matches(marker).count() == 1
+                        && stderr.matches(diagnostic).count() == 1,
+                    "{case}: {}\n{stdout}\n{stderr}",
+                    out.status
+                );
+            });
+        }
+    });
+    let late = std::thread::scope(|s| {
+        s.spawn(|| reject("unattached", "WoW64 callback failed"));
+        run("late", "i386-windows/late.exe", true)
+    });
+    assert!(String::from_utf8_lossy(&late.stderr).contains("trace:virtual:"));
+    let stdout = String::from_utf8_lossy(&late.stdout);
+    assert!(
+        late.status.success()
+            && stdout.contains("late growth and release passed")
+            && stdout.matches("returning code").count() == 1,
+        "{}\n{stdout}\n{}",
+        late.status,
+        String::from_utf8_lossy(&late.stderr)
     );
     fs::remove_dir_all(dir).unwrap();
 }
@@ -196,12 +328,15 @@ fn reject_missing_or_stale_generated_protocol() {
     let dir = env::temp_dir().join(format!("winelib-protocol-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let bridge = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/wow64/bridge.c");
+    fs::write(dir.join("callbacks.h"), "#define WINELIB_CALLBACKS 0u\n").unwrap();
+    let reply = include_str!("../../winelib-bindgen/src/reply.h.in");
     for version in [
         "",
         "#define WINELIB_BRIDGE_VERSION 1u",
         "#define WINELIB_BRIDGE_VERSION 2u",
+        "#define WINELIB_BRIDGE_VERSION 3u",
     ] {
-        fs::write(dir.join("bridge.h"), format!("{version}\n#define WINELIB_TAG 1u\n#define WINELIB_COUNT 1u\n#define WINELIB_DISPATCHERS 1u\n")).unwrap();
+        fs::write(dir.join("bridge.h"), format!("NTSYSAPI LONG NTAPI NtCallbackReturn(void*,ULONG,LONG);\n{reply}\n#define WINELIB_LAA 1\n{version}\n#define WINELIB_TAG 1u\n#define WINELIB_COUNT 1u\n#define WINELIB_DISPATCHERS 1u\n")).unwrap();
         let out = Command::new("i686-w64-mingw32-gcc")
             .args(["-std=c11", "-fsyntax-only", "-I"])
             .arg(&dir)
@@ -209,7 +344,7 @@ fn reject_missing_or_stale_generated_protocol() {
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
-        if version.ends_with("2u") {
+        if version.ends_with("3u") {
             assert!(out.status.success(), "{stderr}");
         } else {
             assert!(
