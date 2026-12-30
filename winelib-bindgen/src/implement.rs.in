@@ -1,0 +1,166 @@
+// Shared by all generated reverse tables in this binding module. Only the
+// target-sized vtable pointer is public to COM. All other fields are Rust-only.
+use std::{any::Any, cell::Cell, rc::Rc, thread::ThreadId};
+
+const E_INVALIDARG: i32 = 0x80070057u32 as i32;
+const E_NOINTERFACE: i32 = 0x80004002u32 as i32;
+
+#[repr(C)]
+struct Header {
+    vt: Slot,
+    thread: ThreadId,
+    identity: Cell<*mut Identity>,
+}
+#[repr(C)]
+struct Face<I: ?Sized> {
+    header: Header,
+    target: Rc<I>,
+}
+struct Entry {
+    iids: &'static [u128],
+    ptr: *const Header,
+    _table: Rc<dyn Any>,
+    _face: Rc<dyn Any>,
+}
+struct Identity {
+    refs: Cell<u32>,
+    entries: Vec<Entry>,
+}
+
+fn guid_bits(g: &GUID) -> u128 {
+    (u128::from(g.data1) << 96) | (u128::from(g.data2) << 80)
+        | (u128::from(g.data3) << 64) | u128::from(u64::from_be_bytes(g.data4))
+}
+unsafe fn identity(this: *mut c_void) -> *mut Identity {
+    // Check an immutable field before accessing any STA-only state.
+    let p = this.cast::<Header>();
+    if unsafe { (*p).thread } != std::thread::current().id() {
+        ::winelib::fatal(format_args!("COM callback on a different apartment thread"));
+    }
+    unsafe { (*p).identity.get() }
+}
+unsafe fn target<I: ?Sized>(this: *mut c_void) -> Rc<I> {
+    // Hold the implementation, not a borrow into its interface table, across
+    // a nested call which may release the last externally held reference.
+    unsafe { identity(this); (*this.cast::<Face<I>>()).target.clone() }
+}
+fn retain(id: &Identity) -> u32 {
+    let next = id.refs.get().checked_add(1).expect("COM reference overflow");
+    id.refs.set(next);
+    next
+}
+#[::winelib::callback]
+unsafe fn __com_query(this: *mut c_void, iid: *const GUID, out: *mut Slot) -> i32 {
+    if out.is_null() { return E_POINTER; }
+    unsafe { *out = Slot::default() };
+    if iid.is_null() { return E_POINTER; }
+    let id = unsafe { &*identity(this) };
+    let key = guid_bits(unsafe { &*iid });
+    let entry = if key == guid_bits(&IUnknown::IID) {
+        id.entries.first()
+    } else {
+        id.entries.iter().find(|e| e.iids.contains(&key))
+    };
+    let Some(entry) = entry else { return E_NOINTERFACE; };
+    retain(id);
+    unsafe { *out = ::winelib::abi(entry.ptr.cast_mut().cast::<c_void>()) };
+    0
+}
+#[::winelib::callback]
+unsafe fn __com_retain(this: *mut c_void) -> u32 {
+    retain(unsafe { &*identity(this) })
+}
+#[::winelib::callback]
+unsafe fn __com_release(this: *mut c_void) -> u32 {
+    let p = unsafe { identity(this) };
+    let count = unsafe { (*p).refs.get() }.checked_sub(1).expect("unbalanced COM Release");
+    unsafe { (*p).refs.set(count) };
+    if count == 0 {
+        // The sole owning allocation was handed to COM by Builder::build.
+        unsafe { drop(Box::from_raw(p)) };
+    }
+    count
+}
+fn unknown_table() -> super::IUnknown_Vtbl {
+    ::winelib::abi!(super::IUnknown_Vtbl {
+        QueryInterface: __com_query, AddRef: __com_retain, Release: __com_release
+    })
+}
+
+pub trait Implement: Sized + 'static {
+    #[doc(hidden)]
+    fn register(builder: &mut Builder<Self>) -> Result<()>;
+
+    /// # Safety
+    /// The caller must honor `Builder::build`'s apartment and lifetime contract.
+    unsafe fn into_com(self) -> Result<ComObject<Self>> {
+        unsafe { Builder::new(self)?.build() }
+    }
+}
+#[doc(hidden)]
+pub trait Register<T> {
+    fn install(builder: &mut Builder<T>) -> Result<()>;
+}
+
+/// Assemble a fixed interface set before giving any address to COM.
+pub struct Builder<T> {
+    value: Rc<T>,
+    entries: Vec<Entry>,
+}
+impl<T: Implement> Builder<T> {
+    pub fn new(value: T) -> Result<Self> {
+        ::winelib::thread::require();
+        let mut b = Self { value: Rc::new(value), entries: Vec::new() };
+        T::register(&mut b)?;
+        Ok(b)
+    }
+    pub fn add<I: Register<T>>(&mut self) -> Result<()> { I::install(self) }
+
+    fn attach<I: ?Sized + 'static, V: 'static>(&mut self, target: Rc<I>, table: V, iids: &'static [u128]) -> Result<()> {
+        if self.entries.iter().any(|e| e.iids.iter().any(|id| iids.contains(id))) {
+            return Err(E_INVALIDARG);
+        }
+        let table = Rc::new(mem::new(table).map_err(|_| E_OUTOFMEMORY)?);
+        let header = Header {
+            vt: ::winelib::abi(core::ptr::from_ref(&**table).cast_mut().cast::<c_void>()),
+            thread: std::thread::current().id(),
+            identity: Cell::new(core::ptr::null_mut()),
+        };
+        let face = Rc::new(mem::new(Face { header, target }).map_err(|_| E_OUTOFMEMORY)?);
+        // Derive this from the whole allocation, not a borrow of just the
+        // Header: the interface adapter also reads the following Rc<I>.
+        let ptr = core::ptr::from_ref(&**face).cast::<Header>();
+        self.entries.push(Entry { iids, ptr, _table: table, _face: face });
+        Ok(())
+    }
+
+    /// # Safety
+    /// Use only on the creating STA. Keep the apartment, code and any external
+    /// resources used by the implementation live until the last Release.
+    pub unsafe fn build(self) -> Result<ComObject<T>> {
+        let first = self.entries.first().ok_or(E_INVALIDARG)?.ptr;
+        let owner = unsafe { IUnknown::from_raw(first.cast_mut().cast())? };
+        let p = Box::into_raw(Box::new(Identity { refs: Cell::new(1), entries: self.entries }));
+        for entry in unsafe { &(*p).entries } {
+            unsafe { (*entry.ptr).identity.set(p) };
+        }
+        Ok(ComObject { owner, value: self.value })
+    }
+}
+
+/// The initial reference and typed, shared access to the implementation.
+pub struct ComObject<T> {
+    owner: IUnknown,
+    value: Rc<T>,
+}
+impl<T> ComObject<T> {
+    pub fn as_raw(&self) -> *mut c_void { self.owner.as_raw() }
+    pub fn cast<I: Interface>(&self) -> Result<I> { self.owner.cast() }
+    pub fn reference_count(&self) -> u32 {
+        unsafe { (*identity(self.as_raw())).refs.get() }
+    }
+}
+impl<T> core::ops::Deref for ComObject<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.value }
+}

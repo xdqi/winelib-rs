@@ -31,6 +31,14 @@ pub(super) struct Guest {
 }
 
 pub(super) fn lower(raw: &str, mode: Mode) -> Result<Guest, String> {
+    lower_with_sdk(raw, mode, &BTreeSet::new())
+}
+
+pub(super) fn lower_with_sdk(
+    raw: &str,
+    mode: Mode,
+    records: &BTreeSet<String>,
+) -> Result<Guest, String> {
     let mut file = syn::parse_file(raw).map_err(|e| e.to_string())?;
     let mut names = BTreeSet::new();
     let mut imports = Vec::new();
@@ -86,7 +94,8 @@ pub(super) fn lower(raw: &str, mode: Mode) -> Result<Guest, String> {
         file.items.push(item);
     }
     let types = Types::new(&file.items, mode);
-    let (checks, c_checks) = crate::layout::checks(&file.items, Target::I386, Some(&types))?;
+    let (checks, c_checks) =
+        crate::layout::checks_with_sdk(&file.items, Target::I386, Some(&types), records)?;
     if mode == Mode::App {
         crate::projection::helpers(&mut file.items, Some(&types))?;
     }

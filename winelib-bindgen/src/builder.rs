@@ -23,6 +23,10 @@ pub fn builder() -> Bindgen {
 #[derive(Clone, Default)]
 pub struct Bindgen {
     filters: BTreeSet<String>,
+    interfaces: Vec<crate::com::Interface>,
+    com_outputs: Option<Vec<(String, String)>>,
+    implementations: Vec<String>,
+    typed: Vec<crate::com::MethodSelection>,
     target: Option<Target>,
     output: Option<PathBuf>,
     guest32: bool,
@@ -33,6 +37,65 @@ pub struct Bindgen {
 }
 
 impl Bindgen {
+    /// Experimental: select named COM methods (including inherited IUnknown slots)
+    /// and optionally emit the full reverse vtable for a Rust sink. The SDK header
+    /// must provide C vtable declarations for WoW64. Select native or paired bindings with
+    /// `CoCreateInstance` for the IUnknown ABI. The generated methods do not own
+    /// the interface pointer, manage references or marshal across apartments.
+    pub fn com_interface(
+        &mut self,
+        header: &str,
+        name: &str,
+        methods: &[&str],
+        sink: bool,
+    ) -> &mut Self {
+        self.interfaces.push(crate::com::Interface {
+            header: header.into(),
+            name: name.into(),
+            methods: methods.iter().map(|s| s.to_string()).collect(),
+            sink,
+        });
+        self
+    }
+
+    /// Generate apartment-bound `com` owners for the selected interfaces. Select
+    /// IUnknown's three methods and CoCreateInstance explicitly. The listed
+    /// methods must be selected HRESULT methods taking exactly one `[out] UINT*`.
+    /// The caller declares direction and S_OK-only semantics; we check the ABI.
+    /// Other methods remain available as raw functions. Pass `&[]` for owners only.
+    pub fn com_projection(&mut self, out_u32: &[(&str, &str)]) -> &mut Self {
+        self.com_outputs.get_or_insert_with(Vec::new).extend(
+            out_u32
+                .iter()
+                .map(|&(name, method)| (name.into(), method.into())),
+        );
+        self
+    }
+
+    /// Opt into typed calls and/or trait methods. Inputs and interface types
+    /// come from WinMD; the caller declares output direction and S_OK ownership.
+    /// Select each slot with `com_interface` or `com_implement` first.
+    pub fn com_typed(
+        &mut self,
+        interface: &str,
+        methods: &[(&str, crate::ComReturn)],
+    ) -> &mut Self {
+        self.typed.extend(
+            methods
+                .iter()
+                .map(|&(m, result)| (interface.into(), m.into(), result)),
+        );
+        self
+    }
+
+    /// Generate `*_Impl` traits and callback tables for the named reverse
+    /// interfaces. Requires `com_projection` and a complete sink selection.
+    pub fn com_implement(&mut self, names: &[&str]) -> &mut Self {
+        self.implementations
+            .extend(names.iter().map(|s| s.to_string()));
+        self
+    }
+
     /// Encode a shared Rust Windows ABI module as WinMD. A `no_std` build
     /// dependency can expose the very file it compiles as `include_str!(...)`.
     /// Use `dynamic_library_name` for native or `wow64_app` calls, or `guest32`
@@ -139,6 +202,16 @@ impl Bindgen {
         if (self.guest32 || app.is_some()) && target != Target::X86_64 {
             return Err("Win32 guest bindings require a Linux x86-64 consumer".into());
         }
+        if (!self.implementations.is_empty() || !self.typed.is_empty())
+            && self.com_outputs.is_none()
+        {
+            return Err("com_implement and com_typed require com_projection".into());
+        }
+        if (!self.interfaces.is_empty() || self.com_outputs.is_some())
+            && (self.guest32 || self.standalone || self.abi.is_some())
+        {
+            return Err("COM needs application system bindings".into());
+        }
         if let Some(source) = &self.abi {
             if self.guest32
                 && (self.dynamic.is_some() || !self.optional.is_empty() || !self.filters.is_empty())
@@ -216,26 +289,42 @@ impl Bindgen {
                 return Err(format!("expected a Win32 name, got {name:?}").into());
             }
         }
-        let (_, raw) = windows_bindgen::builder()
+        let (_, mut raw) = windows_bindgen::builder()
             .sys()
             .filters(&self.filters)
             .output(output.with_extension("raw.rs"))
             .write_diff();
+        let com = crate::com::extend(
+            &mut raw,
+            &self.filters,
+            &self.interfaces,
+            self.com_outputs.as_deref(),
+            (&self.implementations, &self.typed),
+            &output,
+            app.is_some(),
+        )?;
         if self.guest32 || app.is_some() {
             let mode = if self.guest32 {
                 guest::Mode::Layout
             } else {
                 guest::Mode::App
             };
-            let mut guest = guest::lower(&raw, mode)?;
+            let mut guest = guest::lower_with_sdk(&raw, mode, &com.records)?;
+            guest.c_checks.insert_str(0, &com.checks);
             for name in &self.filters {
                 if !guest.names.contains(short_name(name)) {
                     return Err(format!("missing {name} for Win32 x86 guest").into());
                 }
             }
             if let Some(app) = app {
-                let requested = self.filters.iter().map(|s| short_name(s)).collect();
-                let pe = calls::generate(&mut guest, &requested, app.slot)?;
+                let requested = self
+                    .filters
+                    .iter()
+                    .map(|s| short_name(s))
+                    .chain(com.calls.keys().map(String::as_str))
+                    .collect();
+                let pe = calls::generate(&mut guest, &requested, app.slot, &com)?;
+                guest.code.push_str(&com.surface);
                 return write_pair(&output, guest.code, pe, app);
             }
             guest::add_pointer(&mut guest.code, false);
@@ -243,6 +332,7 @@ impl Bindgen {
             return Ok(write_changed(&output, &guest.code)?);
         }
         let mut result = crate::lower_native(&raw, target, selection.is_some())?;
+        result.code.push_str(&com.surface);
         native_prelude(&mut result.code, selection);
         for name in &self.filters {
             let short = short_name(name);

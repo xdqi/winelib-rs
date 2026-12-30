@@ -4,12 +4,14 @@ pub mod selection;
 pub use selection::configure;
 mod builder;
 mod calls;
+mod com;
 mod guest;
 mod layout;
 mod projection;
 mod rust_abi;
 mod target;
 pub use builder::{builder, wow64_app, Bindgen, Wow64App};
+pub use com::ComReturn;
 pub use target::Target;
 
 use std::collections::BTreeSet;

@@ -1,0 +1,524 @@
+//! Experimental native and WoW64 COM projection. Bind only named SDK methods, not guest code addresses.
+mod reverse;
+mod typed;
+pub use typed::ComReturn;
+pub(super) type MethodSelection = (String, String, ComReturn);
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+    path::Path,
+};
+use syn::{parse_quote, Fields, Item, ItemStruct, ReturnType, Type};
+
+#[derive(Clone)]
+pub(crate) struct Interface {
+    pub header: String,
+    pub name: String,
+    pub methods: Vec<String>,
+    pub sink: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Projection {
+    pub calls: BTreeMap<String, (String, String)>,
+    pub checks: String,
+    pub surface: String,
+    scalar_outputs: BTreeSet<(String, String)>,
+    pub records: BTreeSet<String>,
+    handles: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct Metadata {
+    tables: BTreeMap<String, ItemStruct>,
+    methods: BTreeMap<(String, String), syn::Signature>,
+    iids: BTreeMap<String, u128>,
+    aliases: BTreeMap<String, Type>,
+    records: BTreeSet<String>,
+}
+
+fn base(table: &ItemStruct) -> Result<Option<String>, String> {
+    if table.ident == "IUnknown_Vtbl" {
+        return Ok(None);
+    }
+    let prefix = table.fields.iter().next().ok_or("empty COM interface")?;
+    if !prefix.attrs.is_empty() || prefix.ident.as_ref().is_none_or(|id| id != "base__") {
+        return Err(format!("invalid COM prefix in {}", table.ident));
+    }
+    if prefix.ty == parse_quote!(windows_core::IUnknown_Vtbl) {
+        return Ok(None);
+    }
+    let Type::Path(p) = &prefix.ty else {
+        return Err("invalid COM base".into());
+    };
+    let id = p
+        .path
+        .get_ident()
+        .ok_or("unsupported COM base")?
+        .to_string();
+    Ok(Some(
+        id.strip_suffix("_Vtbl").ok_or("not a COM vtable")?.into(),
+    ))
+}
+
+impl Metadata {
+    // WinMD emits private usize placeholders for methods on a dependency-only
+    // base interface. Explicitly request the complete ancestry before lowering.
+    fn load(mut names: BTreeSet<String>, out: &Path) -> Result<Self, String> {
+        names.remove("IUnknown");
+        if names.is_empty() {
+            return Ok(Self::default());
+        }
+        loop {
+            let (_, source) = windows_bindgen::builder()
+                .filters(&names)
+                .output(out.with_extension("com.raw.rs"))
+                .write_diff();
+            let mut md = Self::default();
+            for item in syn::parse_file(&source).map_err(|e| e.to_string())?.items {
+                match item {
+                    Item::Macro(m)
+                        if m.mac.path == parse_quote!(windows_core::imp::define_interface) =>
+                    {
+                        let args = m.mac.parse_body_with(
+                            syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+                        ).map_err(|e| e.to_string())?;
+                        if let [syn::Expr::Path(name), syn::Expr::Path(vt), syn::Expr::Lit(iid)] =
+                            args.iter().collect::<Vec<_>>()[..]
+                        {
+                            let name = name
+                                .path
+                                .get_ident()
+                                .ok_or("invalid COM interface")?
+                                .to_string();
+                            let syn::Lit::Int(id) = &iid.lit else {
+                                return Err("invalid interface IID".into());
+                            };
+                            if !vt.path.is_ident(format!("{name}_Vtbl").as_str())
+                                || md
+                                    .iids
+                                    .insert(name, id.base10_parse().map_err(|e| e.to_string())?)
+                                    .is_some()
+                            {
+                                return Err("inconsistent COM identity".into());
+                            }
+                        }
+                    }
+                    Item::Impl(i) if i.trait_.is_none() => {
+                        let Type::Path(path) = &*i.self_ty else {
+                            continue;
+                        };
+                        let Some(id) = path.path.get_ident() else {
+                            continue;
+                        };
+                        for item in i.items {
+                            if let syn::ImplItem::Fn(f) = item {
+                                md.methods
+                                    .insert((id.to_string(), f.sig.ident.to_string()), f.sig);
+                            }
+                        }
+                    }
+                    Item::Struct(s) if s.ident.to_string().ends_with("_Vtbl") => {
+                        md.tables.insert(s.ident.to_string(), s);
+                    }
+                    Item::Struct(s) => {
+                        md.records.insert(s.ident.to_string());
+                    }
+                    Item::Union(u) => {
+                        md.records.insert(u.ident.to_string());
+                    }
+                    Item::Type(t) => {
+                        md.aliases.insert(t.ident.to_string(), *t.ty);
+                    }
+                    _ => (),
+                }
+            }
+            let mut missing = BTreeSet::new();
+            for name in &names {
+                if let Some(parent) = base(md.table(name)?)? {
+                    if !names.contains(&parent) {
+                        missing.insert(parent);
+                    }
+                }
+            }
+            if missing.is_empty() {
+                return Ok(md);
+            }
+            names.extend(missing);
+        }
+    }
+
+    fn table(&self, name: &str) -> Result<&ItemStruct, String> {
+        self.tables
+            .get(&format!("{name}_Vtbl"))
+            .ok_or_else(|| format!("missing vtable for {name}"))
+    }
+
+    // MinGW's C declarations flatten inherited methods. Preserve the existing
+    // IUnknown prefix in Rust and place the other methods in the same order.
+    fn flattened(&self, name: &str) -> Result<ItemStruct, String> {
+        let mut table = self.table(name)?.clone();
+        let mut parent = base(&table)?;
+        let mut seen = BTreeSet::new();
+        while let Some(id) = parent {
+            if !seen.insert(id.clone()) {
+                return Err("cyclic COM inheritance".into());
+            }
+            let ancestor = self.table(&id)?;
+            let Fields::Named(fields) = &mut table.fields else {
+                return Err("unnamed vtable".into());
+            };
+            fields.named = ancestor
+                .fields
+                .iter()
+                .chain(fields.named.iter().skip(1))
+                .cloned()
+                .collect();
+            parent = base(ancestor)?;
+        }
+        Ok(table)
+    }
+
+    fn normalize(
+        &self,
+        ty: &mut Type,
+        projection: &mut Projection,
+        depth: usize,
+        indirect: bool,
+    ) -> Result<(), String> {
+        if depth > 32 {
+            return Err("recursive COM type".into());
+        }
+        match ty {
+            Type::Ptr(p) => self.normalize(&mut p.elem, projection, depth + 1, true),
+            Type::Path(_)
+                if *ty == parse_quote!(windows_core::GUID) || *ty == parse_quote!(GUID) =>
+            {
+                if !indirect {
+                    return Err("by-value COM GUID".into());
+                }
+                *ty = parse_quote!(GUID);
+                Ok(())
+            }
+            Type::Path(_)
+                if *ty == parse_quote!(windows_core::HRESULT)
+                    || *ty == parse_quote!(HRESULT)
+                    || *ty == parse_quote!(windows_core::BOOL) =>
+            {
+                *ty = parse_quote!(i32);
+                Ok(())
+            }
+            Type::Path(_) if indirect && *ty == parse_quote!(core::ffi::c_void) => Ok(()),
+            Type::Path(p) if p.path.get_ident().is_some() => {
+                let id = p.path.get_ident().unwrap().to_string();
+                if matches!(
+                    id.as_str(),
+                    "u32" | "i32" | "u16" | "u8" | "usize" | "isize"
+                ) {
+                    return Ok(());
+                }
+                // Ask sys for the complete PE record graph, not the ergonomic
+                // windows_core fields (which can own host COM pointers).
+                if indirect && self.records.contains(&id) {
+                    projection.records.insert(id);
+                    return Ok(());
+                }
+                if crate::projection::opaque(&id) && self.aliases.contains_key(&id) {
+                    projection.handles.insert(id);
+                    return Ok(());
+                }
+                *ty = self
+                    .aliases
+                    .get(&id)
+                    .ok_or_else(|| format!("unsupported COM type {id}"))?
+                    .clone();
+                self.normalize(ty, projection, depth + 1, indirect)
+            }
+            _ => Err("unsupported COM argument".into()),
+        }
+    }
+}
+
+pub(crate) fn extend(
+    raw: &mut String,
+    filters: &BTreeSet<String>,
+    selections: &[Interface],
+    outputs: Option<&[(String, String)]>,
+    options: (&[String], &[MethodSelection]),
+    out: &Path,
+    paired: bool,
+) -> Result<Projection, String> {
+    let (implementations, typed) = options;
+    let mut projection = Projection::default();
+    if selections.is_empty() && outputs.is_none() {
+        return Ok(projection);
+    }
+    let mut names = BTreeSet::new();
+    let mut headers = BTreeSet::new();
+    for i in selections {
+        if !crate::valid_name(&i.name)
+            || !names.insert(i.name.clone())
+            || !i.header.strip_suffix(".h").is_some_and(crate::valid_name)
+        {
+            return Err("invalid COM selection".into());
+        }
+        if headers.insert(&i.header) {
+            writeln!(projection.checks, "#include <{}>", i.header).unwrap();
+        }
+    }
+    let mut plans = typed::Methods::new(typed, outputs.unwrap_or_default())?;
+    let mut md = Metadata::load(names, out)?;
+    let mut native = syn::File {
+        shebang: None,
+        attrs: vec![],
+        items: vec![],
+    };
+    let system = syn::parse_file(raw).map_err(|e| e.to_string())?;
+    for item in system.items {
+        if let Item::Struct(s) = item {
+            if s.ident == "IUnknown_Vtbl" {
+                md.tables.insert(s.ident.to_string(), s);
+            }
+        }
+    }
+    if !md.tables.contains_key("IUnknown_Vtbl") {
+        return Err("select CoCreateInstance for the IUnknown ABI".into());
+    }
+    let mut extra = syn::File {
+        shebang: None,
+        attrs: vec![],
+        items: vec![],
+    };
+    let mut reverse = BTreeSet::new();
+    for i in selections {
+        let name = &i.name;
+        let mut vt = md.flattened(name)?;
+        let mut wanted: BTreeSet<_> = i.methods.iter().cloned().collect();
+        if wanted.len() != i.methods.len() {
+            return Err(format!("duplicate COM method on {name}"));
+        }
+        // The SDK exposes IUnknown methods by name even on a derived table.
+        // Traverse the actual sys prefix, but retain base__ in Rust storage.
+        let mut prefix = md.table("IUnknown")?.fields.clone();
+        let prefix_len = prefix.len();
+        let mut fields = vt.fields.iter_mut();
+        if name != "IUnknown" {
+            fields.next().ok_or("empty COM interface")?.ty = parse_quote!(IUnknown_Vtbl);
+        }
+        let inherited = prefix.iter_mut().filter(|_| name != "IUnknown");
+        let mut size = 0;
+        for field in inherited.chain(fields) {
+            let id = field
+                .ident
+                .as_ref()
+                .ok_or("unnamed COM method")?
+                .to_string();
+            let selected = wanted.remove(&id);
+            let offset = size;
+            size += 4;
+            if !field.attrs.is_empty() || !crate::valid_name(&id) {
+                return Err(format!("unsupported COM slot {name}.{id}"));
+            }
+            if !i.sink && !selected {
+                // Keep the native layout, not a callable unselected method.
+                if !paired {
+                    field.ty = parse_quote!(usize);
+                    field.vis = syn::Visibility::Inherited;
+                }
+                continue;
+            }
+            let Type::BareFn(f) = &mut field.ty else {
+                return Err(format!("unavailable COM signature {name}.{id}"));
+            };
+            if f.inputs.is_empty()
+                || f.inputs[0].ty != parse_quote!(*mut core::ffi::c_void)
+                || f.variadic.is_some()
+                || f.abi
+                    .as_ref()
+                    .and_then(|a| a.name.as_ref())
+                    .map(|a| a.value())
+                    .as_deref()
+                    != Some("system")
+            {
+                return Err("unexpected COM calling convention".into());
+            }
+            let mut args = Vec::<syn::FnArg>::new();
+            for (k, arg) in f.inputs.iter_mut().enumerate() {
+                md.normalize(&mut arg.ty, &mut projection, 0, false)?;
+                let ty = &arg.ty;
+                let ident = syn::Ident::new(&format!("arg{k}"), vt.ident.span());
+                args.push(parse_quote!(#ident: #ty));
+            }
+            let ReturnType::Type(_, ret) = &mut f.output else {
+                return Err("unsupported COM return type".into());
+            };
+            let hresult =
+                **ret == parse_quote!(windows_core::HRESULT) || **ret == parse_quote!(HRESULT);
+            md.normalize(ret, &mut projection, 0, false)?;
+            let ret = ret.clone();
+            if let Some(kind) = plans.requested(name, &id) {
+                if !hresult || (!selected && !implementations.contains(name)) {
+                    return Err(format!("typed COM method not available: {name}.{id}"));
+                }
+                let method = typed::Method::parse(&md, selections, name, &id, f, kind)?;
+                plans.insert(name, &id, method, selected);
+            }
+            writeln!(
+                projection.checks,
+                "_Static_assert(offsetof({name}Vtbl, {id}) == {offset}, \"{name}.{id} slot\");"
+            )
+            .unwrap();
+            if selected {
+                let ident = syn::Ident::new(&format!("{name}_{id}"), vt.ident.span());
+                if hresult && f.inputs.len() == 2 && f.inputs[1].ty == parse_quote!(*mut u32) {
+                    projection.scalar_outputs.insert((name.clone(), id.clone()));
+                }
+                let slot = field.ident.as_ref().unwrap();
+                let table = &vt.ident;
+                if projection
+                    .calls
+                    .insert(ident.to_string(), (name.clone(), id))
+                    .is_some()
+                {
+                    return Err("duplicate COM method".into());
+                }
+                if paired {
+                    // Logical import replaced by a named SDK call before linking.
+                    extra.items.push(parse_quote!(windows_link::link!("winelib_com.dll" "system" fn #ident(#(#args),*) -> #ret);));
+                } else {
+                    let params =
+                        (0..args.len()).map(|k| syn::Ident::new(&format!("arg{k}"), ident.span()));
+                    let member: syn::Expr = if name != "IUnknown" && offset / 4 < prefix_len {
+                        parse_quote!((*vt).base__.#slot)
+                    } else {
+                        parse_quote!((*vt).#slot)
+                    };
+                    native.items.push(parse_quote! {
+                        /// # Safety
+                        /// Pass a live interface and uphold the method's Windows contract.
+                        #[allow(non_snake_case, clippy::too_many_arguments)]
+                        pub unsafe fn #ident(#(#args),*) -> #ret {
+                            ::winelib::thread::require();
+                            unsafe {
+                                let vt = *arg0.cast::<*const #table>();
+                                (#member)(#(#params),*)
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        if !wanted.is_empty() {
+            return Err(format!("unknown methods on {name}: {wanted:?}"));
+        }
+        if i.sink || (!paired && name != "IUnknown") {
+            if name == "IUnknown" {
+                return Err("IUnknown already has a vtable".into());
+            }
+            writeln!(
+                projection.checks,
+                "_Static_assert(sizeof({name}Vtbl) == {size}, \"{name} size\");"
+            )
+            .unwrap();
+            vt.attrs = vec![parse_quote!(#[repr(C)])];
+            reverse.insert(vt.ident.to_string());
+            extra.items.push(Item::Struct(vt));
+        }
+    }
+    projection.surface = prettyplease::unparse(&native);
+    if !projection.records.is_empty() || !projection.handles.is_empty() {
+        let mut all = filters.clone();
+        all.extend(
+            projection
+                .records
+                .iter()
+                .chain(&projection.handles)
+                .cloned(),
+        );
+        *raw = windows_bindgen::builder()
+            .sys()
+            .filters(all)
+            .output(out.with_extension("raw.rs"))
+            .write_diff()
+            .1;
+    }
+    // A sys record may also bring in a signature-less copy of a sink.
+    let mut file = syn::parse_file(raw).map_err(|e| e.to_string())?;
+    file.items
+        .retain(|item| !matches!(item, Item::Struct(s) if reverse.contains(&s.ident.to_string())));
+    file.items.extend(extra.items);
+    if let Some(outputs) = outputs {
+        let mut reverse = plans.forward(filters, paired)?;
+        reverse.push_str(&reverse::generate(
+            &md,
+            implementations,
+            selections,
+            &file.items,
+            paired,
+            &plans,
+        )?);
+        projection.owners(&md, selections, outputs, paired, &reverse)?;
+    }
+    *raw = prettyplease::unparse(&file);
+    Ok(projection)
+}
+
+impl Projection {
+    fn owners(
+        &mut self,
+        md: &Metadata,
+        selections: &[Interface],
+        outputs: &[(String, String)],
+        paired: bool,
+        reverse: &str,
+    ) -> Result<(), String> {
+        for method in [
+            "IUnknown_QueryInterface",
+            "IUnknown_AddRef",
+            "IUnknown_Release",
+        ] {
+            if !self.calls.contains_key(method) {
+                return Err(format!("COM projection requires {method}"));
+            }
+        }
+        let mut module = String::from("\n#[allow(non_snake_case, dead_code)] pub mod com {\n");
+        module.push_str(include_str!("com.rs.in"));
+        module.push_str(if paired {
+            "type Slot = ::winelib::Ptr32<c_void>; fn unpack(p: Slot) -> *mut c_void { p.as_ptr() }\n"
+        } else {
+            "type Slot = *mut c_void; fn unpack(p: Slot) -> *mut c_void { p }\n"
+        });
+        for i in selections {
+            let name = &i.name;
+            // The non-sys projection treats IUnknown as a windows_core intrinsic.
+            let iid = if name == "IUnknown" {
+                0x00000000_0000_0000_c000_000000000046u128
+            } else {
+                *md.iids
+                    .get(name)
+                    .ok_or_else(|| format!("missing IID for {name}"))?
+            };
+            let data1 = (iid >> 96) as u32;
+            let data2 = (iid >> 80) as u16;
+            let data3 = (iid >> 64) as u16;
+            let data4 = (iid as u64).to_be_bytes();
+            writeln!(module,"interface!({name}, GUID {{data1:{data1}, data2:{data2}, data3:{data3}, data4:{data4:?}}});").unwrap();
+        }
+        for key @ (interface, method) in outputs {
+            if !self.scalar_outputs.remove(key) {
+                return Err(format!(
+                    "expected unique selected HRESULT(u32*) method: {interface}.{method}"
+                ));
+            }
+            writeln!(
+                module,
+                "out_u32!({interface}, {method}, {interface}_{method});"
+            )
+            .unwrap();
+        }
+        module.push_str(reverse);
+        module.push_str("}\n");
+        self.surface.push_str(&module);
+        Ok(())
+    }
+}

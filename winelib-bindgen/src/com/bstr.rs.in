@@ -1,0 +1,35 @@
+/// An owned Automation string, not a NUL-terminated LPWSTR or an ABI slot.
+/// Null and allocated empty strings both have zero UTF-16 code units.
+pub struct BSTR(*mut c_void);
+impl BSTR {
+    /// # Safety
+    /// Adopt one live SysFreeString-compatible allocation or null, on the
+    /// current Wine thread. The entire counted UTF-16 payload must be
+    /// initialized and readable, and must not be mutated during a shared
+    /// borrow. Keep the runtime alive through destruction.
+    pub unsafe fn from_raw(raw: *mut c_void) -> Self { Self(raw) }
+
+    /// Transfer ownership to an Automation caller.
+    pub fn into_raw(self) -> *mut c_void {
+        core::mem::ManuallyDrop::new(self).0
+    }
+    pub fn len(&self) -> usize {
+        if self.0.is_null() { 0 } else { unsafe { super::SysStringLen(self.0.cast()) as usize } }
+    }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn as_wide(&self) -> &[u16] {
+        let n = self.len();
+        if n == 0 { return &[]; }
+        let p = self.0.cast::<u16>().cast_const();
+        assert!(p.is_aligned() && core::alloc::Layout::array::<u16>(n).is_ok());
+        check_units(p, n);
+        // SAFETY: the owner retains the entire counted allocation, including
+        // any embedded zeroes. The returned borrow cannot outlive this owner.
+        unsafe { core::slice::from_raw_parts(p, n) }
+    }
+}
+impl Drop for BSTR {
+    fn drop(&mut self) {
+        if !self.0.is_null() { unsafe { super::SysFreeString(self.0.cast()) }; }
+    }
+}

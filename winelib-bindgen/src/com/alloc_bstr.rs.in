@@ -1,0 +1,16 @@
+impl BSTR {
+    /// Allocate a counted Automation string, preserving every UTF-16 unit.
+    /// # Safety
+    /// Keep the calling Wine thread and Automation runtime alive through Drop.
+    pub unsafe fn from_wide(units: &[u16]) -> Result<Self> {
+        // Leave space for the length, terminator and allocator alignment even
+        // in the 32-bit target. Never pass the host slice address to PE32.
+        let n = u32::try_from(units.len()).map_err(|_| E_OUTOFMEMORY)?;
+        if n > (u32::MAX - 64) / 2 { return Err(E_OUTOFMEMORY); }
+        let p = unsafe { super::SysAllocStringLen(core::ptr::null(), n) }.cast_mut();
+        if p.is_null() { return Err(E_OUTOFMEMORY); }
+        // SysAllocStringLen supplies the trailing zero outside this copy.
+        unsafe { core::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len()) };
+        Ok(Self(p.cast()))
+    }
+}

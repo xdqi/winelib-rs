@@ -25,7 +25,7 @@ enum Meaning<'a> {
 
 // Explicit SDK typedefs, not a rule about spelling, pointee type or address.
 // In particular a PVOID or an arbitrary application *mut c_void is data.
-fn opaque(name: &str) -> bool {
+pub(super) fn opaque(name: &str) -> bool {
     matches!(
         name,
         "HANDLE"

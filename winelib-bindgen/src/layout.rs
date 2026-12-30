@@ -261,6 +261,15 @@ pub(crate) fn checks(
     target: crate::Target,
     guest: Option<&crate::projection::Types>,
 ) -> Result<(Vec<Item>, String), String> {
+    checks_with_sdk(items, target, guest, &BTreeSet::new())
+}
+
+pub(super) fn checks_with_sdk(
+    items: &[Item],
+    target: crate::Target,
+    guest: Option<&crate::projection::Types>,
+    sdk_records: &BTreeSet<String>,
+) -> Result<(Vec<Item>, String), String> {
     use std::fmt::Write;
     let mut model = Windows {
         target,
@@ -316,7 +325,7 @@ pub(crate) fn checks(
                 .checked_next_multiple_of(align)
                 .ok_or("ABI padding overflow")?;
             model.records.insert(name.clone(), Shape { size, align });
-            let sdk = guest.is_some()
+            let builtin = guest.is_some()
                 && matches!(
                     name.to_string().as_str(),
                     "WNDCLASSEXW"
@@ -337,6 +346,7 @@ pub(crate) fn checks(
                         | "SECURITY_ATTRIBUTES"
                         | "WSADATA"
                 );
+            let sdk = builtin || sdk_records.contains(&name.to_string());
             if sdk {
                 if name == "UNICODE_STRING" {
                     c.push_str("#include <winternl.h>\n");
@@ -361,6 +371,7 @@ pub(crate) fn checks(
                 // (packed fields can be unaligned), even for union members.
                 types.push(parse_quote!(let _: *const #ty = ::core::ptr::addr_of!((*record).#id);));
                 if sdk && id != "Anonymous" {
+                    let id = syn::ext::IdentExt::unraw(id);
                     writeln!(c,"_Static_assert(offsetof({name}, {id}) == {offset} && sizeof((({name} *)0)->{id}) == {size}, \"{name}.{id}\");").unwrap();
                 }
             }

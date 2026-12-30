@@ -43,7 +43,12 @@ struct Method {
     library: String,
 }
 
-fn method(import: Import, types: &Types, app_slot: usize) -> Result<Method, String> {
+fn method(
+    import: Import,
+    types: &Types,
+    app_slot: usize,
+    com: &crate::com::Projection,
+) -> Result<Method, String> {
     let Import {
         dll,
         abi,
@@ -90,7 +95,16 @@ fn method(import: Import, types: &Types, app_slot: usize) -> Result<Method, Stri
             }
         });
     }
-    let call = format!("{export}({})", unpacked.join(", "));
+    let call = if lib == "winelib_com" {
+        let (interface, method) = com.calls.get(&export).ok_or("unknown COM slot")?;
+        checks.push_str("        if (!words[2] || (words[2] & 3u)) goto invalid;\n");
+        format!(
+            "(({interface} *)(uintptr_t)words[2])->lpVtbl->{method}({})",
+            unpacked.join(", ")
+        )
+    } else {
+        format!("{export}({})", unpacked.join(", "))
+    };
     let (ret, value, assignment, encoding): (Type, Expr, String, _) = match sig.output {
         ReturnType::Default => (
             parse_quote!(()),
@@ -162,6 +176,7 @@ pub(super) fn generate(
     guest: &mut guest::Guest,
     requested: &BTreeSet<&str>,
     app_slot: usize,
+    com: &crate::com::Projection,
 ) -> Result<Pe, String> {
     let mut methods = Vec::new();
     let mut cases = String::new();
@@ -174,11 +189,13 @@ pub(super) fn generate(
             continue;
         }
         words = words.max(2 + import.sig.inputs.len());
-        let m = method(import, &guest.types, app_slot).map_err(|e| format!("{name}: {e}"))?;
+        let m = method(import, &guest.types, app_slot, com).map_err(|e| format!("{name}: {e}"))?;
         if !tags.insert(m.tag) {
             return Err(format!("duplicate WoW64 dispatch key for {name}"));
         }
-        libraries.insert(m.library);
+        if m.library != "winelib_com" {
+            libraries.insert(m.library);
+        }
         cases.push_str(&m.case);
         methods.push(m.rust);
     }

@@ -1,0 +1,94 @@
+use super::{mem, GUID};
+use core::{ffi::c_void, ptr::NonNull};
+
+pub type Result<T> = core::result::Result<T, i32>;
+const E_POINTER: i32 = 0x80004003u32 as i32;
+const E_OUTOFMEMORY: i32 = 0x8007000eu32 as i32;
+
+// No implicit synchronization or apartment marshaling. NonNull is !Send + !Sync.
+struct Owned(NonNull<c_void>);
+impl Clone for Owned {
+    fn clone(&self) -> Self {
+        unsafe { super::IUnknown_AddRef(self.0.as_ptr()) };
+        Self(self.0)
+    }
+}
+impl Drop for Owned {
+    fn drop(&mut self) {
+        unsafe { super::IUnknown_Release(self.0.as_ptr()) };
+    }
+}
+
+/// One strong reference on the current Wine apartment. Never pass this Rust
+/// owner itself as a stored foreign interface pointer.
+///
+/// # Safety
+/// IID, pointer type and ownership operations must describe the same interface.
+/// Implementations must preserve one reference per live owner and thread affinity.
+pub unsafe trait Interface: Sized + Clone {
+    const IID: GUID;
+    fn as_raw(&self) -> *mut c_void;
+
+    /// Transfer this reference without calling Release.
+    fn into_raw(self) -> *mut c_void {
+        let raw = self.as_raw();
+        core::mem::forget(self);
+        raw
+    }
+
+    /// # Safety
+    /// Transfer one valid reference of this exact interface, or pass null.
+    /// Keep the apartment, implementation and runtime alive through all drops.
+    unsafe fn from_raw(raw: *mut c_void) -> Result<Self>;
+
+    /// # Safety
+    /// As for `from_raw`, but borrow a live pointer and acquire a new reference.
+    unsafe fn from_borrowed(raw: *mut c_void) -> Result<Self> {
+        if raw.is_null() { return Err(E_POINTER); }
+        unsafe {
+            super::IUnknown_AddRef(raw);
+            Self::from_raw(raw)
+        }
+    }
+
+    fn cast<T: Interface>(&self) -> Result<T> {
+        let iid = mem::new(T::IID).map_err(|_| E_OUTOFMEMORY)?;
+        let mut out = mem::new(Slot::default()).map_err(|_| E_OUTOFMEMORY)?;
+        let hr = unsafe { super::IUnknown_QueryInterface(self.as_raw(), &*iid, &mut *out) };
+        if hr != 0 { return Err(hr); }
+        // QI transfers one reference on S_OK; a null success is not an owner.
+        unsafe { T::from_raw(unpack(*out)) }
+    }
+}
+
+macro_rules! interface {
+    ($name:ident, $iid:expr) => {
+        #[derive(Clone)]
+        pub struct $name(Owned);
+        unsafe impl Interface for $name {
+            const IID: GUID = $iid;
+            fn as_raw(&self) -> *mut c_void { self.0.0.as_ptr() }
+            unsafe fn from_raw(raw: *mut c_void) -> Result<Self> {
+                NonNull::new(raw).map(|p| Self(Owned(p))).ok_or(E_POINTER)
+            }
+        }
+    };
+}
+
+#[allow(unused_macros)]
+macro_rules! out_u32 {
+    ($name:ident, $method:ident, $raw:ident) => {
+        impl $name {
+            /// # Safety
+            /// Uphold the method contract, including a single u32 output valid on S_OK.
+            pub unsafe fn $method(&self) -> Result<u32> {
+                // Preserve a detectable sentinel for bounded indices: a broken
+                // S_OK without a write must not look like a selected first row.
+                // MAX is still a valid u32 for callers without such a bound.
+                let mut out = mem::new(u32::MAX).map_err(|_| E_OUTOFMEMORY)?;
+                let hr = unsafe { super::$raw(self.as_raw(), &mut *out) };
+                if hr == 0 { Ok(*out) } else { Err(hr) }
+            }
+        }
+    };
+}
