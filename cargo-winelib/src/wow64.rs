@@ -1,8 +1,8 @@
 //! Package an ELF64 application with its PE32 Wine builtin and launcher.
-use super::{check, output, wine::Wine, Result};
+use super::{check, image, selection::Selection, wine::Wine, Result};
 use std::{
     collections::BTreeSet,
-    env, fs,
+    fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::Command,
@@ -11,7 +11,6 @@ use std::{
 #[derive(Default)]
 pub struct Options {
     pub dlls: Vec<PathBuf>,
-    pub laa: bool,
 }
 
 impl Options {
@@ -41,30 +40,52 @@ impl Options {
 
 // Reject wrong-bitness inputs before building. This is not a trust check.
 fn is_i386_dll(path: &Path) -> std::io::Result<bool> {
+    Ok(pe_characteristics(path)?.is_some_and(|flags| flags & 0x2000 != 0))
+}
+
+fn pe_characteristics(path: &Path) -> std::io::Result<Option<u16>> {
     let mut file = fs::File::open(path)?;
     let mut dos = [0; 64];
     if !file.metadata()?.is_file() || file.read(&mut dos)? != dos.len() || &dos[..2] != b"MZ" {
-        return Ok(false);
+        return Ok(None);
     }
     let offset = u32::from_le_bytes(dos[60..].try_into().unwrap());
     file.seek(SeekFrom::Start(offset.into()))?;
     let mut pe = [0; 26];
-    Ok(file.read(&mut pe)? == pe.len()
+    Ok((file.read(&mut pe)? == pe.len()
         && &pe[..6] == b"PE\0\0\x4c\x01"
-        && pe[23] & 0x20 != 0
         && pe[24..] == [0x0b, 0x01])
+    .then(|| u16::from_le_bytes([pe[22], pe[23]])))
+}
+
+fn check_exe(path: &Path, laa: bool) -> Result<()> {
+    let flags = pe_characteristics(path)?.ok_or("invalid PE32 launcher")?;
+    if flags & 0x2002 != 2 || (flags & 0x20 != 0) != laa {
+        return Err(
+            format!("PE32 launcher characteristics {flags:#x} conflict with LAA={laa}").into(),
+        );
+    }
+    Ok(())
 }
 
 pub struct Tools {
     crt: PathBuf,
+    selection: Selection,
 }
 
 impl Tools {
-    pub fn configure(wine: &Wine, cmd: &mut Command, release: bool) -> Result<Self> {
-        let lib = env::var_os("WINE_LIBDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| wine.root.join("lib/wine"));
-        let crt = lib.join("i386-windows/libwinecrt0.a");
+    pub fn configure(
+        wine: &Wine,
+        cmd: &mut Command,
+        release: bool,
+        selection: Selection,
+    ) -> Result<Self> {
+        let lib = wine.unix_libdir();
+        let crt = if lib == wine.root.join("lib64/wine") && !lib.join("i386-windows").is_dir() {
+            wine.root.join("lib/wine/i386-windows/libwinecrt0.a")
+        } else {
+            lib.join("i386-windows/libwinecrt0.a")
+        };
         let unix = lib.join("x86_64-unix");
         for file in [&crt, &unix.join("ntdll.so")] {
             if !file.is_file() || !file.canonicalize()?.starts_with(&wine.root) {
@@ -81,7 +102,12 @@ impl Tools {
             .args(["--", "-C", "link-arg=-Wl,-z,defs", "-L"])
             .arg(format!("native={}", unix.canonicalize()?.display()))
             .args(["-l", "dylib:+verbatim=ntdll.so"]);
+        if let Some(base) = selection.base() {
+            cmd.arg("-C")
+                .arg(format!("link-arg=-Wl,--image-base={base:#x}"));
+        }
         Ok(Self {
+            selection,
             crt: crt.canonicalize()?,
         })
     }
@@ -118,17 +144,8 @@ impl Tools {
         fs::create_dir(&unix)?;
         let so = unix.join("winelib_bridge.so");
         fs::copy(artifact, &so)?;
-        let symbols = output(
-            Command::new("nm")
-                .args(["-D", "-j", "--defined-only"])
-                .arg(&so),
-        )?;
-        if !symbols
-            .split(|&c| c == b'\n')
-            .any(|s| s == b"__wine_unix_call_wow64_funcs")
-        {
-            return Err("missing WoW64 Unix table; use #[winelib::main(wow64)]".into());
-        }
+        image::check(&so, self.selection)?;
+        crate::manifest::generate(&so, stage)?;
         for dll in &options.dlls {
             fs::copy(dll, pe.join(dll.file_name().unwrap()))?;
         }
@@ -137,6 +154,7 @@ impl Tools {
         let cc = || {
             let mut cmd = Command::new("i686-w64-mingw32-gcc");
             cmd.current_dir(stage)
+                .arg(format!("-DWINELIB_LAA={}", u8::from(self.selection.laa)))
                 .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]);
             cmd
         };
@@ -152,7 +170,7 @@ impl Tools {
                 .arg(&bridge),
         )?;
         check(Command::new(&wine.winebuild).arg("--builtin").arg(&bridge))?;
-        let laa = if options.laa {
+        let laa = if self.selection.laa {
             "-Wl,--large-address-aware"
         } else {
             "-Wl,--disable-large-address-aware"
@@ -161,6 +179,10 @@ impl Tools {
             cc().args([laa, "main.c", "bridge.a", "-o"])
                 .arg(pe.join(exe)),
         )?;
+        check_exe(&pe.join(exe), self.selection.laa)?;
+        if self.selection.base().is_some() {
+            image::launcher(stage, &app, exe, self.selection, wine)?;
+        }
         fs::write(app.join(".winelib-files"), inventory(&app)?)?;
         Ok(())
     }
@@ -174,6 +196,10 @@ fn inventory(app: &Path) -> Result<String> {
         let entry = entry?;
         let dir = entry.file_name();
         if dir == ".winelib-files" && entry.file_type()?.is_file() {
+            continue;
+        }
+        if dir == "launch" && entry.file_type()?.is_file() {
+            files.insert("launch\n".to_owned());
             continue;
         }
         if !entry.file_type()?.is_dir() || (dir != "i386-windows" && dir != "x86_64-unix") {
@@ -214,6 +240,7 @@ pub fn publish(stage: &Path, app: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
 
     #[test]
     fn reject_wrong_bitness_and_conflicting_dll_names() {
@@ -228,7 +255,6 @@ mod tests {
         fs::write(&path, bytes).unwrap();
         let mut options = Options {
             dlls: vec![path.clone()],
-            laa: false,
         };
         options.validate().unwrap();
         for name in ["sample.DLL", "WINELIB_BRIDGE.dll"] {

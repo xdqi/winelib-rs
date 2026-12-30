@@ -1,0 +1,150 @@
+//! Configuration tests run without Wine or a cross compiler.
+use std::{env, fs, process::Command};
+use winelib_bindgen::selection::{pointer_width, resolve};
+
+#[test]
+fn target_and_policy_matrix_is_independent_of_the_build_script_host() {
+    let x64 = "x86_64-unknown-linux-gnu";
+    let x86 = "i686-unknown-linux-gnu";
+    assert_eq!(resolve(None, None, None).unwrap(), ("x86_64", "native"));
+    assert_eq!(resolve(Some(x86), None, None).unwrap(), ("i386", "native"));
+    assert_eq!(
+        resolve(Some(x64), Some("wow64"), None).unwrap(),
+        ("wow64", "mixed")
+    );
+    for (target, triple, width, supported) in [
+        ("x86_64", x64, "64", &["native", "low31", "low32"][..]),
+        ("i386", x86, "32", &["native"][..]),
+        ("wow64", x64, "32", &["mixed", "low31", "low32"][..]),
+    ] {
+        assert_eq!(pointer_width(target), width);
+        for memory in ["native", "mixed", "low31", "low32", "", "LOW32"] {
+            for rust in [
+                x86,
+                x64,
+                "x86_64-pc-windows-gnu",
+                "aarch64-unknown-linux-gnu",
+            ] {
+                assert_eq!(
+                    resolve(Some(rust), Some(target), Some(memory)).is_ok(),
+                    triple == rust && supported.contains(&memory),
+                    "{rust} {target} {memory}"
+                );
+            }
+        }
+    }
+    assert!(resolve(None, Some("i686"), None).is_err());
+}
+
+#[test]
+fn cargo_defaults_cli_overrides_and_rejections_from_outside_the_project() {
+    let dir = env::temp_dir().join(format!("winelib-selection-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let project = dir.join("workspace/app");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::create_dir_all(dir.join("workspace/.cargo")).unwrap();
+    fs::write(
+        dir.join("workspace/Cargo.toml"),
+        "[workspace]\nmembers=['app']\nresolver='2'\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname='fixture'\nversion='0.0.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(project.join("src/lib.rs"), "").unwrap();
+    let config = dir.join("workspace/.cargo/config.toml");
+    let cli = |args: &[&str], vars: &[(&str, &str)], expected: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_cargo-winelib"))
+            .current_dir(&dir)
+            .env_remove("WINELIB_TARGET")
+            .env_remove("WINELIB_MEMORY")
+            .env("WINELIB_WINE_ROOT", dir.join("no-wine"))
+            .env("CARGO_TARGET_DIR", "output")
+            .envs(vars.iter().copied())
+            .args([
+                "winelib",
+                "build",
+                "--manifest-path",
+                "workspace/app/Cargo.toml",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(expected),
+            "{args:?}: {stderr}"
+        );
+    };
+    // Stop at toolchain discovery; only successful selections reach it.
+    cli(&[], &[], "Winelib selection: x86_64/native");
+    let defaults = "[env]\nWINELIB_TARGET='wow64'\nWINELIB_MEMORY='low31'\n";
+    fs::write(&config, defaults).unwrap();
+    cli(&[], &[], "Winelib selection: wow64/low31");
+    cli(
+        &["--memory", "mixed"],
+        &[],
+        "Winelib selection: wow64/mixed",
+    );
+    cli(
+        &["--target", "x86_64"],
+        &[],
+        "Winelib selection: x86_64/native",
+    );
+    cli(
+        &["--target", "wow64"],
+        &[],
+        "Winelib selection: wow64/mixed",
+    );
+    cli(
+        &[],
+        &[("WINELIB_TARGET", "x86_64"), ("WINELIB_MEMORY", "low32")],
+        "Winelib selection: x86_64/low32",
+    );
+    cli(&["--target", "i386"], &[], "Winelib selection: i386/native");
+    for args in [
+        &["--target", "i386", "--memory", "low31"][..],
+        &["--target", "x86_64", "--memory", "mixed"],
+        &["--memory", "native"],
+    ] {
+        cli(args, &[], "unsupported WINELIB_MEMORY");
+    }
+    for flag in ["--large-address-aware", "--no-large-address-aware"] {
+        cli(&["--target", "x86_64", flag], &[], "require --target wow64");
+    }
+    cli(
+        &["--large-address-aware", "--no-large-address-aware"],
+        &[],
+        "conflicting",
+    );
+    cli(
+        &["--large-address-aware"],
+        &[],
+        "conflicts with --memory low31",
+    );
+    cli(
+        &["--memory", "low32", "--no-large-address-aware"],
+        &[],
+        "conflicts with --memory low32",
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), defaults);
+    fs::write(&config,"[env]\nWINELIB_TARGET={value='wow64',force=true}\nWINELIB_MEMORY={value='low31',force=true}\n").unwrap();
+    cli(
+        &["--target", "x86_64"],
+        &[],
+        "conflicting Cargo override for WINELIB_TARGET",
+    );
+    cli(
+        &[],
+        &[("WINELIB_MEMORY", "mixed")],
+        "conflicting Cargo override for WINELIB_MEMORY",
+    );
+    cli(
+        &["--memory", "low32"],
+        &[],
+        "conflicting Cargo override for WINELIB_MEMORY",
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

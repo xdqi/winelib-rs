@@ -1,9 +1,10 @@
 //! Keep the Unix application out of winebuild's name-based import scan.
-use super::{check, output, wine, Result};
+use super::{check, image, output, selection::Selection, wine, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsString,
+    fs,
     path::Path,
     process::Command,
 };
@@ -22,16 +23,57 @@ pub fn relocatable(target: Target) -> Command {
     ld
 }
 
-pub fn link(dir: &Path, exe: &str, target: Target, wine: &wine::Wine) -> Result<()> {
+pub fn package(
+    dir: &Path,
+    exe: &str,
+    archive: &Path,
+    app: &Path,
+    selection: Selection,
+    wine: &wine::Wine,
+) -> Result<()> {
+    let target = selection.arch();
+    let object = dir.join("entry.o");
+    let mut ld = relocatable(target);
+    ld.args(["-u", "main"]);
+    // Inspect the archive before extracting main: the marker can be in
+    // another codegen unit, including an unexpected marker in native mode.
+    if selection.check_artifact(archive)? {
+        ld.arg("-u").arg(selection.marker());
+    }
+    check(ld.arg("-o").arg(&object).arg(archive))?;
+    let so = format!("{exe}.so");
+    link(dir, exe, target, wine, selection.base())?;
+    if !dir.join(exe).is_file() || fs::metadata(dir.join(&so))?.len() == 0 {
+        return Err("missing outputs from winegcc".into());
+    }
+    image::check(&dir.join(&so), selection)?;
+    if selection.base().is_some() {
+        fs::remove_file(dir.join(exe))?;
+        image::launcher(dir, dir, exe, selection, wine)?;
+    }
+    fs::create_dir_all(app)?;
+    if app.is_symlink() {
+        return Err("refusing to publish into a symlinked app directory".into());
+    }
+    for f in [&so, exe] {
+        fs::rename(dir.join(f), app.join(f))?;
+    }
+    Ok(())
+}
+
+fn link(dir: &Path, exe: &str, target: Target, wine: &wine::Wine, base: Option<u64>) -> Result<()> {
     let mode = match target {
         Target::I386 => "-m32",
         Target::X86_64 => "-m64",
     };
     // winegcc locates its own Unix CRT. Do not let any Win32 import archives
     // participate in the final ELF link, even the default ones.
+    let mut gcc = Command::new(wine.root.join("bin/winegcc"));
+    if let Some(base) = base {
+        gcc.arg(format!("-Wl,-Ttext-segment={base:#x}"));
+    }
     check(
-        Command::new(wine.root.join("bin/winegcc"))
-            .env(wine::ROOT, &wine.root)
+        gcc.env(wine::ROOT, &wine.root)
             .env("WINEBUILD", &wine.winebuild)
             .args([mode, "-nodefaultlibs", "--winebuild"])
             .arg(env::current_exe()?)
