@@ -1,0 +1,184 @@
+//! Reuse one Cargo target directory across incompatible selections. A consumer
+//! using only the facade has no build script, whereas the cfg reader opts in.
+use std::{env, fs, path::Path, process::Command};
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn target_graph_switches_without_proc_macro_host_cfg() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let project = env::temp_dir().join(format!("winelib-graph-{}", std::process::id()));
+    fs::create_dir(&project).unwrap();
+    for name in ["app", "facade", "direct"] {
+        let dir = project.join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let app = if name == "app" {
+            "direct={path='../direct'}\nfacade={path='../facade'}\n[features]\nconflict=['facade/conflict']"
+        } else {
+            "[features]\nconflict=[]"
+        };
+        let build = if name == "facade" {
+            String::new()
+        } else {
+            format!(
+                "[build-dependencies]\nwinelib-bindgen={{path={:?}}}",
+                root.join("winelib-bindgen")
+            )
+        };
+        fs::write(dir.join("Cargo.toml"), format!("[package]\nname='{name}'\nversion='0.0.1'\nedition='2021'\n[dependencies]\nwinelib={{path={:?},features=['wow64']}}\n{app}\n{build}\n",root.join("winelib"))).unwrap();
+    }
+    fs::write(
+        project.join("Cargo.toml"),
+        "[workspace]\nmembers=['app','facade','direct']\nresolver='2'\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("direct/build.rs"),
+        "fn main(){winelib_bindgen::configure();}",
+    )
+    .unwrap();
+    fs::write(
+        project.join("direct/src/lib.rs"),
+        r#"
+        pub const WIDTH:usize=if cfg!(winelib_pointer_width="32"){32}else{64};
+        pub const LOW:bool=cfg!(any(winelib_memory="low31",winelib_memory="low32"));
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        project.join("facade/src/lib.rs"),
+        r#"
+        #[cfg(feature="conflict")]
+        #[global_allocator] static ALLOC:std::alloc::System=std::alloc::System;
+        #[winelib::callback] pub fn hook(_:u32)->i32 { 42 }
+        pub mod win32 {pub const WIDTH:usize=32;}
+        pub mod win64 {pub const WIDTH:usize=64;}
+        #[winelib::for_abi(win32,win64)] pub fn width()->usize {api::WIDTH}
+        #[winelib::for_abi(win64,win32)] pub mod engine {
+            pub fn run()->usize {api::WIDTH}
+        }
+    "#,
+    )
+    .unwrap();
+    fs::write(project.join("app/build.rs"),r#"
+        fn main(){
+            let (t,_)=winelib_bindgen::configure();
+            if t=="wow64" { winelib_bindgen::wow64_app().bindings("api",winelib_bindgen::builder().filter("GetCurrentThreadId")).write(); }
+        }
+    "#).unwrap();
+    let source = r#"
+        #[cfg(winelib_target="wow64")] const HOOK:winelib::wow64::Token<fn(u32)->i32>=facade::hook;
+        #[cfg(winelib_target="x86_64")] const HOOK:extern "win64" fn(u32)->i32=facade::hook;
+        const _:()=assert!(direct::WIDTH==if cfg!(winelib_target="wow64"){32}else{64});
+        const _:()=assert!(direct::LOW==cfg!(any(winelib_memory="low31",winelib_memory="low32")));
+        #[winelib::main] fn main(){
+            let _=HOOK;
+            #[cfg(winelib_target="wow64")] use facade::{width::win32 as width,engine::win32::run};
+            #[cfg(winelib_target="x86_64")] use facade::{width::win64 as width,engine::win64::run};
+            assert_eq!(width(),direct::WIDTH);
+            assert_eq!(run(),direct::WIDTH);
+        }
+    "#;
+    let check = |target: &str, memory: &str, extra: &str, conflict: bool, expected: &str| {
+        fs::write(project.join("app/src/lib.rs"), format!("{source}\n{extra}")).unwrap();
+        let mut cmd = Command::new(env!("CARGO"));
+        cmd.current_dir(&project)
+            .args([
+                "rustc",
+                "--offline",
+                "-p",
+                "app",
+                "--lib",
+                "--crate-type",
+                "staticlib",
+            ])
+            .env("CARGO_TARGET_DIR", project.join("target"))
+            .env("WINELIB_TARGET", target)
+            .env("WINELIB_MEMORY", memory);
+        if conflict {
+            cmd.args(["--features", "conflict"]);
+        }
+        let output = cmd.output().unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() == expected.is_empty() && errors.contains(expected),
+            "{target}/{memory} expected {expected:?}: {errors}"
+        );
+    };
+    for (target, memory) in [
+        ("wow64", "mixed"),
+        ("x86_64", "native"),
+        ("wow64", "low31"),
+        ("x86_64", "low32"),
+        ("wow64", "low32"),
+        ("x86_64", "low31"),
+        ("wow64", "mixed"),
+    ] {
+        check(target, memory, "", false, "");
+    }
+    check("wow64", "mixed", "", true, "");
+    check("wow64", "low32", "", true, "global alloc");
+    check(
+        "x86_64",
+        "low31",
+        "#[global_allocator] static OTHER: std::alloc::System=std::alloc::System;",
+        false,
+        "global alloc",
+    );
+    for (case, error) in [
+        (
+            "#[winelib::for_abi(win64)] fn bad() {}",
+            "no requested Windows ABI",
+        ),
+        (
+            "#[winelib::for_abi(win32,win32)] fn bad() {}",
+            "duplicate Windows ABI",
+        ),
+        ("#[winelib::for_abi(win16)] fn bad() {}", "unknown"),
+        // Both binding modules exist in facade. The unused one may resolve
+        // through a private glob import, but neither call may compile.
+        (
+            "fn bad() { facade::width::win64(); }",
+            "facade::width::win64",
+        ),
+        (
+            "fn bad() { facade::engine::win64::run(); }",
+            "facade::engine::win64::run",
+        ),
+        (
+            r#"mod source {
+                use facade::win32;
+                #[winelib::for_abi(win32)] fn hidden() {}
+            }
+            fn bad() { source::hidden::win32(); }"#,
+            "module `hidden` is private",
+        ),
+        (
+            r#"mod outer { pub mod source {
+                use facade::win32;
+                #[winelib::for_abi(win32)] pub(super) mod restricted { pub fn run() {} }
+            }}
+            fn bad() { outer::source::restricted::win32::run(); }"#,
+            "module `restricted` is private",
+        ),
+        (
+            r#"use facade::win32;
+            mod make {}
+            #[winelib::for_abi(win32)] fn make() {}"#,
+            "the name `make` is defined multiple times",
+        ),
+        (
+            r#"use facade::win32;
+            #[winelib::for_abi(win32)] mod engine { mod api {} }"#,
+            "the name `api` is defined multiple times",
+        ),
+    ] {
+        check("wow64", "mixed", case, false, error);
+    }
+    for (case,error) in [
+        ("fn bad() { let _=winelib::w!(\"a\\0b\"); }","embedded NUL"),
+        ("fn bad(p:*const u8) { let _: winelib::Ptr32<u8>=winelib::abi(p); }","trait bound"),
+        ("fn bad() { let _:winelib::wow64::Token<fn(usize)->i32>=facade::hook; }","mismatched types"),
+        ("struct Big { n:u8, rest:[u8;300] } impl Big {fn __winelib_abi_n(n:u8)->u8{n}} pub fn bad(old:Big)->Big{winelib::abi!(Big{n:struct_size!(),..old})}","record size does not fit field"),
+    ] {check("wow64","mixed",case,false,error);}
+    fs::remove_dir_all(project).unwrap();
+}
