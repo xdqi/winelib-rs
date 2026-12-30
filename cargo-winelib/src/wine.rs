@@ -45,6 +45,26 @@ impl Wine {
         )
     }
 
+    // WineHQ 10 keeps the PE32 CRT in lib/wine but the ELF64 runtime in
+    // lib64/wine. A user override still selects one specific Unix library.
+    pub fn unix_libdir(&self) -> PathBuf {
+        env::var_os("WINE_LIBDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.default_unix_libdir())
+    }
+
+    fn default_unix_libdir(&self) -> PathBuf {
+        let lib = self.root.join("lib/wine");
+        let lib64 = self.root.join("lib64/wine");
+        if !lib.join("x86_64-unix/ntdll.so").is_file()
+            && lib64.join("x86_64-unix/ntdll.so").is_file()
+        {
+            lib64
+        } else {
+            lib
+        }
+    }
+
     fn select(
         prefix: Option<&OsStr>,
         path: &OsStr,
@@ -80,7 +100,13 @@ impl Wine {
         let winebuild = bin.join(builder.unwrap_or_else(|| OsStr::new("winebuild")));
         require_tool(&root, &winebuild)?;
         if run {
-            for name in ["wine", "wineboot", "wineserver"] {
+            // Paired applications can run with just wine64 + PE32 modules.
+            let loader = if tool == "winebuild" && executable(&bin.join("wine64")) {
+                "wine64"
+            } else {
+                "wine"
+            };
+            for name in [loader, "wineboot", "wineserver"] {
                 require_tool(&root, &bin.join(name))?;
             }
         }
@@ -109,6 +135,36 @@ pub fn check_crt(root: &Path, crt: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn paired_split_installation_needs_no_elf32_loader() {
+        let dir = env::temp_dir().join(format!("winelib-wine-split-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        for name in ["winebuild", "wine64", "wineboot", "wineserver"] {
+            fs::write(bin.join(name), "").unwrap();
+            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let wine = Wine::select(
+            Some(root.as_os_str()),
+            OsStr::new(""),
+            None,
+            true,
+            "winebuild",
+        )
+        .unwrap();
+        let lib = root.join("lib/wine");
+        let lib64 = root.join("lib64/wine");
+        fs::create_dir_all(lib.join("i386-windows")).unwrap();
+        for path in [&lib64, &lib] {
+            fs::create_dir_all(path.join("x86_64-unix")).unwrap();
+            fs::write(path.join("x86_64-unix/ntdll.so"), "").unwrap();
+            assert_eq!(wine.default_unix_libdir(), *path);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn one_installation_for_tools_runtime_and_crt() {
