@@ -154,6 +154,30 @@ impl Metadata {
             .ok_or_else(|| format!("missing vtable for {name}"))
     }
 
+    // windows-bindgen emits a zero placeholder when WinMD has no GUID.
+    // Only named raw dispatch can work without an interface identity.
+    fn check_identities(&self, selections: &[Interface]) -> Result<(), String> {
+        let mut seen = BTreeMap::new();
+        for selection in selections {
+            let mut current = Some(selection.name.clone());
+            while let Some(name) = current {
+                let iid = self.iids.get(&name).copied().unwrap_or_default();
+                if iid == 0 {
+                    return Err(format!("missing or zero IID for {name}"));
+                }
+                if let Some(other) = seen.insert(iid, name.clone()) {
+                    if other != name {
+                        return Err(format!("conflicting IID for {name} and {other}"));
+                    }
+                    // An ancestor shared by several selected interfaces.
+                    break;
+                }
+                current = base(self.table(&name)?)?;
+            }
+        }
+        Ok(())
+    }
+
     // MinGW's C declarations flatten inherited methods. Preserve the existing
     // IUnknown prefix in Rust and place the other methods in the same order.
     fn flattened(&self, name: &str) -> Result<ItemStruct, String> {
@@ -283,6 +307,12 @@ pub(crate) fn extend(
     }
     if !md.tables.contains_key("IUnknown_Vtbl") {
         return Err("select CoCreateInstance for the IUnknown ABI".into());
+    }
+    if outputs.is_some() {
+        // The non-sys projection treats IUnknown as a windows_core intrinsic.
+        md.iids
+            .insert("IUnknown".into(), 0x00000000_0000_0000_c000_000000000046);
+        md.check_identities(selections)?;
     }
     let mut extra = syn::File {
         shebang: None,
@@ -490,14 +520,7 @@ impl Projection {
         });
         for i in selections {
             let name = &i.name;
-            // The non-sys projection treats IUnknown as a windows_core intrinsic.
-            let iid = if name == "IUnknown" {
-                0x00000000_0000_0000_c000_000000000046u128
-            } else {
-                *md.iids
-                    .get(name)
-                    .ok_or_else(|| format!("missing IID for {name}"))?
-            };
+            let iid = md.iids[name];
             let data1 = (iid >> 96) as u32;
             let data2 = (iid >> 80) as u16;
             let data3 = (iid >> 64) as u16;
@@ -520,5 +543,48 @@ impl Projection {
         module.push_str("}\n");
         self.surface.push_str(&module);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owners_validate_unselected_ancestors_and_reject_iid_collisions() {
+        let mut md = Metadata::default();
+        md.tables.insert(
+            "IDerived_Vtbl".into(),
+            parse_quote!(
+                struct IDerived_Vtbl {
+                    base__: IBase_Vtbl,
+                }
+            ),
+        );
+        md.tables.insert(
+            "IBase_Vtbl".into(),
+            parse_quote!(
+                struct IBase_Vtbl {
+                    base__: windows_core::IUnknown_Vtbl,
+                }
+            ),
+        );
+        let derived = Interface {
+            header: "test.h".into(),
+            name: "IDerived".into(),
+            methods: vec![],
+            sink: false,
+        };
+        let selections = std::slice::from_ref(&derived);
+        md.iids.insert("IDerived".into(), 1);
+        for invalid in [0, 1] {
+            md.iids.insert("IBase".into(), invalid);
+            assert!(md
+                .check_identities(selections)
+                .unwrap_err()
+                .contains("IBase"));
+        }
+        md.iids.insert("IBase".into(), 2);
+        md.check_identities(selections).unwrap();
     }
 }

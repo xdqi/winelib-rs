@@ -211,6 +211,10 @@ fn shared_owners() {
             _ => b.com_projection(&[getter, ("IObjectCollection", "GetCount")]),
         };
         match case.as_str() {
+            "zero-iid" => b
+                .com_interface("vsbackup.h", "IVssWMDependency", &[], true)
+                .com_interface("vsbackup.h", "IVssWMFiledesc", &[], false)
+                .com_implement(&["IVssWMDependency"]),
             "reverse" => b.com_implement(&["IObjectArray"]),
             "not-sink" => b.com_implement(&["IObjectCollection"]),
             "repeat" => b.com_implement(&["IObjectArray", "IObjectArray"]),
@@ -269,6 +273,14 @@ fn shared_owners() {
         assert!(code.contains("out_u32!(IObjectCollection, GetCount, IObjectCollection_GetCount)"));
     }
     let good = read("bindings.rs");
+    for target in ["x86_64", "wow64"] {
+        let result = generate(target, "zero-iid");
+        let diagnostic = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && diagnostic.contains("zero IID for IVssWMDependency"),
+            "{diagnostic}"
+        );
+    }
     for case in ["missing-unknown", "wrong", "duplicate", "absent"] {
         let result = generate("x86_64", case);
         let msg = if case == "missing-unknown" {
