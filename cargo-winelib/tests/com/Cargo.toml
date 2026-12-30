@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "com-roundtrip"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+winelib = { path = "../../../winelib", features = ["wow64"] }
+
+[build-dependencies]
+winelib-bindgen = { path = "../../../winelib-bindgen" }
