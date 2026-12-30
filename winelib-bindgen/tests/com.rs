@@ -382,7 +382,8 @@ fn runtime_fixture(dir: &Path, source: &str) -> Command {
         ])
         .arg(&build)
         .env("WINELIB_TARGET", "x86_64")
-        .env_remove("WINELIB_MEMORY")
+        // An unset value can be filled in again by Cargo's [env] defaults.
+        .env("WINELIB_MEMORY", "native")
         .status()
         .unwrap();
     assert!(status.success());
@@ -422,11 +423,15 @@ fn reverse_fixture(dir: &Path) {
         .arg("wrong-thread")
         .output()
         .unwrap();
+    use std::os::unix::process::ExitStatusExt;
     let diagnostic = String::from_utf8_lossy(&wrong.stderr);
+    // An ordinary panic in the control must not pass for the runtime's abort.
+    const SIGABRT: i32 = 6; // Linux x86/x86-64
     assert!(
-        !wrong.status.success()
+        wrong.status.signal() == Some(SIGABRT)
             && diagnostic.contains("winelib: COM callback on a different apartment thread"),
-        "{diagnostic}"
+        "{}: {diagnostic}",
+        wrong.status
     );
     let bad = rustc
         .args(["--cfg", "missing_method", "--emit=metadata"])
