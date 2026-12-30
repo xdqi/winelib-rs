@@ -631,13 +631,19 @@ The offline callback fixture stubs the Wine thread entry. It also tests
 host-side unwinding and a wrong-thread callback in a separate process.
 
 `cargo test --frozen -p cargo-winelib --test com -- --ignored --test-threads=2`
-builds the [same application](cargo-winelib/tests/com/) in release mode on
-native x64 and mixed WoW64 and runs it in separate disposable CLI sandboxes.
-Each run creates a Wine memory stream and a two-face Rust collection on two
-successive STAs (startup and a joined worker). It checks canonical IUnknown
-identity, inherited slots, overlapping registration rejection, reentrant calls,
-failed outputs, a four-byte write per stream and destruction after the last
-secondary reference. This is in-process COM, not apartment marshaling.
+runs the [same application](cargo-winelib/tests/com/) with conventional and
+single-ELF packaging under every supported backend and memory policy. Each
+launch uses a fresh disposable CLI sandbox. Add `--skip native_i386` after
+`--` if the active toolchain lacks i686 Linux std or the host lacks multilib
+or i386 Unix Wine. Use `--exact native_i386` with the appropriate toolchain
+for that row. See the [validation matrix](docs/com-validation.md) for details.
+
+On two successive STAs (startup and a joined worker), the fixture checks
+canonical IUnknown identity, inherited slots, overlapping registration
+rejection, synchronous reentry, failed outputs, a four-byte write to a Wine
+memory stream and final destruction of a two-face Rust collection. A separate
+Rust `IErrorInfo` transfers counted BSTRs allocated by Wine's `oleaut32`.
+This is in-process COM, not apartment marshaling.
 
 ### Experimental WoW64 round trip
 
