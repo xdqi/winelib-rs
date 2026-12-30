@@ -27,15 +27,15 @@ fn discover(elf: &[u8]) -> Result<Vec<Descriptor>> {
         return Err("invalid ELF section table".into());
     }
     let sections = range(elf, wide(elf, 40), (half(elf, 60) * 64) as u64)?;
+    let (sections, _) = sections.as_chunks::<64>();
     let strings = sections
-        .chunks_exact(64)
-        .nth(half(elf, 62))
-        .filter(|sh| word(sh, 4) == 3)
+        .get(half(elf, 62))
+        .filter(|sh| word(*sh, 4) == 3)
         .ok_or("invalid section string table")?;
     let names = section(elf, strings)?;
     let mut descriptors = None;
     let mut adapters = None;
-    for sh in sections.chunks_exact(64) {
+    for sh in sections {
         let tail = names
             .get(word(sh, 0) as usize..)
             .ok_or("invalid section name")?;
@@ -81,17 +81,19 @@ fn discover(elf: &[u8]) -> Result<Vec<Descriptor>> {
 }
 
 fn decode(data: &[u8], routes: &[u8]) -> Result<Vec<Descriptor>> {
-    let n = data.len() / wire::SIZE;
-    if !(1..=wire::LIMIT).contains(&n)
-        || data.len() != n * wire::SIZE
-        || routes.len() != n * (wire::SIZE + 16)
+    let (descriptors, data_tail) = data.as_chunks::<{ wire::SIZE }>();
+    let (routes, route_tail) = routes.as_chunks::<{ wire::SIZE + 16 }>();
+    if !(1..=wire::LIMIT).contains(&descriptors.len())
+        || !data_tail.is_empty()
+        || !route_tail.is_empty()
+        || routes.len() != descriptors.len()
     {
         return Err("invalid callback descriptor or adapter count".into());
     }
     let mut ids = BTreeSet::new();
-    let mut records = Vec::with_capacity(n);
-    for bytes in data.chunks_exact(wire::SIZE) {
-        let info = Descriptor(bytes.try_into()?);
+    let mut records = Vec::with_capacity(descriptors.len());
+    for &bytes in descriptors {
+        let info = Descriptor(bytes);
         if !info.valid() || !ids.insert(info.id()) {
             return Err("invalid or duplicate callback descriptor".into());
         }
@@ -103,7 +105,7 @@ fn decode(data: &[u8], routes: &[u8]) -> Result<Vec<Descriptor>> {
     // Only compare the inline record. The pointers on either side of it
     // require relocation; the runtime checks their association at startup.
     let mut expected: BTreeSet<_> = records.iter().map(|info| info.0).collect();
-    for route in routes.chunks_exact(wire::SIZE + 16) {
+    for route in routes {
         if !expected.remove(&route[8..8 + wire::SIZE]) {
             return Err("callback adapter does not match its descriptor".into());
         }
@@ -325,6 +327,9 @@ mod tests {
         assert!(decode(&[], &[]).is_err());
         assert!(decode(&data[..wire::SIZE], &routes[stride..]).is_err());
         assert!(decode(&data, &routes[..stride]).is_err());
+        // One trailing byte must not disappear when splitting complete records.
+        assert!(decode(&[data.as_slice(), &[0]].concat(), &routes).is_err());
+        assert!(decode(&data, &[routes.as_slice(), &[0]].concat()).is_err());
         assert!(decode(&[record, record].concat(), &routes).is_err());
         assert!(decode(&data, &vec![0; 2 * stride]).is_err());
         for (index, bad) in [

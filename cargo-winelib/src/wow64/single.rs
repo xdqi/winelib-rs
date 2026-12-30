@@ -90,9 +90,8 @@ fn ticket_offset(pe: &[u8]) -> Result<usize> {
     let header = range(pe, nt, 24)?;
     let start = nt + 24 + half(header, 20) as u64;
     let sections = range(pe, start, 40 * half(header, 6) as u64)?;
-    let mut candidates = sections
-        .chunks_exact(40)
-        .filter(|h| &h[..8] == b".wlboot\0");
+    let (headers, _) = sections.as_chunks::<40>();
+    let mut candidates = headers.iter().filter(|h| &h[..8] == b".wlboot\0");
     let section = candidates.next().ok_or("missing WoW64 bootstrap section")?;
     let offset = u64::from(word(section, 20));
     let mut empty = [0u8; 24];

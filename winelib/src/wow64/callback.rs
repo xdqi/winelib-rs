@@ -322,7 +322,8 @@ fn validate(manifest: &[u8], n: usize, guest: RangeInclusive<usize>) -> Option<V
     if addresses.len() != n * 4 {
         return None;
     }
-    for (i, row) in rows.chunks_exact(wire::SIZE + 4).enumerate() {
+    let (rows, _) = rows.as_chunks::<{ wire::SIZE + 4 }>();
+    for (i, row) in rows.iter().enumerate() {
         let info = unsafe { *linked::<Descriptor>(&raw const __start_winelib_callbacks, i) };
         let address = u32::from_le_bytes(row[wire::SIZE..].try_into().ok()?);
         if !info.valid()

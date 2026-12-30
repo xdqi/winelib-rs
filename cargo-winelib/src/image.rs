@@ -33,7 +33,13 @@ pub(crate) fn loads(elf: &[u8]) -> Result<impl Iterator<Item = &[u8]>> {
         return Err("expected a linked x86-64 ELF image".into());
     }
     let programs = range(elf, wide(elf, 32), (half(elf, 56) * 56) as u64)?;
-    let segments = || programs.chunks_exact(56).filter(|ph| word(ph, 0) == 1);
+    let (headers, _) = programs.as_chunks::<56>();
+    let segments = || {
+        headers
+            .iter()
+            .map(|ph| ph.as_slice())
+            .filter(|ph| word(ph, 0) == 1)
+    };
     let mut previous = None;
     for ph in segments() {
         let (offset, va, filesz, memsz, align) = (
@@ -220,8 +226,9 @@ fn write_config(
     for file in files {
         let digest = output(Command::new("sha256sum").arg("--zero").arg(app.join(&file)))?;
         let hex = digest.get(..64).ok_or("missing SHA-256 digest")?;
-        let digest = hex
-            .chunks_exact(2)
+        let (pairs, _) = hex.as_chunks::<2>();
+        let digest = pairs
+            .iter()
             .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
             .collect::<Result<Vec<u8>>>()?;
         writeln!(
