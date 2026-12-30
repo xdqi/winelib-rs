@@ -3,7 +3,7 @@
 #include "winnls.h"
 #include <stdint.h>
 
-__declspec(dllimport) int start_mixed(uintptr_t);
+
 #define PTR(p) ((ULONG64)(ULONG_PTR)(p))
 
 struct info {
@@ -118,23 +118,16 @@ static NTSTATUS visit(ULONG64 request, ULONG64 address, ULONG64 out[2])
     return 0;
 }
 
-static NTSTATUS WINAPI dispatch_native(void *data, ULONG size)
+/* The paired test DLL forwards this one private operation to the Wine test EXE. */
+__declspec(dllexport) NTSTATUS WINAPI test_native(ULONG op, ULONG64 a, ULONG64 b, void *out)
 {
-    ULONG64 words[4];
-    union { struct info info; ULONG init[4]; ULONG64 sample[2]; } reply = {0};
-    ULONG len;
-    NTSTATUS status;
-    if (!data || size != sizeof(words)) return NtCallbackReturn(NULL, 0, STATUS_INVALID_PARAMETER);
-    memcpy(words, data, size);
-    if ((ULONG)words[1] != GetCurrentThreadId()) return NtCallbackReturn(NULL, 0, STATUS_INVALID_PARAMETER);
-    switch (words[1] >> 32) {
-    case 0: status = inspect(&reply.info); len = sizeof(reply.info); break;
-    case 1: status = initialize(words[2], words[3], reply.init); len = sizeof(reply.init); break;
-    case 2: status = visit(words[2], words[3], reply.sample); len = sizeof(reply.sample); break;
-    default: return NtCallbackReturn(NULL, 0, STATUS_INVALID_PARAMETER);
+    if (!out) return STATUS_INVALID_PARAMETER;
+    switch (op) {
+    case 0: return inspect(out);
+    case 1: return initialize(a, b, out);
+    case 2: return visit(a, b, out);
+    default: return STATUS_INVALID_PARAMETER;
     }
-    if (status) return NtCallbackReturn(NULL, 0, status);
-    return NtCallbackReturn(&reply, len, 0);
 }
 
 START_TEST(wow64)
@@ -152,7 +145,11 @@ START_TEST(wow64)
     find_proc = get_proc_address64(modules.ntdll, "LdrGetProcedureAddress");
     ok(acp && lcid && load_dll && find_proc, "Missing PE64 ntdll exports\n");
     if (winetest_get_failures()) return;
-    int rc = start_mixed((uintptr_t)dispatch_native);
+    HMODULE bridge = LoadLibraryW(L"winelib_bridge.dll");
+    int (*start)(void) = bridge ? (void *)GetProcAddress(bridge, "start_rust") : NULL;
+    ok(start != NULL, "Missing paired startup\n");
+    if (!start) return;
+    int rc = start();
     printf("WoW64 mixed: rc=%d init=%u loads=%u calls=%lu,%lu\n", rc, init_count, loads,
            samples[0].calls, samples[1].calls);
     ok(!rc && init_count == 1 && loads == 2 && samples[0].calls == 64 && samples[1].calls == 64,

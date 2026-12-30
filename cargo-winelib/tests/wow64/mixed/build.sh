@@ -23,7 +23,7 @@ launcher() {
     i686-w64-mingw32-gcc -std=gnu11 -O2 -DSTANDALONE -D__WINESRC__ -include io.h \
         -isystem "$src/include" -isystem "$build" -Wall -Wextra -Werror \
         -c mixed/launcher.c -o "$build/launcher.o"
-    local link=(i686-w64-mingw32-gcc "$build/launcher.o" "$build/bridge.a"
+    local link=(i686-w64-mingw32-gcc "$build/launcher.o" -Wl,--kill-at
                 "$libdir/i386-windows/libntdll.a" -luser32 -ladvapi32)
     "${link[@]}" -Wl,--disable-large-address-aware -o "$pe/normal.exe"
     "${link[@]}" -Wl,--large-address-aware -o "$pe/laa.exe"
