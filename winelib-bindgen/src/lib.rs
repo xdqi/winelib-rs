@@ -1,4 +1,7 @@
 //! Small, deliberately restricted WinMD to x86 Winelib adapter.
+#[path = "../../winelib/build_selection.rs"]
+pub mod selection;
+pub use selection::configure;
 mod builder;
 mod calls;
 mod guest;
