@@ -44,6 +44,39 @@ fn nested_switches_restore_the_suspended_frames_and_status() {
 }
 
 #[test]
+fn application_mapping_has_two_inaccessible_guards() {
+    assert_eq!(
+        stack::run(|| {
+            let marker = std::hint::black_box(7u8);
+            let address = std::ptr::addr_of!(marker).addr();
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            let views: Vec<_> = maps
+                .lines()
+                .map(|line| {
+                    let mut words = line.split_whitespace();
+                    let (start, end) = words.next().unwrap().split_once('-').unwrap();
+                    (
+                        usize::from_str_radix(start, 16).unwrap(),
+                        usize::from_str_radix(end, 16).unwrap(),
+                        words.next().unwrap(),
+                    )
+                })
+                .collect();
+            let i = views
+                .iter()
+                .position(|&(start, end, _)| (start..end).contains(&address))
+                .unwrap();
+            let (low, high, access) = views[i];
+            assert_eq!((access, high - low), ("rw-p", 8 << 20));
+            assert_eq!((views[i - 1].1, views[i - 1].2), (low, "---p"));
+            assert_eq!((views[i + 1].0, views[i + 1].2), (high, "---p"));
+            0
+        }),
+        0
+    );
+}
+
+#[test]
 fn rejects_inactive_and_wrong_direction_entries() {
     assert_eq!(stack::on_wine(|| 0), STATUS_UNSUCCESSFUL);
     let mut statuses = Vec::new();

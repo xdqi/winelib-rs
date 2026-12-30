@@ -7,7 +7,7 @@ use std::ptr;
 pub(super) const STATUS_UNSUCCESSFUL: i32 = 0xc0000001_u32 as i32;
 const PAGE: usize = 4096; // Linux x86-64 base page size
 const STACK: usize = 8 * 1024 * 1024;
-const MAPPING: usize = STACK + 2 * PAGE;
+pub(crate) const MAPPING: usize = STACK + 2 * PAGE;
 const PROT_NONE: i32 = 0;
 const PROT_READ_WRITE: i32 = 3;
 const MAP_PRIVATE_ANONYMOUS: i32 = 0x02 | 0x20;
@@ -55,24 +55,45 @@ pub fn run(main: impl FnOnce() -> i32) -> i32 {
         if base.addr() == usize::MAX {
             return STATUS_NO_MEMORY;
         }
-        let low = base.add(PAGE);
-        if mprotect(low, STACK, PROT_READ_WRITE) != 0 {
-            munmap(base, MAPPING);
-            return STATUS_NO_MEMORY;
-        }
-        let top = low.add(STACK);
-        ACTIVE.set(Some(Pair {
-            low: low.addr(),
-            high: top.addr(),
-            other: top,
-        }));
-        let status = on_app(main);
-        ACTIVE.set(None);
+        let status = run_on(base, main);
         if munmap(base, MAPPING) != 0 {
-            return STATUS_UNSUCCESSFUL;
+            // The job may already have run. Never replace its result with a
+            // failed-start indication, nor retry an uncertain unmap.
+            unsafe extern "C" {
+                fn write(fd: i32, data: *const c_void, len: usize) -> isize;
+            }
+            let message = b"winelib: failed to release application stack\n";
+            write(2, message.as_ptr().cast(), message.len());
         }
         status
     }
+}
+
+/// # Safety
+/// The caller owns a fresh, page-aligned mapping of MAPPING bytes. Neither
+/// the guard pages nor the stack may be freed until this function returns.
+pub(crate) unsafe fn run_on(base: *mut u8, main: impl FnOnce() -> i32) -> i32 {
+    if ACTIVE.get().is_some() {
+        return STATUS_UNSUCCESSFUL;
+    }
+    if mprotect(base, PAGE, PROT_NONE) != 0
+        || mprotect(base.add(PAGE + STACK), PAGE, PROT_NONE) != 0
+    {
+        return STATUS_NO_MEMORY;
+    }
+    let low = base.add(PAGE);
+    if mprotect(low, STACK, PROT_READ_WRITE) != 0 {
+        return STATUS_NO_MEMORY;
+    }
+    let top = low.add(STACK);
+    ACTIVE.set(Some(Pair {
+        low: low.addr(),
+        high: top.addr(),
+        other: top,
+    }));
+    let status = on_app(main);
+    ACTIVE.set(None);
+    status
 }
 
 pub fn on_app(f: impl FnOnce() -> i32) -> i32 {
