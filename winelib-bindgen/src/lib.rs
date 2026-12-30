@@ -1,5 +1,5 @@
-//! Small, deliberately restricted WinMD to x86 Winelib adapter.
-#[path = "../../winelib/build_selection.rs"]
+#![doc = include_str!("lib.md")]
+#[path = "shared/build_selection.rs"]
 pub mod selection;
 pub use selection::configure;
 mod builder;
@@ -250,8 +250,13 @@ fn lower_native(raw: &str, target: Target, app: bool) -> Result<Output, String> 
             function.sig.ident = parse_quote!(__winelib_import);
             function.vis = syn::Visibility::Inherited;
             *item = parse_quote! {
+                /// Call the native Windows API on the current Wine thread.
+                /// Interpret its raw result according to the Windows API contract.
+                ///
                 /// # Safety
-                /// Uphold the Windows API contract, including thread affinity and lifetimes.
+                /// Uphold the full Windows API contract, including thread affinity,
+                /// pointer validity and callback lifetimes during re-entry. The call
+                /// requires a live Wine scope.
                 #[allow(non_snake_case, clippy::too_many_arguments)]
                 pub unsafe #sig {
                     #foreign

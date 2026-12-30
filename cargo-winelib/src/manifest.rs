@@ -6,7 +6,7 @@ use crate::{
 };
 use std::{collections::BTreeSet, fmt::Write, fs, path::Path};
 
-#[path = "../../winelib/src/wow64/callback_format.rs"]
+#[path = "callback_format.rs"]
 mod wire;
 use wire::{__CallbackDescriptor as Descriptor, kind};
 

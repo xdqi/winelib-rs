@@ -2,13 +2,19 @@
 // cross the boundary; validate the discriminant before trusting the payload.
 use super::winelib_error::{Error, NtStatus, Result};
 
+/// Raw reply from the PE32 dispatcher. Validate before interpreting its fields.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Wow64Reply {
+    /// Uninterpreted return bits, not a success indicator.
     pub value: u64,
+    /// Windows last-error value captured at return.
     pub last_error: u32,
+    /// Operation tag expected by the caller.
     pub tag: u32,
+    /// Discriminator for return, rejection, wrong thread or callback failure.
     pub outcome: u32,
+    /// Bridge status, independent of the DLL result.
     pub status: i32,
 }
 

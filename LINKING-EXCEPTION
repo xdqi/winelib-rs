@@ -1,0 +1,25 @@
+winelib-rs runtime: LGPL-2.1-or-later WITH GCC-exception-2.0
+
+Scope
+-----
+
+The base license for the Wine runtime is the GNU Lesser General Public
+License, version 2.1 or (at your option) any later version (see
+LICENSE-LGPL-2.1).
+
+The exception below applies to the winelib-rs files and runtime portions
+identified in the Wine runtime section of LICENSE. For a covered portion
+of a file, "this file" refers only to that portion. The exception does
+not change the MIT terms for the tools or the terms of Wine or other
+third-party code.
+
+GCC Runtime Library exception 2.0 (GCC-exception-2.0)
+----------------------------------------------------
+
+In addition to the permissions in the GNU Lesser General Public License,
+the authors give you unlimited permission to link the compiled version
+of this file with other programs, and to distribute those programs
+without any restriction coming from the use of this file. (The GNU
+Lesser Public License restrictions do apply in other respects; for
+example, they cover modification of the file, and distribution when
+not linked into another program.)

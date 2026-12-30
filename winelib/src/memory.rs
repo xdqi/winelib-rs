@@ -9,7 +9,10 @@ macro_rules! __winelib_native_vec {
     };
 }
 
-#[cfg(winelib_target = "wow64")]
+#[cfg(any(
+    winelib_target = "wow64",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __winelib_wow64_vec {
@@ -38,7 +41,23 @@ macro_rules! owners {
             Ok(values)
         }
 
-        /// An immutable, NUL-terminated string. `len` excludes the terminator.
+        /// Owns a read-only, zero-terminated buffer for a Windows string argument.
+        ///
+        /// Create `ZString<u16>` with [`wstr`] for UTF-16, or `ZString<u8>`
+        /// with [`cstr`] for UTF-8 bytes. Both reject interior NULs and keep
+        /// one trailing NUL, even for an empty string. [`Self::len`] excludes it.
+        ///
+        /// # Why not a raw pointer or `CString`?
+        ///
+        /// A pointer does not own its storage. `std::ffi::CString` owns bytes,
+        /// but does not encode UTF-16 or guarantee a low allocation for PE32.
+        /// Call `mem::wstr` or `mem::cstr` through the generated binding so its
+        /// backend chooses the allocator. A plain vector could lose its terminator
+        /// on mutation, so this owner exposes only read access.
+        ///
+        /// Keep the owner alive until Windows stops using the pointer. For a
+        /// writable output buffer, use `mem::vec!` instead. This is not a BSTR
+        /// and must not be freed by the callee.
         #[derive(Debug)]
         pub struct ZString<T>(Vec<T>);
 
@@ -53,6 +72,7 @@ macro_rules! owners {
                 self.0.len() - 1
             }
 
+            /// Whether there are no code units before the terminator.
             pub fn is_empty(&self) -> bool {
                 self.len() == 0
             }
@@ -89,10 +109,27 @@ macro_rules! owners {
     };
 }
 
-/// Ordinary Rust owners using the selected global allocator. Empty vectors
-/// and zero-sized values need not have addressable storage.
+/// Ordinary Rust owners using the selected global allocator.
+///
+/// Native application bindings re-export this module as `mem`. Use a
+/// terminated string for a read-only argument and a vector for writable
+/// output. Empty vectors and zero-sized values need not have addressable
+/// storage. A DLL borrows the contents, never the right to free them.
+///
+/// ```
+/// use winelib::native as mem;
+/// let text = mem::wstr("A🦀")?;
+/// assert_eq!(text.len(), 3); // UTF-16 units, excluding NUL
+/// let mut output = mem::vec![0_u16; 256]?;
+/// output[0] = 65;
+/// assert!(mem::cstr("a\0b").is_err());
+/// # Ok::<(), winelib::Error>(())
+/// ```
 pub mod native {
+    /// Allocate `count` clones with `vec![value; count]`, returning a `Result`.
+    #[doc(inline)]
     pub use crate::__winelib_native_vec as vec;
+    #[doc(no_inline)]
     pub use std::{boxed::Box, vec::Vec};
 
     /// Move a value into a standard box without invoking the OOM handler.
@@ -121,8 +158,14 @@ pub mod native {
     owners!();
 }
 
-#[cfg(winelib_target = "wow64")]
+#[cfg(any(
+    winelib_target = "wow64",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 pub mod wow64 {
+    /// Allocate `count` clones in low storage with `vec![value; count]`.
+    /// Returns an error if the layout or reservation fails.
+    #[doc(inline)]
     pub use crate::__winelib_wow64_vec as vec;
     use std::{alloc::Layout, ptr::NonNull};
 
@@ -137,9 +180,13 @@ pub mod wow64 {
     #[derive(Clone, Copy, Debug, Default)]
     pub struct Wow64Allocator;
 
+    /// Single value in low storage. Construct with [`new`].
     pub type Box<T> = backend::boxed::Box<T, Wow64Allocator>;
+    /// Growable low buffer. Growing it can invalidate a stored guest pointer.
     pub type Vec<T> = backend::vec::Vec<T, Wow64Allocator>;
+    /// Explicit name for the WoW64 `Box` when using both kinds of owner.
     pub type Wow64Box<T> = Box<T>;
+    /// Explicit name for the WoW64 `Vec` when using both kinds of owner.
     pub type Wow64Vec<T> = Vec<T>;
 
     // SAFETY: the allocator has process lifetime and no thread affinity. The

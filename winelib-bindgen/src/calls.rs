@@ -137,6 +137,9 @@ fn method(
     let call = invoke(app_slot, &name, tag, &packed);
     let (ret, value) = return_clause(ret, value);
     let rust = parse_quote! {
+        /// Dispatch a Windows call through the paired PE32 bridge on this thread.
+        /// The result is the API's own return value. A bridge failure aborts.
+        ///
         /// # Safety
         /// Uphold the Windows API contract, including concurrency, thread
         /// affinity, callback registration and guest memory lifetimes.

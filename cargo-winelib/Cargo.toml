@@ -3,9 +3,15 @@ name = "cargo-winelib"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
 publish.workspace = true
-description = "Build Linux x86 and x86-64 Rust static libraries as Winelib applications"
+description = "Build native Winelib and WoW64 applications from Rust on Linux"
+categories = ["development-tools::cargo-plugins"]
+exclude = ["/tests/"]
 
 [dependencies]
 serde_json = "1"
-winelib-bindgen = { path = "../winelib-bindgen" }
+winelib-bindgen = { version = "=0.2.0", path = "../winelib-bindgen" }

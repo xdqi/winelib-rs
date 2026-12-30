@@ -24,10 +24,12 @@ impl<F> Callback32<F> {
         Self(address, PhantomData)
     }
 
+    /// The stored PE32 code address, not an ELF function pointer.
     pub const fn addr(self) -> u32 {
         self.0
     }
 
+    /// Whether the slot contains zero. Nonzero does not establish callability.
     pub const fn is_null(self) -> bool {
         self.0 == 0
     }

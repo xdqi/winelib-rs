@@ -141,7 +141,7 @@ pub(super) fn add_errors(code: &mut String, runtime: bool) {
         code.push_str("\npub use ::winelib::error as winelib_error;\n");
     } else {
         code.push_str("\n#[allow(dead_code)]\npub mod winelib_error {\n");
-        code.push_str(include_str!("../../winelib/src/error.rs"));
+        code.push_str(include_str!("shared/error.rs"));
         code.push_str("}\n");
     }
 }
@@ -152,8 +152,8 @@ pub(super) fn add_pointer(code: &mut String, runtime: bool) {
         code.push_str("\n#[allow(unused_imports)] pub use ::winelib::{ConstPtr32, Ptr32};\n");
     } else {
         code.push_str("\n#[allow(dead_code)]\nmod __winelib_guest {\nfn guest_range() -> (usize, usize) { (1, u32::MAX as usize) }\n");
-        code.push_str(include_str!("../../winelib/src/wow64/ptr32.rs"));
-        code.push_str(include_str!("../../winelib/src/wow64/standalone_ptr.rs"));
+        code.push_str(include_str!("shared/ptr32.rs"));
+        code.push_str(include_str!("shared/standalone_ptr.rs"));
         code.push_str(
             "}\n#[allow(unused_imports)]\npub use self::__winelib_guest::{ConstPtr32, Ptr32};\n",
         );

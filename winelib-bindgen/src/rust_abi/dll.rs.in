@@ -1,3 +1,8 @@
+/// An owning binding to a PE32 DLL, shared across participating Wine threads.
+///
+/// Use [`Self::load`] for normal ownership or [`Self::load_resident`] to
+/// keep the DLL loaded. End all calls, callbacks and borrows before closing.
+/// Sharing this owner does not make the DLL thread-safe.
 pub struct @API@ {
     module: u32,
     // A required-only contract has no presence probes.
@@ -8,6 +13,13 @@ pub struct @API@ {
 #[allow(non_snake_case, clippy::too_many_arguments, clippy::type_complexity)]
 impl @API@ {
     /// Load a matching PE32 DLL and resolve the selected exports on this Wine thread.
+    ///
+    /// # Errors
+    ///
+    /// Rejects empty, oversized or NUL-containing paths. Allocation, dispatch,
+    /// loading and symbol lookup can fail. Only an optional export missing
+    /// with `ERROR_PROC_NOT_FOUND` is treated as absent.
+    ///
     /// # Safety
     /// Trust the DLL, path and dependency search path. Final detach must be
     /// safe on any participating Wine thread.
@@ -66,7 +78,13 @@ impl @API@ {
         Ok(())
     }
 
-    /// Retire this binding once. Resident modules stay loaded. Drop is best-effort.
+    /// Consume the binding on a live Wine thread. Resident modules stay loaded.
+    /// Drop is best-effort and skips retirement outside a live Wine scope.
+    ///
+    /// # Errors
+    ///
+    /// Reports dispatch, reply validation or unload errors. The binding is
+    /// consumed even on failure; do not retry a possibly completed unload.
     pub fn close(mut self) -> winelib_error::Result<()> { self.__release() }
 
     @METHODS@

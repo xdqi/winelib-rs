@@ -1,4 +1,55 @@
-//! ELF64 application calls on the invoking Wine thread, via the paired PE32 bridge.
+//! Call 32-bit Windows code from a 64-bit Linux application.
+//!
+//! **Requires `WINELIB_TARGET=wow64` and the `wow64` feature.** The generated
+//! PE32 bridge calls the DLL synchronously on the invoking Wine thread. A
+//! callback can re-enter Rust on that thread before the original call returns.
+//! Rust still has 64-bit pointers. The bridge does not walk or relocate data.
+//!
+//! # Preparing a buffer
+//!
+//! Prefer the binding module's `mem` alias: here it selects low storage,
+//! whereas native bindings select [`crate::native`]. In the default `mixed`
+//! policy, ordinary Rust memory may be above the guest's address limit.
+//!
+//! ```no_run
+//! # fn example() -> winelib::Result<()> {
+//! use winelib::wow64::{self as mem, ConstPtr32};
+//! // Inside a running WoW64 application, after allocator initialization.
+//! let owner = mem::vec![42_u32; 4]?;
+//! let first = ConstPtr32::try_from_slice(&owner)?;
+//! // SAFETY: owner keeps four initialized values alive. No mutation,
+//! // reallocation, or foreign call can occur during this shared borrow.
+//! let sum = unsafe { first.try_with_slice(4, |s| s.iter().sum::<u32>())? };
+//! assert_eq!(sum, 168);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Use [`new`] for one record, [`wstr`] for read-only UTF-16, and a vector
+//! for writable or counted data. Allocate every pointee separately. The
+//! [`Wow64Allocator`] uses `allocator-api2` on stable Rust. Initial allocation
+//! is fallible; infallible container growth can still abort. `low31` and
+//! `low32` also constrain the application image, active stacks and new Rust
+//! global allocations in Wine scopes, not arbitrary foreign memory.
+//!
+//! # What goes in a PE32 record?
+//!
+//! - A direct call accepts a Rust raw pointer. A pointer **field** occupies
+//!   four bytes: [`Ptr32`] for writable data or [`ConstPtr32`] for read-only
+//!   data. For `T **` the outer pointer points to a four-byte slot.
+//! - A [`Handle`] is an opaque token, stored as [`Handle32`]. A handle is not
+//!   a buffer, even if its numeric value looks like an address.
+//! - A [`Token`] from `#[winelib::callback]` resolves to a [`Callback32`] code
+//!   address. Keep callback state alive until unregistration and the end of
+//!   all in-flight invocations, not just until registration returns. Delivery
+//!   requires a live Winelib application or [worker](crate::thread) thread.
+//!   A DLL-created thread lacks the required stack pair.
+//!
+//! Use [`crate::abi!`] for generated record literals. For a raw pointer,
+//! [`Ptr32::try_from_ptr`] checks the numeric range for one element or accepts
+//! null. For an **already valid** slice, [`ConstPtr32::try_from_slice`] checks
+//! the whole range. Never construct a slice to validate an unknown address or
+//! truncate a pointer first. Neither check proves a mapping or lifetime.
 mod callback;
 mod guest {
     fn guest_range() -> (usize, usize) {
@@ -25,20 +76,25 @@ pub use reply::Wow64Reply as Reply;
 #[repr(transparent)]
 pub struct Handle(pub usize);
 impl Handle {
+    /// Test for zero, not for API-specific sentinels such as `INVALID_HANDLE_VALUE`.
     pub const fn is_null(self) -> bool {
         self.0 == 0
     }
+    /// Construct the zero handle without acquiring any resource.
     pub const fn null() -> Self {
         Self(0)
     }
 }
+/// Four-byte storage for a [`Handle`] in a PE32 record. Does not own the resource.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct Handle32(pub u32);
 impl Handle32 {
+    /// Raw token bits, not a dereferenceable data address.
     pub const fn addr(self) -> u32 {
         self.0
     }
+    /// Test for zero without interpreting other sentinel values.
     pub const fn is_null(self) -> bool {
         self.0 == 0
     }
@@ -46,6 +102,11 @@ impl Handle32 {
 
 impl<T> Ptr32<T> {
     /// Construct a writable slot from checked PE32 data bits, not a handle.
+    ///
+    /// # Aborts
+    ///
+    /// Aborts for an invalid non-null slot. Use `try_from_ptr` for fallible
+    /// preflight before narrowing an address.
     pub fn from_addr(address: u32) -> Self {
         crate::abi_at(
             std::ptr::with_exposed_provenance_mut::<T>(address as usize),
@@ -55,6 +116,11 @@ impl<T> Ptr32<T> {
 }
 impl<T> ConstPtr32<T> {
     /// Construct a read-only slot from checked PE32 data bits, not a handle.
+    ///
+    /// # Aborts
+    ///
+    /// Aborts for an invalid non-null slot. Use `try_from_ptr` for fallible
+    /// preflight before narrowing an address.
     pub fn from_addr(address: u32) -> Self {
         crate::abi_at(
             std::ptr::with_exposed_provenance::<T>(address as usize),

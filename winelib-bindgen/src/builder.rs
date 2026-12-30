@@ -160,7 +160,13 @@ impl Bindgen {
     }
 
     /// Write the bindings and return whether their contents changed.
-    /// Panics on invalid selections, unsupported targets or generation errors.
+    /// Application generation also calls [`crate::configure`]. For a WoW64
+    /// application pass the builder to [`Wow64App::bindings`] instead.
+    ///
+    /// # Panics
+    ///
+    /// Panics on invalid selections, unsupported targets, missing build
+    /// environment variables, projection failures or I/O errors.
     #[track_caller]
     pub fn write(&self) -> bool {
         self.try_write()

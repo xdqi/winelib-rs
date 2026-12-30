@@ -108,7 +108,12 @@ impl Pair {
             (ret, None, value)
         };
         let (output, result) = calls::return_clause(output, result);
+        let doc = super::export_doc(mask != 0);
         Ok(parse_quote! {
+            #[doc = #doc]
+            /// A failed checked conversion or unrecoverable bridge error aborts.
+            /// The bridge does not validate arbitrary pointers or the DLL's preconditions.
+            ///
             /// # Safety
             /// Uphold the DLL contract, including concurrency, affinity, and
             /// lifetimes of guest memory, code and callback registrations.
@@ -168,9 +173,10 @@ impl Contract {
             let mask = if let Some(bit) = optional.iter().position(|v| v == symbol) {
                 let mask = 1u32 << bit;
                 let probe = ident(&probe)?;
-                methods.push(
-                    parse_quote!(pub fn #probe(&self) -> ::core::primitive::bool { self.available & #mask != 0 }),
-                );
+                methods.push(parse_quote! {
+                    /// Whether this optional export was resolved when the DLL was loaded.
+                    pub fn #probe(&self) -> ::core::primitive::bool { self.available & #mask != 0 }
+                });
                 mask
             } else {
                 0

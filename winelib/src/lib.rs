@@ -1,4 +1,4 @@
-//! Linux Winelib application entry points. Select one backend for the target graph.
+#![doc = include_str!("lib.md")]
 #![cfg_attr(
     all(winelib_nightly, not(winelib_allocator_ext)),
     feature(allocator_api)
@@ -9,11 +9,26 @@ include!(concat!(env!("OUT_DIR"), "/marker.rs"));
 #[cfg(all(test, winelib_target = "wow64"))]
 extern crate self as winelib;
 mod abi;
+/// Library and loader failures, distinct from the result of a Windows API call.
+///
+/// Propagate [`Result`] with `?` in the application entry point. A failing
+/// dispatch may already have had side effects; consult [`Error::execution`]
+/// rather than guessing from a status code.
+///
+/// ```
+/// use winelib::{Error, Execution, NtStatus};
+/// let status = NtStatus(0xc000000d_u32 as i32);
+/// assert_eq!(Error::Rejected(status).execution(), Execution::NotExecuted);
+/// assert_eq!(Error::Transport(status).execution(), Execution::Unknown);
+/// ```
 pub mod error;
 #[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
 mod image;
+// Render both backends on docs.rs. Doctests link the actual selected runtime,
+// so collect WoW64 examples only when the library also exports those items.
 #[cfg(any(
     winelib_target = "wow64",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64"),
     winelib_memory = "low31",
     winelib_memory = "low32"
 ))]
@@ -21,6 +36,7 @@ mod low;
 mod memory;
 #[cfg(any(
     winelib_target = "wow64",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64"),
     winelib_memory = "low31",
     winelib_memory = "low32"
 ))]
@@ -30,7 +46,10 @@ mod memory;
 #[path = "wow64/stack.rs"]
 mod stack;
 pub mod thread;
-#[cfg(winelib_target = "wow64")]
+#[cfg(any(
+    winelib_target = "wow64",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 pub mod wow64;
 #[cfg(all(winelib_target = "wow64", not(feature = "wow64")))]
 compile_error!("WINELIB_TARGET=wow64 requires the winelib wow64 feature");
@@ -48,10 +67,17 @@ pub use winelib_macros::{abi, implement, w};
 pub use winelib_macros::{native_callback as callback, native_main as main};
 #[cfg(winelib_target = "wow64")]
 pub use winelib_macros::{wow64_callback as callback, wow64_main as main};
-#[cfg(winelib_target = "wow64")]
+#[cfg(any(
+    winelib_target = "wow64",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 pub use wow64::{ConstPtr32, Ptr32, Wow64Allocator, Wow64Box, Wow64Vec};
 
+/// Windows backend selected at build time: `x86_64`, `i386` or `wow64`.
+/// It is shared across the target dependency graph, not chosen at run time.
 pub const WINELIB_TARGET: &str = env!("WINELIB_BUILD_TARGET");
+/// Memory policy selected at build time: `native`, `mixed`, `low31` or `low32`.
+/// The low policies constrain placement, not the width of Rust pointers.
 pub const WINELIB_MEMORY: &str = env!("WINELIB_BUILD_MEMORY");
 #[doc(hidden)]
 pub const fn matches_selection(target: &str, memory: &str) -> bool {

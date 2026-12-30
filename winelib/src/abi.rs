@@ -12,7 +12,14 @@ impl<T> Abi<T> for T {
 }
 
 /// Convert one unambiguous value into the destination field's ABI storage.
-/// No borrow is extended and no pointed-to object is copied.
+/// No borrow is extended and no pointed-to object is copied. Use [`crate::abi!`]
+/// for a whole generated record, where each field has a known destination.
+///
+/// # Aborts
+///
+/// A value that cannot be represented in its PE32 destination aborts the
+/// process. For recoverable input validation, use `u32::try_from` for sizes
+/// or `Ptr32::try_from_ptr` for guest data pointers before the call.
 pub fn abi<Dst, Src: Abi<Dst>>(value: Src) -> Dst {
     abi_at(value, "abi")
 }
@@ -22,7 +29,10 @@ pub fn abi_at<Dst, Src: Abi<Dst>>(value: Src, field: &str) -> Dst {
     value.convert(field)
 }
 
-#[cfg(winelib_target = "wow64")]
+#[cfg(any(
+    winelib_target = "wow64",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 mod pe32 {
     use super::Abi;
     use crate::{

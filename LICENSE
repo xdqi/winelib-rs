@@ -1,0 +1,49 @@
+winelib-rs licensing
+====================
+
+The licenses apply to different parts of the project. They are not a
+choice of licenses for the same code. Paths below are relative to the
+repository root. In a crate archive, omit the leading crate name.
+
+MIT (see LICENSE-MIT)
+---------------------
+
+The MIT license applies to original winelib-rs material except for the
+Wine runtime code identified below. This includes the cargo-winelib CLI,
+the winelib-bindgen generator, the winelib-macros procedural macros,
+build scripts, examples, tests and documentation.
+
+Build selection, shared error types, data layouts, pointer slots and
+callback record formats remain MIT-licensed wherever they are shared.
+In particular, generating layout-only bindings does not bring in the
+Wine runtime.
+
+Wine runtime: LGPL-2.1-or-later WITH GCC-exception-2.0
+-----------------------------------------------------
+
+The following winelib-rs implementations are licensed under the GNU
+Lesser General Public License, version 2.1 or (at your option) any later
+version, with the GCC Runtime Library exception 2.0. See LICENSE-LGPL-2.1
+and LINKING-EXCEPTION.
+
+- winelib: the runtime entry points, Wine thread support, image checks,
+  low-memory allocator and WoW64 execution machinery in src/lib.rs,
+  src/thread.rs, src/image.rs, src/low.rs, src/low/{pool,vm}.rs and
+  src/wow64/{mod,callback,stack,transport}.rs, plus the pe32 module of
+  src/abi.rs and the wow64 module of src/memory.rs.
+- cargo-winelib: Wine startup and bridge code in src/launch.c,
+  src/link/native.c, src/callbacks.h.in, src/wow64/{boot.c,boot.h,
+  bridge.c,guest.S,host.c,main.c} and the emitted Wine callback thunks.
+- winelib-bindgen: runtime templates (*.rs.in and *.h.in under src/)
+  and emitted implementations of Wine calls, DLL loaders, COM adapters
+  and PE32 dispatchers. This does not include plain ABI declarations.
+- winelib-macros: the Wine entry points and runtime callback adapters
+  emitted by the application macros, not the user's function bodies.
+
+The runtime terms follow these portions when embedded in a tool or
+emitted as source. They do not extend to the tool logic that generates,
+packages or links them. The exception permits distributing applications
+linked to the compiled runtime under terms of your choice.
+
+These grants do not change the licenses of user-supplied code, Wine,
+Windows metadata or other third-party material.

@@ -18,14 +18,25 @@ pub fn wow64_app() -> Wow64App {
 pub struct Wow64App(Vec<(String, Bindgen)>);
 
 impl Wow64App {
-    /// Register a process-wide module. System bindings expose free functions;
-    /// dynamic DLLs expose `Api::load(path)`.
+    /// Register a process-wide module. A system module must select at least
+    /// one callable Win32 function, not just records. For layouts without
+    /// calls use [`Bindgen::guest32`] separately. Dynamic DLL modules expose
+    /// an owning type with a `load(path)` method.
     pub fn bindings(&mut self, module: &str, bindings: &Bindgen) -> &mut Self {
         self.0.push((module.to_owned(), bindings.clone()));
         self
     }
 
-    /// Generate both halves under Cargo's OUT_DIR. Panics on invalid input.
+    /// Write `winelib.rs` plus the Rust modules, PE32 headers and library
+    /// list under Cargo's `OUT_DIR`. The application entry attribute includes
+    /// the Rust side; `cargo winelib` builds the matching PE32 side.
+    ///
+    /// # Panics
+    ///
+    /// Requires `WINELIB_TARGET=wow64` and at least one binding. Module names
+    /// must be unique Rust identifiers, and loader names must be unique. Do
+    /// not override a binding's target, output or mode. Generation and I/O
+    /// errors also fail the build script.
     #[track_caller]
     pub fn write(&self) {
         let (target, memory) = crate::configure();

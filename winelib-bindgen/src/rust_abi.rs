@@ -271,7 +271,10 @@ impl Contract {
                     Err(winelib_error::Error::MissingExport { code: winelib_error::Win32Error(127), .. }) => None,
                     Err(e) => return Err(e),
                 }));
-                methods.push(parse_quote!(pub fn #probe(&self) -> ::core::primitive::bool { self.#id.is_some() }));
+                methods.push(parse_quote! {
+                    /// Whether this optional export was resolved when the DLL was loaded.
+                    pub fn #probe(&self) -> ::core::primitive::bool { self.#id.is_some() }
+                });
             } else {
                 fields.push(parse_quote!(#id: #alias));
                 init.push(parse_quote!(#id: unsafe { ::core::mem::transmute::<*const (), #alias>(#lookup?) }));
@@ -282,12 +285,23 @@ impl Contract {
             #[allow(non_snake_case)]
             mod __winelib_api {
                 use super::*;
+                /// A loaded native DLL and its resolved exports.
+                ///
+                /// Drop the owner on a Wine thread after all uses end. Use
+                /// [`Self::load_resident`] if the DLL must stay loaded.
                 pub struct #api {
                     __module: __winelib_loader::Module,
                     #(#fields,)*
                 }
                 impl #api {
                     /// Load the DLL and resolve all selected exports on the Wine thread.
+                    ///
+                    /// # Errors
+                    ///
+                    /// Rejects empty, oversized or NUL-containing paths. Allocation,
+                    /// loading and required symbol lookup can fail. Only an optional
+                    /// export missing with `ERROR_PROC_NOT_FOUND` is treated as absent.
+                    ///
                     /// # Safety
                     /// Use a trusted DLL and search path. Exports must match the declared
                     /// Windows ABI. All outstanding work, callbacks and references into the
@@ -345,11 +359,23 @@ fn method(
         parse_quote!(unsafe { (self.#name)(#(#args),*) })
     };
     let require: Option<syn::Stmt> = app.then(|| parse_quote!(::winelib::thread::require();));
+    let doc = export_doc(optional);
     Ok(parse_quote! {
+        #[doc = #doc]
+        ///
         /// # Safety
-        /// Uphold the DLL contract including concurrency, affinity and callback lifetimes.
+        /// Call on a Wine thread. Uphold the DLL contract including concurrency,
+        /// affinity, buffer validity and callback lifetimes.
         pub unsafe fn #name(&self, #(#args: #types),*) #result { #require #body }
     })
+}
+
+fn export_doc(optional: bool) -> &'static str {
+    if optional {
+        "Call the optional DLL export. `None` means the symbol was absent, not that the call failed."
+    } else {
+        "Call the required DLL export and return its result without interpreting it."
+    }
 }
 
 pub(super) fn with_loader(code: String, imports: String, app: bool) -> String {

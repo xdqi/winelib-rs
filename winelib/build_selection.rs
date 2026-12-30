@@ -1,9 +1,27 @@
-//! Shared by the runtime build script, binding generators and cargo-winelib.
-//! Keep this module independent of Cargo features and the host architecture.
+//! Resolve the Windows backend and memory policy for a Cargo target.
+//!
+//! The Rust target describes the Linux application. For example, an x86-64
+//! application can call Win64 directly or use WoW64 for Win32. Use [`configure`]
+//! in a build script and [`resolve`] when no Cargo directives should be emitted.
 use std::env;
 
-/// Resolve the two axes. Only the CLI, which chooses a Rust target *after*
-/// resolving the execution backend, passes `None` for `rust_target`.
+/// Return the `(backend, memory)` pair, filling in its defaults.
+/// Only the CLI chooses the backend before the Rust target and passes `None`
+/// for `rust_target`. Build scripts should use [`configure`] instead.
+///
+/// ```
+/// use winelib_bindgen::selection::{pointer_width, resolve};
+/// let host = Some("x86_64-unknown-linux-gnu");
+/// assert_eq!(resolve(host, None, None)?, ("x86_64", "native"));
+/// let selected = resolve(host, Some("wow64"), None)?;
+/// assert_eq!(selected, ("wow64", "mixed"));
+/// assert_eq!(pointer_width(selected.0), "32");
+/// # Ok::<(), String>(())
+/// ```
+///
+/// # Errors
+///
+/// Rejects unknown names, unsupported triples and incompatible selections.
 pub fn resolve(
     rust_target: Option<&str>,
     target: Option<&str>,
@@ -50,6 +68,8 @@ pub fn resolve(
     Ok((target, memory))
 }
 
+/// Windows pointer width (`"32"` or `"64"`) for a backend from [`resolve`].
+/// This is not the Rust pointer width when the backend is `wow64`.
 pub fn pointer_width(target: &str) -> &'static str {
     if target == "x86_64" {
         "64"
@@ -58,8 +78,17 @@ pub fn pointer_width(target: &str) -> &'static str {
     }
 }
 
-/// Call from each package's build script that needs the Winelib cfgs.
-/// Panics on unsupported combinations rather than generating a different ABI.
+/// Emit Cargo directives for `winelib_target`, `winelib_pointer_width` and
+/// `winelib_memory`, and return the selected `(backend, memory)` pair.
+///
+/// Call this in `build.rs` if the package reads those cfgs but does not
+/// generate application bindings. Generation already calls it for you.
+/// Dependencies do not inherit another package's `rustc-cfg` directives.
+///
+/// # Panics
+///
+/// Panics outside a Cargo build script without `TARGET`, on unsupported
+/// selections or if these cfgs were set via compiler flags.
 #[track_caller]
 pub fn configure() -> (&'static str, &'static str) {
     fn input(key: &str) -> Option<String> {

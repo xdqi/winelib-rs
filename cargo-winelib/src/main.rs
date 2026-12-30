@@ -1,4 +1,36 @@
-//! Cargo subcommand for native Winelib and WoW64 applications.
+//! Link a Rust library into a Linux application started by Wine.
+//!
+//! Install with `cargo install cargo-winelib --locked`. Start with the
+//! [application guide](https://docs.rs/winelib/0.2.0/winelib/) for `Cargo.toml`,
+//! `build.rs` and `src/lib.rs`. Run from the application directory:
+//!
+//! ```sh
+//! cargo fetch
+//! cargo winelib build --target x86_64 --release --frozen
+//! cargo winelib run --target x86_64 --release --frozen
+//! ```
+//!
+//! `build` prints the launcher path. Keep its output directory together.
+//! `run` uses a disposable, headless Wine prefix with a timeout. It requires
+//! bubblewrap and unprivileged namespaces; the **build** runs outside it.
+//! Build only trusted projects and DLLs.
+//!
+//! The CLI is MIT-licensed. Wine startup and bridge code compiled into the
+//! application has its own [license and linking exception](https://github.com/xdqi/winelib-rs/blob/v0.2.0/LICENSE).
+//!
+//! # Selection
+//!
+//! - `--manifest-path` must name an application package, not a virtual workspace.
+//!   Builds resolve offline. Use `cargo fetch` to cache the full dependency
+//!   graph, or `cargo fetch --locked` if the lockfile is already up to date.
+//! - `--target i386` and `--target x86_64` use matching Unix Wine libraries.
+//!   `--target wow64` pairs an ELF64 Rust application with a PE32 bridge.
+//!   Use `--dll PATH` repeatedly to stage trusted PE32 dependencies explicitly.
+//! - `--memory` selects `native` (native targets), `mixed` (WoW64), or
+//!   `low31` / `low32` (x86-64 Rust only). `--single-elf` embeds the bootstrap,
+//!   not Wine or additional DLLs.
+//! - Set `WINELIB_WINE_ROOT` to the Wine installation prefix, not the Wine
+//!   user prefix. See the [setup and linking guide](https://github.com/xdqi/winelib-rs/blob/v0.2.0/docs/guide.md#quick-start).
 mod image;
 mod link;
 mod manifest;

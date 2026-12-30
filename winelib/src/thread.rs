@@ -1,4 +1,24 @@
-//! Rust jobs on Wine-created threads. Linux pthreads do not attach implicitly.
+//! Run Rust jobs on Wine-created threads.
+//!
+//! Use [`try_spawn`] when a worker needs Windows APIs. Each worker has its
+//! own Windows thread ID, last error and application stack. An ordinary
+//! [`std::thread::spawn`] worker can process Rust data, but cannot call the
+//! generated application bindings. Do not start workers under the loader lock
+//! (for example in `DllMain`), or wait on a worker that needs the waiting thread.
+//!
+//! ```no_run
+//! # fn example() -> winelib::Result<()> {
+//! // Inside #[winelib::main]. The startup ID stays the same on a worker.
+//! let original = winelib::startup_thread_id();
+//! let worker = winelib::thread::try_spawn(winelib::startup_thread_id)?;
+//! assert_eq!(worker.join().expect("worker panicked"), original);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Joining waits for TLS destruction, not just a signaled Windows handle.
+//! This needs Linux 6.9 or later with `pidfd_open(PIDFD_THREAD)` allowed.
+//! Application shutdown waits for detached Wine workers too.
 use crate::{fatal, Error, MainResult};
 use std::{
     cell::Cell,
@@ -243,6 +263,11 @@ impl<T> JoinHandle<T> {
 }
 
 /// Start an owned job on a new Windows thread in this process.
+///
+/// # Panics
+///
+/// Panics if [`try_spawn`] cannot start the worker. Prefer that function
+/// when an error must be reported without unwinding or aborting.
 pub fn spawn<F, T>(f: F) -> JoinHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -251,7 +276,15 @@ where
     try_spawn(f).expect("cannot start Wine worker")
 }
 
-/// Like `spawn`, but report creation errors rather than panicking.
+/// Like [`spawn`], but wait for confirmation that the worker can enter Rust
+/// and return a creation error instead of panicking. The job may already be
+/// running when this returns. Use [`JoinHandle::join`] to wait for its result.
+///
+/// # Errors
+///
+/// Returns [`Error::WorkerUnavailable`] if called outside a live Wine scope,
+/// during shutdown or if thread, stack or pidfd setup fails. On `Err` the
+/// closure did not run.
 pub fn try_spawn<F, T>(f: F) -> crate::Result<JoinHandle<T>>
 where
     F: FnOnce() -> T + Send + 'static,

@@ -4,7 +4,11 @@ exclude = ["hello-wine", "hello-wow64"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.93"
-publish = false
+license = "MIT"
+repository = "https://github.com/xdqi/winelib-rs"
+readme = "README.md"
+keywords = ["wine", "winelib", "windows", "linux", "wow64"]
+publish = ["crates-io"]
