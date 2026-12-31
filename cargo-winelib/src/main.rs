@@ -65,9 +65,6 @@ fn output(c: &mut Command) -> Result<Vec<u8>> {
 }
 fn run() -> Result<()> {
     selection::probe()?;
-    if let Some(dir) = env::var_os(link::LINK_DIR) {
-        return link::winebuild(Path::new(&dir));
-    }
     let mut args = env::args().skip(1).peekable();
     if args.peek().map(String::as_str) == Some("winelib") {
         args.next();
@@ -200,7 +197,7 @@ fn run() -> Result<()> {
     }
     let tools = if dual {
         BackendTools::Dual(dual::Tools::configure(
-            &wine, &mut cmd, release, selection, single,
+            &mut cmd, release, selection, single,
         )?)
     } else if wow64 {
         BackendTools::Wow64(wow64::Tools::configure(
@@ -267,14 +264,7 @@ fn run() -> Result<()> {
         }
         match tools {
             BackendTools::Dual(tools) => {
-                tools.package(
-                    &staging,
-                    name,
-                    &artifact,
-                    out_dir.as_deref(),
-                    &options,
-                    &wine,
-                )?;
+                tools.package(&staging, name, &artifact, out_dir.as_deref(), &options)?;
                 if !single {
                     return wow64::publish_dual(&staging, &app, name);
                 }
@@ -287,9 +277,9 @@ fn run() -> Result<()> {
             }
             BackendTools::Native => {
                 if single {
-                    link::single(&staging, name, &artifact, selection, &wine)?;
+                    link::single(&staging, name, &artifact, selection)?;
                 } else {
-                    return link::package(&staging, &exe, &artifact, &app, selection, &wine);
+                    return link::package(&staging, &exe, &artifact, &app, selection);
                 }
             }
         }

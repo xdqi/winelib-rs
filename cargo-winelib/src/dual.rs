@@ -1,65 +1,25 @@
 //! Package one ELF64 application supporting both Win64 and WoW64 startup.
-use crate::{
-    check, image, link, manifest,
-    selection::Selection,
-    wine::{self, Wine},
-    wow64, Result,
-};
-use std::{
-    fs,
-    os::unix::{ffi::OsStrExt, fs::symlink},
-    path::{Path, PathBuf},
-    process::Command,
-};
+use crate::{check, image, link, manifest, selection::Selection, wow64, Result};
+use std::{fs, os::unix::fs::symlink, path::Path, process::Command};
 use winelib_bindgen::Target;
 
 pub struct Tools {
     selection: Selection,
-    unix_crt: PathBuf,
-    pe32_crt: Option<PathBuf>,
-    ntdll: PathBuf,
+    single: bool,
 }
 
 impl Tools {
+    /// Configures `cargo rustc` without consulting any Wine installation.
     pub fn configure(
-        wine: &Wine,
         cmd: &mut Command,
         release: bool,
         selection: Selection,
         single: bool,
     ) -> Result<Self> {
-        let lib = wine.unix_libdir();
-        let unix = lib.join("x86_64-unix");
-        let unix_crt = unix.join("libwinecrt0.a");
-        let ntdll = unix.join("ntdll.so");
-        let pe32_crt = if lib == wine.root.join("lib64/wine") && !lib.join("i386-windows").is_dir()
-        {
-            wine.root.join("lib/wine/i386-windows/libwinecrt0.a")
-        } else {
-            lib.join("i386-windows/libwinecrt0.a")
-        };
-        for file in [&unix_crt, &ntdll]
-            .into_iter()
-            .chain((!single).then_some(&pe32_crt))
-        {
-            if !file.is_file() || !file.canonicalize()?.starts_with(&wine.root) {
-                return Err(format!(
-                    "missing or foreign dual Wine library {} (check WINE_LIBDIR and WINELIB_WINE_ROOT)",
-                    file.display()
-                )
-                .into());
-            }
-        }
-        wine::check_crt(&wine.root, &unix_crt)?;
         let profile = if release { "release" } else { "dev" };
         cmd.args(["--crate-type", "staticlib", "--config"])
             .arg(format!("profile.{profile}.panic=\"abort\""));
-        Ok(Self {
-            selection,
-            unix_crt: unix_crt.canonicalize()?,
-            pe32_crt: (!single).then(|| pe32_crt.canonicalize()).transpose()?,
-            ntdll: ntdll.canonicalize()?,
-        })
+        Ok(Self { selection, single })
     }
 
     pub fn package(
@@ -69,7 +29,6 @@ impl Tools {
         archive: &Path,
         out: Option<&Path>,
         options: &wow64::Options,
-        wine: &Wine,
     ) -> Result<()> {
         let generated = out
             .ok_or("dual target requires a build.rs using app()")?
@@ -88,7 +47,7 @@ impl Tools {
 
         let app = stage.join("app");
         let pe = app.join("i386-windows");
-        if self.pe32_crt.is_some() || !options.dlls.is_empty() {
+        if !self.single || !options.dlls.is_empty() {
             fs::create_dir_all(&pe)?;
         }
         for dll in &options.dlls {
@@ -98,26 +57,6 @@ impl Tools {
         fs::write(stage.join("main.c"), include_str!("wow64/main.c"))?;
 
         link::extract_entry(stage, archive, self.selection)?;
-        let spec = stage.join("spec.o");
-        link::build_spec(
-            stage,
-            Target::X86_64,
-            &spec,
-            &self.unix_crt,
-            Command::new(&wine.winebuild)
-                .args([
-                    "-m64",
-                    "--cc-cmd=gcc -m64",
-                    "--ld-cmd=ld",
-                    "-fPIC",
-                    "--exe",
-                    "-o",
-                ])
-                .arg(&spec)
-                .arg("-F")
-                .arg(format!("{name}.exe"))
-                .args(["--subsystem", "console:6.0"]),
-        )?;
         check(Command::new("objcopy").current_dir(stage).args([
             "--redefine-sym",
             "main=winelib_rust_main",
@@ -138,10 +77,8 @@ impl Tools {
             "-Wl,--disable-large-address-aware"
         };
 
-        if let Some(pe32_crt) = &self.pe32_crt {
-            self.package_bundle(
-                stage, &app, &pe, name, &generated, &libs, pe32_crt, cc, laa, wine,
-            )
+        if !self.single {
+            self.package_bundle(stage, &app, &pe, name, &generated, &libs, cc, laa)
         } else {
             self.package_single(stage, &app, name, &generated, &libs, cc, laa)
         }
@@ -156,23 +93,20 @@ impl Tools {
         name: &str,
         generated: &Path,
         libs: &str,
-        pe32_crt: &Path,
         cc: impl Fn() -> Command,
         laa: &str,
-        wine: &Wine,
     ) -> Result<()> {
-        // Rename Wine CRT's main call in spec.o to winelib_rust_main so it never
-        // interposes onto app/launch's Linux main().
-        check(Command::new("objcopy").current_dir(stage).args([
-            "--redefine-sym",
-            "main=winelib_rust_main",
-            "spec.o",
-            "native.o",
-        ]))?;
-
         let exe = format!("{name}.exe");
         let exe_so = format!("{exe}.so");
         let so = app.join(&exe_so);
+        // The spec's entry point calls the Rust main under its renamed symbol.
+        link::build_spec(
+            stage,
+            Target::X86_64,
+            &stage.join("entry.o"),
+            &stage.join("native.o"),
+            "winelib_rust_main",
+        )?;
         let mut gcc = Command::new("gcc");
         gcc.current_dir(stage).args([
             "-m64",
@@ -208,14 +142,12 @@ impl Tools {
         check(
             cc().arg("-I")
                 .arg(generated)
-                .args(["-shared", "bridge.c"])
-                .arg(pe32_crt)
-                .arg("-lntdll")
+                .args(["-shared", "bridge.c", "-lntdll"])
                 .args(libs.lines())
                 .args(["-Wl,--out-implib,bridge.a", "-o"])
                 .arg(&bridge),
         )?;
-        check(Command::new(&wine.winebuild).arg("--builtin").arg(&bridge))?;
+        wow64::stamp_builtin(&bridge)?;
         check(
             cc().args([laa, "main.c", "bridge.a", "-o"])
                 .arg(pe.join(&exe)),
@@ -226,6 +158,7 @@ impl Tools {
             image::launcher(stage, app, &exe, self.selection)?;
         } else {
             fs::write(stage.join("dual_launch.c"), include_str!("dual/launch.c"))?;
+            fs::write(stage.join("ntdll.h"), include_str!("ntdll.h"))?;
             check(
                 Command::new("cc")
                     .current_dir(stage)
@@ -240,10 +173,6 @@ impl Tools {
                         "-pie",
                         "-Wl,-z,relro,-z,now,-z,defs",
                     ])
-                    .arg(format!(
-                        "-DDEFAULT_NTDLL={}",
-                        image::c_string(self.ntdll.as_os_str().as_bytes())
-                    ))
                     .arg(format!(
                         "-DAPP_SO_NAME={}",
                         image::c_string(exe_so.as_bytes())
@@ -274,15 +203,16 @@ impl Tools {
         cc: impl Fn() -> Command,
         laa: &str,
     ) -> Result<()> {
-        check(Command::new("objcopy").current_dir(stage).args([
-            "--globalize-symbol=__wine_spec_pe_header",
-            "--redefine-sym",
-            "main=winelib_crt_main",
-            "spec.o",
-            "native.o",
-        ]))?;
+        link::build_spec(
+            stage,
+            Target::X86_64,
+            &stage.join("entry.o"),
+            &stage.join("native.o"),
+            "winelib_crt_main",
+        )?;
 
         fs::write(stage.join("host.c"), include_str!("dual/host.c"))?;
+        fs::write(stage.join("ntdll.h"), include_str!("ntdll.h"))?;
         fs::write(stage.join("boot.c"), include_str!("wow64/boot.c"))?;
         fs::write(stage.join("boot.h"), include_str!("wow64/boot.h"))?;
         fs::write(stage.join("guest.S"), include_str!("wow64/guest.S"))?;
@@ -291,7 +221,6 @@ impl Tools {
             image::single_verifier(stage, self.selection)?;
         }
 
-        let default_ntdll = image::c_string(self.ntdll.as_os_str().as_bytes());
         let link_elf = |out: &Path, offset: usize| -> Result<()> {
             let mut gcc = Command::new("gcc");
             gcc.current_dir(stage)
@@ -309,9 +238,7 @@ impl Tools {
                     "-Wl,-T,name.ld",
                 ])
                 .arg(format!("-Wl,-soname,{}", link::soname::PLACEHOLDER))
-                .arg(format!("-DTICKET_OFFSET={offset}u"))
-                .arg(format!("-DDEFAULT_NTDLL={default_ntdll}"))
-                .arg("-DNTDLL_PATH=\"/x86_64-unix/ntdll.so\"");
+                .arg(format!("-DTICKET_OFFSET={offset}u"));
             if let Some(base) = self.selection.base() {
                 gcc.arg(format!("-Wl,-Ttext-segment={base:#x}")).args([
                     "-DCONSTRAINED",

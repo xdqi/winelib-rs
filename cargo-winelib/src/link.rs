@@ -1,21 +1,15 @@
-//! Keep the Unix application out of winebuild's name-based import scan.
-use super::{check, image, output, selection::Selection, wine, Result};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    env,
-    ffi::OsString,
-    fs,
-    path::Path,
-    process::Command,
-};
+//! Link the Rust staticlib against a self-emitted Wine EXE spec and clean-room
+//! CRT with plain `gcc`. No Wine development tools are consulted.
+use super::{check, image, output, selection::Selection, Result};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 use winelib_bindgen::Target;
 
 mod single;
 pub(crate) mod soname;
+mod spec;
 pub use single::single;
-
-pub const LINK_DIR: &str = "CARGO_WINELIB_LINK_DIR";
+pub(crate) use spec::build_spec;
 
 pub fn relocatable(target: Target) -> Command {
     let mut ld = Command::new("ld");
@@ -53,18 +47,40 @@ pub fn package(
     archive: &Path,
     app: &Path,
     selection: Selection,
-    wine: &wine::Wine,
 ) -> Result<()> {
     extract_entry(dir, archive, selection)?;
     let so = format!("{exe}.so");
-    link(dir, exe, selection.arch(), wine, selection.base())?;
-    if !dir.join(exe).is_file() || fs::metadata(dir.join(&so))?.len() == 0 {
-        return Err("missing outputs from winegcc".into());
+    let target = selection.arch();
+    let mode = match target {
+        Target::I386 => "-m32",
+        Target::X86_64 => "-m64",
+    };
+    let spec = dir.join("spec.o");
+    spec::build_spec(dir, target, &dir.join("entry.o"), &spec, "main")?;
+    let mut gcc = Command::new("gcc");
+    gcc.current_dir(dir).args([
+        mode,
+        "-shared",
+        "-Wl,-Bsymbolic",
+        "-Wl,-z,max-page-size=0x1000",
+        "-Wl,-z,defs",
+    ]);
+    if let Some(base) = selection.base() {
+        gcc.arg(format!("-Wl,-Ttext-segment={base:#x}"));
     }
+    check(
+        gcc.arg(&spec)
+            .arg(dir.join("entry.o"))
+            .args(["-ldl", "-lpthread", "-lm", "-lrt", "-lutil", "-o"])
+            .arg(dir.join(&so)),
+    )?;
+    soname::fixup_ctors(&dir.join(&so), target)?;
     image::check(&dir.join(&so), selection)?;
     if selection.base().is_some() {
-        fs::remove_file(dir.join(exe))?;
         image::launcher(dir, dir, exe, selection)?;
+    } else {
+        fs::write(dir.join(exe), wrapper(&so, target))?;
+        fs::set_permissions(dir.join(exe), fs::Permissions::from_mode(0o755))?;
     }
     fs::create_dir_all(app)?;
     if app.is_symlink() {
@@ -76,216 +92,135 @@ pub fn package(
     Ok(())
 }
 
-fn link(dir: &Path, exe: &str, target: Target, wine: &wine::Wine, base: Option<u64>) -> Result<()> {
-    let mode = match target {
-        Target::I386 => "-m32",
-        Target::X86_64 => "-m64",
+// Unconstrained paired launcher. Only the runtime loader is needed; the
+// same explicit overrides, architecture checks and discovery precedence as
+// ntdll.h / wine.rs apply, and every explicit override fails closed.
+fn wrapper(so: &str, target: Target) -> String {
+    let (arch_dir, names, libdir_loaders, root_loaders) = match target {
+        Target::X86_64 => (
+            "x86_64-unix",
+            "wine64 wine",
+            r#""$WINE_LIBDIR/$arch_dir/wine" "$WINE_LIBDIR/wine64" "$WINE_LIBDIR/wine""#,
+            r#""$root/bin/wine64" "$root/bin/wine" "$root/bin-wow64/wine" "$root/lib/wine/wine64" "$root/lib/wine/wine" "$root/lib64/wine/wine64" "$root/lib64/wine/wine" "$root/lib/x86_64-linux-gnu/wine/wine64" "$root/lib/x86_64-linux-gnu/wine/wine" "$root/lib/wine/x86_64-unix/wine" "$root/lib64/wine/x86_64-unix/wine" "$root/lib/x86_64-linux-gnu/wine/x86_64-unix/wine""#,
+        ),
+        Target::I386 => (
+            "i386-unix",
+            "wine",
+            r#""$WINE_LIBDIR/$arch_dir/wine" "$WINE_LIBDIR/wine""#,
+            r#""$root/bin/wine" "$root/lib/wine/wine" "$root/lib32/wine/wine" "$root/lib/i386-linux-gnu/wine/wine" "$root/lib/wine/i386-unix/wine" "$root/lib32/wine/i386-unix/wine" "$root/lib/i386-linux-gnu/wine/i386-unix/wine""#,
+        ),
     };
-    // winegcc locates its own Unix CRT. Do not let any Win32 import archives
-    // participate in the final ELF link, even the default ones.
-    let mut gcc = Command::new(wine.root.join("bin/winegcc"));
-    if let Some(base) = base {
-        gcc.arg(format!("-Wl,-Ttext-segment={base:#x}"));
-    }
-    check(
-        gcc.env(wine::ROOT, &wine.root)
-            .env("WINEBUILD", &wine.winebuild)
-            .args([mode, "-nodefaultlibs", "--winebuild"])
-            .arg(env::current_exe()?)
-            .arg("-o")
-            .arg(dir.join(exe))
-            .arg(dir.join("entry.o"))
-            .args(["-lwinecrt0", "-ldl", "-lpthread", "-lm", "-lrt", "-lutil"])
-            .env(LINK_DIR, dir),
+    let ntdll_subdirs = match target {
+        Target::X86_64 => "lib/wine lib64/wine lib/x86_64-linux-gnu/wine",
+        Target::I386 => "lib/wine lib32/wine lib/i386-linux-gnu/wine",
+    };
+    format!(
+        r#"#!/bin/sh
+# Start the Winelib application "{so}" with a runtime Wine loader.
+appdir=$(cd "$(dirname "$0")" && pwd)
+app="$appdir/{so}"
+arch_dir="{arch_dir}"
+fail() {{ printf 'winelib: %s\n' "$*" >&2; exit 1; }}
+[ -f "$app" ] || fail "missing $app"
+
+strip_suffix() {{
+    dir=${{1%/}}
+    [ -n "$dir" ] || dir=/
+    for suf in "/lib/wine/$arch_dir" "/lib64/wine/$arch_dir" "/lib32/wine/$arch_dir" \
+            "/lib/x86_64-linux-gnu/wine/$arch_dir" "/lib/i386-linux-gnu/wine/$arch_dir" \
+            "/lib/x86_64-linux-gnu/wine" "/lib/i386-linux-gnu/wine" \
+            "/lib/wine" "/lib64/wine" "/lib32/wine" "/bin-wow64" "/bin"; do
+        case "$dir" in
+            *"$suf")
+                r=${{dir%"$suf"}}
+                r=${{r%/}}
+                printf '%s\n' "${{r:-/}}"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}}
+
+root_has_ntdll() {{
+    for sub in {ntdll_subdirs}; do
+        if [ -f "${{1%/}}/$sub/$arch_dir/ntdll.so" ]; then return 0; fi
+    done
+    return 1
+}}
+
+loader_matches() {{
+    cand=$1
+    [ -f "$cand" ] && [ -x "$cand" ] || return 1
+    real=$(readlink -f "$cand" 2>/dev/null || true)
+    if [ -n "$real" ]; then
+        r=$(strip_suffix "${{real%/*}}" || true)
+        if [ -n "$r" ] && root_has_ntdll "$r"; then return 0; fi
+    fi
+    case "$cand" in
+        */*)
+            r=$(strip_suffix "${{cand%/*}}" || true)
+            if [ -n "$r" ] && root_has_ntdll "$r"; then return 0; fi
+            ;;
+    esac
+    return 1
+}}
+
+if [ -n "${{WINE_LIBDIR+x}}" ]; then
+    [ -n "$WINE_LIBDIR" ] || fail "WINE_LIBDIR is empty"
+    [ -f "$WINE_LIBDIR/$arch_dir/ntdll.so" ] || fail "WINE_LIBDIR=$WINE_LIBDIR has no $arch_dir/ntdll.so"
+    for loader in {libdir_loaders}; do
+        if [ -f "$loader" ] && [ -x "$loader" ]; then exec "$loader" "$app" "$@"; fi
+    done
+    if [ -n "${{WINELIB_WINE_ROOT:-}}" ]; then
+        root=$WINELIB_WINE_ROOT
+    else
+        root=$(strip_suffix "$WINE_LIBDIR" || true)
+        [ -n "$root" ] || fail "cannot derive Wine prefix from WINE_LIBDIR=$WINE_LIBDIR (set WINELIB_WINE_ROOT)"
+    fi
+    for loader in {root_loaders}; do
+        if [ -f "$loader" ] && [ -x "$loader" ]; then exec "$loader" "$app" "$@"; fi
+    done
+    fail "no loader found for WINE_LIBDIR=$WINE_LIBDIR"
+elif [ -n "${{WINELIB_WINE_ROOT+x}}" ]; then
+    [ -n "$WINELIB_WINE_ROOT" ] || fail "WINELIB_WINE_ROOT is empty"
+    root=$WINELIB_WINE_ROOT
+    root_has_ntdll "$root" || fail "WINELIB_WINE_ROOT=$root has no $arch_dir/ntdll.so"
+    for loader in {root_loaders}; do
+        if [ -f "$loader" ] && [ -x "$loader" ]; then exec "$loader" "$app" "$@"; fi
+    done
+    fail "no loader found under WINELIB_WINE_ROOT=$root"
+elif [ -n "${{WINELOADER+x}}" ]; then
+    [ -n "$WINELOADER" ] || fail "WINELOADER is empty"
+    case "$WINELOADER" in
+        */*)
+            if loader_matches "$WINELOADER"; then exec "$WINELOADER" "$app" "$@"; fi
+            ;;
+    esac
+    fail "WINELOADER=$WINELOADER does not belong to a Wine installation with $arch_dir/ntdll.so"
+else
+    # Per-directory lookup so a prepended Wine directory wins over later ones.
+    set -f
+    oldifs=$IFS
+    IFS=:
+    for dir in ${{PATH:-}}; do
+        IFS=$oldifs
+        [ -n "$dir" ] || continue
+        for name in {names}; do
+            if loader_matches "$dir/$name"; then exec "$dir/$name" "$app" "$@"; fi
+        done
+    done
+    IFS=$oldifs
+    set +f
+    for root in /opt/wine-devel /opt/wine-staging /opt/wine-stable /usr; do
+        if root_has_ntdll "$root"; then
+            for loader in {root_loaders}; do
+                if [ -f "$loader" ] && [ -x "$loader" ]; then exec "$loader" "$app" "$@"; fi
+            done
+        fi
+    done
+    fail "no Wine loader with $arch_dir/ntdll.so found; set WINE_LIBDIR, WINELIB_WINE_ROOT or WINELOADER"
+fi
+"#
     )
-}
-
-fn symbols(file: &Path, which: &str) -> Result<BTreeSet<String>> {
-    let bytes = output(Command::new("nm").args(["-g", "-j", which]).arg(file))?;
-    Ok(String::from_utf8(bytes)?
-        .lines()
-        .map(str::to_owned)
-        .collect())
-}
-
-#[derive(Default)]
-struct Imports<'a> {
-    by_dll: BTreeMap<&'a str, Vec<&'a str>>,
-    aliases: BTreeMap<&'a str, &'a str>,
-}
-
-fn imports(symbols: &BTreeSet<String>) -> Result<Imports<'_>> {
-    let mut imports = Imports::default();
-    for symbol in symbols {
-        let Some((dll, export)) = winelib_bindgen::parse_import(symbol)? else {
-            continue;
-        };
-        // Wine emits only one ELF thunk per export name.
-        if let Some(other) = imports.aliases.insert(export, symbol) {
-            return Err(format!("ambiguous Wine import: {other} and {symbol}").into());
-        }
-        imports.by_dll.entry(dll).or_default().push(export);
-    }
-    Ok(imports)
-}
-
-// Resolve each group against its own archive, not the first archive that
-// provides a matching name. The result is for winebuild's scan only.
-fn extract_imports(
-    target: Target,
-    lib_dir: &Path,
-    dll: &str,
-    exports: &[&str],
-    scan: &Path,
-) -> Result<()> {
-    let mut ld = relocatable(target);
-    ld.arg("-o").arg(scan);
-    for export in exports {
-        ld.args(["-u", export]);
-    }
-    check(ld.arg(lib_dir.join(format!("lib{dll}.a"))))?;
-    // ld -r succeeds even if an explicitly requested symbol is missing.
-    let provided = symbols(scan, "--defined-only")?;
-    for &export in exports {
-        if !provided.contains(export) {
-            return Err(format!("missing Wine import {dll}.dll!{export}").into());
-        }
-    }
-    Ok(())
-}
-
-/// Called by winegcc via --winebuild. Only intercept the executable spec,
-/// passing other operations (notably --fixup-ctors) through unchanged.
-pub fn winebuild(dir: &Path) -> Result<()> {
-    let args: Vec<OsString> = env::args_os().skip(1).collect();
-    let mut builder = Command::new(env::var_os("WINEBUILD").ok_or("missing WINEBUILD")?);
-    builder.env_remove(LINK_DIR);
-    if !args.iter().any(|s| s == "--exe") {
-        return check(builder.args(args));
-    }
-    let split = args
-        .iter()
-        .position(|s| s == "--")
-        .ok_or("winegcc: missing input separator")?;
-    let opts = &args[..split];
-    let target = match (
-        opts.iter().any(|s| s == "-m32"),
-        opts.iter().any(|s| s == "-m64"),
-    ) {
-        (true, false) => Target::I386,
-        (false, true) => Target::X86_64,
-        _ => return Err("winegcc: expected exactly one target bitness".into()),
-    };
-    let spec = opts
-        .windows(2)
-        .find(|p| p[0] == "-o")
-        .map(|p| Path::new(&p[1]))
-        .ok_or("winegcc: missing spec object")?;
-    let crt_lib = args[split + 1..]
-        .iter()
-        .map(Path::new)
-        .find(|p| p.ends_with("libwinecrt0.a"))
-        .ok_or("winegcc did not locate the Wine Unix CRT archive")?;
-    let root = env::var_os(wine::ROOT).ok_or("missing Wine installation prefix")?;
-    wine::check_crt(Path::new(&root), crt_lib)?;
-    build_spec(dir, target, spec, crt_lib, builder.args(opts))
-}
-
-// Both winegcc and the direct ELF link must scan exactly the same inputs.
-pub(crate) fn build_spec(
-    dir: &Path,
-    target: Target,
-    spec: &Path,
-    crt_lib: &Path,
-    builder: &mut Command,
-) -> Result<()> {
-    let lib_dir = crt_lib.parent().ok_or("missing Wine library directory")?;
-    let undefined = symbols(&dir.join("entry.o"), "--undefined-only")?;
-    let imports = imports(&undefined)?;
-
-    // Extract the CRT without pulling in its fallback main -> WinMain.
-    let crt = dir.join("crt.o");
-    check(
-        relocatable(target)
-            .args(["--wrap=main", "-u", "__wine_spec_exe_entry", "-o"])
-            .arg(&crt)
-            .arg(crt_lib),
-    )?;
-    builder.arg("--").arg(&crt);
-    for (dll, exports) in imports.by_dll {
-        let scan = dir.join(format!("scan-{dll}.o"));
-        extract_imports(target, lib_dir, dll, &exports, &scan)?;
-        builder.arg(scan);
-    }
-    // Resolve any additional imports required by Wine's own entry point.
-    check(
-        builder
-            .arg(lib_dir.join("libkernel32.a"))
-            .arg(lib_dir.join("libntdll.a")),
-    )?;
-
-    // Bind the CRT's own references before renaming shared thunks (e.g.
-    // GetCommandLineA). Only ELF symbols change, not the DLL import table.
-    let joined = dir.join("wine.o");
-    check(
-        relocatable(target)
-            .arg("-o")
-            .arg(&joined)
-            .arg(spec)
-            .arg(&crt),
-    )?;
-    let thunks = symbols(spec, "--defined-only")?;
-    let mut copy = Command::new("objcopy");
-    copy.args(["--redefine-sym", "__wrap_main=main"]);
-    for (&export, &alias) in &imports.aliases {
-        if !thunks.contains(export) {
-            return Err(format!("winebuild did not emit a thunk for {alias}").into());
-        }
-        copy.arg("--redefine-sym").arg(format!("{export}={alias}"));
-    }
-    for name in symbols(&crt, "--undefined-only")?.intersection(&thunks) {
-        if !imports.aliases.contains_key(name.as_str()) {
-            copy.arg("--localize-symbol").arg(name);
-        }
-    }
-    check(copy.arg(joined).arg(spec))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_qualified_references_are_scanned() {
-        let symbols = [
-            "socket",
-            "getsockname",
-            "__winelib_ws2_32$socket",
-            "__winelib_ws2_32$WSAStartup",
-            "__winelib_kernel32$GetCommandLineA",
-        ]
-        .map(String::from)
-        .into();
-        let selected = imports(&symbols).unwrap();
-        assert_eq!(selected.by_dll.len(), 2);
-        assert_eq!(selected.by_dll["ws2_32"], ["WSAStartup", "socket"]);
-        assert_eq!(selected.aliases["socket"], "__winelib_ws2_32$socket");
-        assert_eq!(selected.aliases.len(), 3);
-    }
-
-    #[test]
-    fn ambiguous_or_malformed_imports_fail() {
-        let both = ["__winelib_one$foo", "__winelib_two$foo"]
-            .map(String::from)
-            .into();
-        assert!(imports(&both).is_err());
-        for name in [
-            "__winelib_../a$foo",
-            "__winelib_$foo",
-            "__winelib_a$",
-            "__winelib_a$a$b",
-        ] {
-            assert!(imports(&[name.to_string()].into()).is_err(), "{name}");
-        }
-    }
 }
