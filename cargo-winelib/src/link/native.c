@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "ntdll.h"
 
 extern const char __wine_spec_nt_header[];
 extern int winelib_rust_main(int, char **);
@@ -16,7 +17,7 @@ extern int winelib_rust_main(int, char **);
 extern int winelib_prepare_image(void);
 #endif
 
-/* winebuild --fixup-ctors defers the executable's constructors until the
+/* soname::fixup_ctors defers the executable's constructors until the
  * Wine CRT runs. In particular they must not run once per entry point. */
 static unsigned constructors;
 static pid_t startup_tid;
@@ -127,14 +128,14 @@ int main(int argc, char **argv)
         fprintf(stderr, "winelib: cannot establish native Wine application identity\n");
         return 1;
     }
-    const char *lib = getenv("WINE_LIBDIR");
-    char *ntdll = DEFAULT_NTDLL;
-    if (lib && asprintf(&ntdll, "%s%s", lib, NTDLL_PATH) < 0) return 1;
-    void *nt = dlopen(ntdll, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-    if (!nt) {
-        fprintf(stderr, "winelib: dlopen(%s): %s\n", ntdll, dlerror());
-        return 1;
-    }
+    void *nt = winelib_load_ntdll(
+#ifdef __i386__
+        "i386-unix"
+#else
+        "x86_64-unix"
+#endif
+    );
+    if (!nt) return 1;
     void (*init)(int, char **) = dlsym(nt, "__wine_main");
     if (!init) {
         fprintf(stderr, "winelib: unsupported Wine startup ABI: %s\n", dlerror());

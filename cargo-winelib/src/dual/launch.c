@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "ntdll.h"
 
 static void *load(const char *path)
 {
@@ -74,10 +75,8 @@ int main(int argc, char **argv)
     }
 
     int wow64 = choice == 2;
-    const char *lib = getenv("WINE_LIBDIR");
-    char *ntdll = DEFAULT_NTDLL;
-    if (lib && *lib && asprintf(&ntdll, "%s/x86_64-unix/ntdll.so", lib) < 0) return 1;
-    void *nt = load(ntdll);
+    void *nt = winelib_load_ntdll("x86_64-unix");
+    if (!nt) return 1;
     void (*init)(int, char **) = dlsym(nt, "__wine_main");
     if (!init) {
         fprintf(stderr, "winelib: unsupported Wine startup ABI: %s\n", dlerror());

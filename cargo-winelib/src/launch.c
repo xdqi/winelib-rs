@@ -21,6 +21,9 @@ struct artifact {
     ino_t ino;
 };
 #include "launch.h"
+#ifndef SINGLE_ELF
+#include "ntdll.h"
+#endif
 #if defined(DUAL) && !defined(SINGLE_ELF)
 #include <dirent.h>
 #endif
@@ -120,7 +123,7 @@ static int mapped(const ElfW(Phdr) *load, uintptr_t addr, uintptr_t last,
         if (start > cursor) break;
         uintptr_t next = end < last + 1 ? end : last + 1;
 #if !WOW64
-        /* Native Wine installs the PE header in winebuild's .init padding.
+        /* Native Wine installs the PE header in the spec's .init padding.
          * This is not Rust code or data. No exception before Wine starts. */
 #ifdef DUAL
         if (wine_started && !dual_wow64 && NATIVE_PE_HEADER &&
@@ -302,11 +305,8 @@ int main(int argc, char **argv)
         return 1;
     }
     int wow64 = choice == 2;
-    /* WINE_LIBDIR selects an alternate installation for the same bundle. */
-    const char *lib = getenv("WINE_LIBDIR");
-    char *ntdll = DEFAULT_NTDLL;
-    if (lib && *lib && asprintf(&ntdll, "%s/x86_64-unix/ntdll.so", lib) < 0) return 1;
-    void *nt = load(ntdll);
+    void *nt = winelib_load_ntdll("x86_64-unix");
+    if (!nt) return 1;
     void (*init)(int, char **) = dlsym(nt, "__wine_main");
     if (!init) {
         fprintf(stderr, "winelib: unsupported Wine startup ABI: %s\n", dlerror());
@@ -336,11 +336,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "winelib: missing or substituted application artifacts\n");
         return 1;
     }
-    /* WINE_LIBDIR selects an alternate installation for the same bundle. */
-    const char *lib = getenv("WINE_LIBDIR");
-    char *ntdll = DEFAULT_NTDLL;
-    if (lib && asprintf(&ntdll, "%s/x86_64-unix/ntdll.so", lib) < 0) return 1;
-    void *nt = load(ntdll);
+    void *nt = winelib_load_ntdll("x86_64-unix");
+    if (!nt) return 1;
     void (*init)(int, char **) = dlsym(nt, "__wine_main");
     if (!init) {
         fprintf(stderr, "winelib: unsupported Wine startup ABI: %s\n", dlerror());

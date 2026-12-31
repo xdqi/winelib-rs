@@ -5,11 +5,12 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#ifdef WINELIB_SINGLE
-#include "boot.h"
 typedef LONG (WINAPI *dispatch_fn)(uint64_t, unsigned, void *);
 static dispatch_fn __wine_unix_call_dispatcher;
 static uint64_t __wine_unixlib_handle;
+
+#ifdef WINELIB_SINGLE
+#include "boot.h"
 
 static int bind_application(void)
 {
@@ -35,9 +36,27 @@ static int bind_application(void)
     return 1;
 }
 #else
-extern LONG WINAPI __wine_init_unix_call(void);
-extern uint64_t __wine_unixlib_handle;
-extern LONG (WINAPI *__wine_unix_call_dispatcher)(uint64_t, unsigned int, void *);
+extern const IMAGE_DOS_HEADER __ImageBase;
+
+/* Clean-room replacement for libwinecrt0's __wine_init_unix_call: ask the
+ * paired x86_64-unix side to load this builtin DLL's own ELF module. */
+static LONG init_paired_unix_call(void)
+{
+    NTSTATUS (NTAPI *query_vm)(HANDLE, const void *, ULONG, void *, SIZE_T, SIZE_T *);
+    dispatch_fn *slot;
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    LONG status;
+
+    if (!nt) return (LONG)0xc0000139;
+    query_vm = (void *)(uintptr_t)GetProcAddress(nt, "NtQueryVirtualMemory");
+    slot = (void *)(uintptr_t)GetProcAddress(nt, "__wine_unix_call_dispatcher");
+    if (!query_vm || !slot || !*slot) return (LONG)0xc0000139;
+    status = query_vm(GetCurrentProcess(), &__ImageBase, 1000, &__wine_unixlib_handle,
+                      sizeof(__wine_unixlib_handle), NULL);
+    if (status) return status;
+    __wine_unix_call_dispatcher = *slot;
+    return 0;
+}
 #endif
 #include "bridge.h"
 
@@ -117,7 +136,7 @@ int start_rust(void)
         return 1;
     }
 #else
-    status = __wine_init_unix_call();
+    status = init_paired_unix_call();
     if (status) {
         fprintf(stderr, "WoW64 Unix initialization failed: %#lx\n", (ULONG)status);
         return 1;

@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "boot.h"
+#include "ntdll.h"
 
 extern const char __wine_spec_nt_header[];
 extern int winelib_dual_select(int *);
@@ -267,14 +268,8 @@ int main(int argc, char **argv)
     }
 #endif
 
-    const char *lib = getenv("WINE_LIBDIR");
-    char *ntdll = DEFAULT_NTDLL;
-    if (lib && *lib && asprintf(&ntdll, "%s%s", lib, NTDLL_PATH) < 0) return 1;
-    void *nt = dlopen(ntdll, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-    if (!nt) {
-        fprintf(stderr, "winelib: dlopen(%s): %s\n", ntdll, dlerror());
-        return 1;
-    }
+    void *nt = winelib_load_ntdll("x86_64-unix");
+    if (!nt) return 1;
     void (*init)(int, char **) = dlsym(nt, "__wine_main");
     if (!init) {
         fprintf(stderr, "winelib: unsupported Wine startup ABI: %s\n", dlerror());

@@ -12,10 +12,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "boot.h"
+#include "ntdll.h"
 
 extern int (*const __wine_unix_call_wow64_funcs[3])(void *);
 extern const unsigned char guest_begin[], guest_end[];
-extern void __wine_main(int, char **);
 #ifdef CONSTRAINED
 extern int winelib_prepare_image(void);
 #endif
@@ -114,7 +114,14 @@ int main(int argc, char **argv)
         setenv("WINEARCH", "wow64", 0) || setenv("WINELOADERNOEXEC", "1", 1)) return 1;
     args[0] = argv[0];
     for (int i = 1; i < argc; ++i) args[i + 1] = argv[i];
-    __wine_main(argc + 1, args);
+    void *nt = winelib_load_ntdll("x86_64-unix");
+    if (!nt) return 1;
+    void (*init)(int, char **) = dlsym(nt, "__wine_main");
+    if (!init) {
+        fprintf(stderr, "winelib: unsupported Wine startup ABI: %s\n", dlerror());
+        return 1;
+    }
+    init(argc + 1, args);
     fputs("winelib: Wine startup unexpectedly returned\n", stderr);
     return 1;
 }
