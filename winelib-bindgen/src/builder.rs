@@ -187,6 +187,11 @@ impl Bindgen {
             if self.target.is_some_and(|t| Ok(t) != backend.parse()) {
                 return Err("explicit binding target conflicts with the application".into());
             }
+            if backend == "x86_64" && is_macos_pe64_target() {
+                let changed = app::write_pe64_builder(self, memory)?;
+                println!("cargo::rustc-cfg=winelib_pe64");
+                return Ok(changed);
+            }
             Some((backend, memory))
         };
         self.generate(None, selection)
@@ -208,8 +213,13 @@ impl Bindgen {
             None => PathBuf::from(env::var_os("OUT_DIR").ok_or("set OUT_DIR or call .output()")?)
                 .join("bindings.rs"),
         };
-        if (self.guest32 || app.is_some()) && target != Target::X86_64 {
+        if (self.guest32 || app.as_ref().is_some_and(|a| a.width == crate::Paired::Pe32))
+            && target != Target::X86_64
+        {
             return Err("Win32 guest bindings require a Linux x86-64 consumer".into());
+        }
+        if app.is_some() && target != Target::X86_64 {
+            return Err("paired guest bindings require an x86-64 consumer".into());
         }
         if (!self.implementations.is_empty() || !self.typed.is_empty())
             && self.com_outputs.is_none()
@@ -237,14 +247,15 @@ impl Bindgen {
                 &self.optional,
             )?;
             if let Some(app) = app {
-                let (code, pe) = contract.wow64(
+                let (code, pe) = contract.paired(
                     self.dynamic.as_deref().unwrap(),
                     &self.optional,
                     &metadata.bytes,
                     app.slot,
+                    app.width,
                 )?;
                 let mut changed = write_changed(&output.with_extension("winmd"), &metadata.bytes)?;
-                changed |= write_pair(&output, code, pe, app)?;
+                changed |= write_pair(&output, code, pe, app, selection, true)?;
                 return Ok(changed);
             }
             let (mut code, libraries) = if let Some(name) = &self.dynamic {
@@ -278,7 +289,7 @@ impl Bindgen {
                         .collect(),
                 )
             } else {
-                let mut code = contract.guest(guest::Mode::Layout)?;
+                let mut code = contract.guest(guest::Mode::Layout, crate::Paired::Pe32)?;
                 guest::add_pointer(&mut code, false);
                 (code, String::new())
             };
@@ -303,6 +314,7 @@ impl Bindgen {
             .filters(&self.filters)
             .output(output.with_extension("raw.rs"))
             .write_diff();
+        let width = app.as_ref().map(|a| a.width);
         let com = crate::com::extend(
             &mut raw,
             &self.filters,
@@ -310,7 +322,7 @@ impl Bindgen {
             self.com_outputs.as_deref(),
             (&self.implementations, &self.typed),
             &output,
-            app.is_some(),
+            width,
         )?;
         if self.guest32 || app.is_some() {
             let mode = if self.guest32 {
@@ -318,11 +330,16 @@ impl Bindgen {
             } else {
                 guest::Mode::App
             };
-            let mut guest = guest::lower_with_sdk(&raw, mode, &com.records)?;
+            let width = width.unwrap_or(crate::Paired::Pe32);
+            let mut guest = guest::lower_paired(&raw, mode, &com.records, width)?;
             guest.c_checks.insert_str(0, &com.checks);
             for name in &self.filters {
                 if !guest.names.contains(short_name(name)) {
-                    return Err(format!("missing {name} for Win32 x86 guest").into());
+                    let guest_name = match width {
+                        crate::Paired::Pe32 => "Win32 x86 guest",
+                        crate::Paired::Pe64 => "Win64 PE64 guest",
+                    };
+                    return Err(format!("missing {name} for {guest_name}").into());
                 }
             }
             if let Some(app) = app {
@@ -332,9 +349,9 @@ impl Bindgen {
                     .map(|s| short_name(s))
                     .chain(com.calls.keys().map(String::as_str))
                     .collect();
-                let pe = calls::generate(&mut guest, &requested, app.slot, &com)?;
+                let pe = calls::generate(&mut guest, &requested, app.slot, &com, app.width)?;
                 guest.code.push_str(&com.surface);
-                return write_pair(&output, guest.code, pe, app);
+                return write_pair(&output, guest.code, pe, app, selection, false);
             }
             guest::add_pointer(&mut guest.code, false);
             write_changed(&output.with_extension("imports.txt"), "")?;
@@ -367,6 +384,10 @@ impl Bindgen {
     }
 }
 
+fn is_macos_pe64_target() -> bool {
+    env::var("TARGET").as_deref() == Ok("x86_64-apple-darwin")
+}
+
 fn native_prelude(code: &mut String, selection: Option<(&str, &str)>) {
     if let Some((backend, memory)) = selection {
         code.push_str(&format!(
@@ -383,12 +404,39 @@ fn write_pair(
     mut code: String,
     pe: calls::Pe,
     app: &mut app::Pairing,
+    selection: Option<(&str, &str)>,
+    with_errors: bool,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    guest::add_pointer(&mut code, true);
-    code.push_str("\n#[allow(unused_imports)] pub use ::winelib::wow64 as mem;\n");
+    match app.width {
+        crate::Paired::Pe32 => {
+            guest::add_pointer(&mut code, true);
+            code.push_str("\n#[allow(unused_imports)] pub use ::winelib::wow64 as mem;\n");
+        }
+        crate::Paired::Pe64 => {
+            if with_errors {
+                guest::add_errors(&mut code, true);
+            }
+            if selection.is_some() {
+                native_prelude(&mut code, selection);
+            } else {
+                code.push_str("\n#[allow(unused_imports)] pub use ::winelib::native as mem;\n");
+            }
+        }
+    }
     app.register(&pe, &code);
-    let mut changed = write_changed(&output.with_extension("pe32.h"), pe.header)?;
-    changed |= write_changed(&output.with_extension("pe32.libs"), pe.libraries)?;
+    let ext = match app.width {
+        crate::Paired::Pe32 => "pe32",
+        crate::Paired::Pe64 => "pe64",
+    };
+    let header_base = app.header_path.as_deref().unwrap_or(output);
+    if let Some(parent) = header_base.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut changed = write_changed(&header_base.with_extension(format!("{ext}.h")), pe.header)?;
+    changed |= write_changed(
+        &header_base.with_extension(format!("{ext}.libs")),
+        pe.libraries,
+    )?;
     changed |= write_changed(&output.with_extension("imports.txt"), "")?;
     changed |= write_changed(output, code)?;
     Ok(changed)

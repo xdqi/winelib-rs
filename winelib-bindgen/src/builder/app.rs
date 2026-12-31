@@ -2,7 +2,14 @@
 //! enumerating OUT_DIR: Cargo keeps obsolete files across build script runs.
 use super::{calls, valid_name, write_changed, Bindgen};
 use crate::Target;
-use std::{collections::BTreeSet, env, fmt::Write, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    fmt::{self, Write},
+    fs, io,
+    path::{Component, Path, PathBuf},
+    sync::Mutex,
+};
 
 const RESERVED_MODULES: &[&str] = &[
     "callback",
@@ -107,17 +114,35 @@ impl App {
         println!("cargo::rustc-check-cfg=cfg(winelib_app)");
         println!("cargo::rustc-cfg=winelib_app");
         let out = env::var_os("OUT_DIR").expect("app requires Cargo's OUT_DIR");
-        self.generate(Path::new(&out), target, memory)
+        let pe64 = target == "x86_64" && super::is_macos_pe64_target();
+        self.generate_for(Path::new(&out), target, memory, pe64)
             .unwrap_or_else(|e| panic!("winelib-bindgen: {e}"));
+        if pe64 {
+            println!("cargo::rustc-cfg=winelib_pe64");
+        }
     }
 
+    #[cfg(test)]
     fn generate(
         &self,
         out: &Path,
         target: &str,
         memory: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        validate_side("win64", &self.win64, false)?;
+        self.generate_for(out, target, memory, false)
+    }
+
+    fn generate_for(
+        &self,
+        out: &Path,
+        target: &str,
+        memory: &str,
+        paired_win64: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if paired_win64 && target != "x86_64" {
+            return Err("paired Win64 app requires WINELIB_TARGET=x86_64".into());
+        }
+        validate_side("win64", &self.win64, paired_win64)?;
         validate_side("win32", &self.win32, true)?;
         let (need_win64, need_win32, paired_win32) = match target {
             "x86_64" => (true, false, false),
@@ -137,7 +162,7 @@ impl App {
         let mut rust = format!(
             "const _: () = assert!(::winelib::matches_selection({target:?}, {memory:?}));\n"
         );
-        if need_win64 {
+        if need_win64 && !paired_win64 {
             rust.push_str(
                 r#"#[allow(unused_imports, dead_code)]
 pub mod win64 {
@@ -164,6 +189,33 @@ pub mod win64 {
                 )?;
             }
             rust.push_str("}\n");
+        }
+        if need_win64 && paired_win64 {
+            rust.push_str(
+                r#"#[allow(unused_imports, dead_code)]
+pub mod win64 {
+    pub use ::winelib::wow64_callback as callback;
+    pub use ::winelib::native as mem;
+    pub const IS_WIN64: bool = true;
+    pub const IS_WIN32: bool = false;
+    pub const POINTER_WIDTH: usize = 64;
+    pub use ::winelib::__winelib_keep as on_win64;
+    pub use ::winelib::__winelib_drop as on_win32;
+    pub use ::winelib::__winelib_select_win64 as select_abi;
+"#,
+            );
+            let mut body = String::new();
+            let (tag, count) = generate_paired_with(
+                &dir,
+                &self.win64,
+                "    ",
+                &mut body,
+                crate::Paired::Pe64,
+                Some(memory),
+            )?;
+            rust.push_str(&body);
+            rust.push_str("}\n");
+            write_changed(&out.join("winelib_pe64.rs"), pe64_entry_file(tag, count))?;
         }
         if need_win32 && !paired_win32 {
             rust.push_str(
@@ -208,7 +260,14 @@ pub mod win32 {
 "#,
             );
             let mut body = String::new();
-            let (tag, count) = generate_paired(&dir, &self.win32, "    ", &mut body)?;
+            let (tag, count) = generate_paired_with(
+                &dir,
+                &self.win32,
+                "    ",
+                &mut body,
+                crate::Paired::Pe32,
+                None,
+            )?;
             rust.push_str(&body);
             rust.push_str("}\n");
             writeln!(
@@ -254,16 +313,78 @@ fn validate_side(
     Ok(())
 }
 
-fn generate_paired(
+fn bridge_ext(width: crate::Paired) -> &'static str {
+    match width {
+        crate::Paired::Pe32 => "pe32",
+        crate::Paired::Pe64 => "pe64",
+    }
+}
+
+fn push_bridge_slot(
+    header: &mut String,
+    table: &mut Vec<String>,
+    slot: usize,
+    dynamic: Option<&str>,
+    ext: &str,
+) -> fmt::Result {
+    let dispatch = if let Some(api) = dynamic {
+        writeln!(header, "#include \"slot{slot}.{ext}.h\"")?;
+        format!("winelib_{api}_dispatch")
+    } else {
+        let dispatch = format!("winelib_system_dispatch_{slot}");
+        writeln!(
+            header,
+            "#define winelib_wow64_dispatch {dispatch}\n#include \"slot{slot}.{ext}.h\"\n#undef winelib_wow64_dispatch"
+        )?;
+        dispatch
+    };
+    table.push(format!("(uintptr_t){dispatch}"));
+    Ok(())
+}
+
+fn write_bridge_files(
+    dir: &Path,
+    mut header: String,
+    version: u32,
+    tag: u32,
+    count: u32,
+    table: &[String],
+    libraries: &BTreeSet<String>,
+) -> io::Result<bool> {
+    writeln!(
+        header,
+        "#define WINELIB_BRIDGE_VERSION {version}u\n#define WINELIB_TAG {tag}u\n#define WINELIB_COUNT {count}u\n#define WINELIB_DISPATCHERS {}",
+        table.join(", ")
+    )
+    .expect("string formatting cannot fail");
+    let mut changed = write_changed(&dir.join("bridge.h"), header)?;
+    let libs: String = libraries.iter().map(String::as_str).collect();
+    changed |= write_changed(&dir.join("bridge.libs"), libs)?;
+    Ok(changed)
+}
+
+fn pe64_entry_file(tag: u32, count: u32) -> String {
+    format!(
+        "#[allow(dead_code)]\nconst __WINELIB_TAG: u32 = {tag};\n#[allow(dead_code)]\nconst __WINELIB_COUNT: u32 = {count};\n"
+    )
+}
+
+fn generate_paired_with(
     dir: &Path,
     entries: &[(String, Bindgen)],
     indent: &str,
     rust: &mut String,
+    width: crate::Paired,
+    memory: Option<&str>,
 ) -> Result<(u32, u32), Box<dyn std::error::Error>> {
     let count = u32::try_from(entries.len())?;
+    let ext = bridge_ext(width);
     let mut header = String::new();
     let mut table = Vec::new();
-    let mut pair = Pairing::default();
+    let mut pair = Pairing {
+        width,
+        ..Default::default()
+    };
     for (slot, (name, binding)) in entries.iter().enumerate() {
         pair.slot = slot;
         binding
@@ -276,36 +397,144 @@ fn generate_paired(
             r#"{indent}#[allow(dead_code, non_camel_case_types, non_snake_case, non_upper_case_globals, clippy::upper_case_acronyms, clippy::type_complexity)]
 {indent}pub mod {name} {{ include!("winelib/slot{slot}.rs"); }}"#
         )?;
-        let dispatch = if let Some(api) = &binding.dynamic {
-            writeln!(header, "#include \"slot{slot}.pe32.h\"")?;
-            format!("winelib_{api}_dispatch")
-        } else {
-            let dispatch = format!("winelib_system_dispatch_{slot}");
-            writeln!(
-                header,
-                "#define winelib_wow64_dispatch {dispatch}\n#include \"slot{slot}.pe32.h\"\n#undef winelib_wow64_dispatch"
-            )?;
-            dispatch
-        };
-        table.push(format!("(uintptr_t){dispatch}"));
+        push_bridge_slot(&mut header, &mut table, slot, binding.dynamic.as_deref(), ext)?;
     }
     // Include ordering, ABI layouts, callbacks and export policy in the
     // pairing key. It detects accidental mixups, not malicious input.
-    let tag = calls::tag(format!(
-        "app-v3:worker-handshake:{rust}:{header}:{:?}",
-        pair.keys
-    ));
-    writeln!(
-        header,
-        "#define WINELIB_BRIDGE_VERSION 3u\n#define WINELIB_TAG {tag}u\n#define WINELIB_COUNT {count}u\n#define WINELIB_DISPATCHERS {}",
-        table.join(", ")
-    )?;
-    write_changed(&dir.join("bridge.h"), header)?;
-    write_changed(
-        &dir.join("bridge.libs"),
-        pair.libraries.into_iter().collect::<String>(),
-    )?;
+    let (version, tag) = match width {
+        crate::Paired::Pe32 => (
+            3u32,
+            calls::tag(format!(
+                "app-v3:worker-handshake:{rust}:{header}:{:?}",
+                pair.keys
+            )),
+        ),
+        crate::Paired::Pe64 => (
+            4u32,
+            calls::tag(format!(
+                "app-v4:{}:worker-handshake:{rust}:{header}:{:?}",
+                memory.unwrap_or_default(),
+                pair.keys
+            )),
+        ),
+    };
+    write_bridge_files(dir, header, version, tag, count, &table, &pair.libraries)?;
     Ok((tag, count))
+}
+
+static PE64_SESSION: Mutex<BTreeMap<PathBuf, Pe64Session>> = Mutex::new(BTreeMap::new());
+
+#[derive(Default)]
+struct Pe64Session {
+    slots: Vec<Pe64Slot>,
+}
+
+struct Pe64Slot {
+    output: PathBuf,
+    dynamic: Option<String>,
+    libraries: BTreeSet<String>,
+    header_key: u32,
+    code_key: u32,
+}
+
+fn normalize_path(path: &Path) -> io::Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()?.join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn write_pe64_builder(
+    binding: &Bindgen,
+    memory: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let output_raw = match &binding.output {
+        Some(path) => path.clone(),
+        None => PathBuf::from(env::var_os("OUT_DIR").ok_or("set OUT_DIR or call .output()")?)
+            .join("bindings.rs"),
+    };
+    let output_key = normalize_path(&output_raw)?;
+    let out_root = match env::var_os("OUT_DIR") {
+        Some(out) => normalize_path(Path::new(&out))?,
+        None => output_key
+            .parent()
+            .ok_or("output path requires a parent directory")?
+            .to_path_buf(),
+    };
+    write_pe64_builder_with(binding, &out_root, &output_key, memory)
+}
+
+fn write_pe64_builder_with(
+    binding: &Bindgen,
+    out_root: &Path,
+    output_key: &Path,
+    memory: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let mut sessions = PE64_SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let existing = sessions.get(out_root);
+    let existing_idx = existing.and_then(|s| s.slots.iter().position(|slot| slot.output == output_key));
+    let slot = existing_idx.unwrap_or_else(|| existing.map_or(0, |s| s.slots.len()));
+    if let Some(api) = &binding.dynamic {
+        if let Some(session) = existing {
+            if session.slots.iter().enumerate().any(|(i, s)| {
+                Some(i) != existing_idx && s.dynamic.as_deref() == Some(api.as_str())
+            }) {
+                return Err(format!("duplicate win64 API {api}").into());
+            }
+        }
+    }
+    let dir = out_root.join("winelib");
+    let mut pairing = Pairing {
+        slot,
+        width: crate::Paired::Pe64,
+        header_path: Some(dir.join(format!("slot{slot}.rs"))),
+        ..Default::default()
+    };
+    let mut changed = binding.generate(Some(&mut pairing), Some(("x86_64", memory)))?;
+    let (header_key, code_key) = pairing.keys.pop().ok_or("missing PE64 pairing key")?;
+    let entry = Pe64Slot {
+        output: output_key.to_path_buf(),
+        dynamic: binding.dynamic.clone(),
+        libraries: pairing.libraries,
+        header_key,
+        code_key,
+    };
+    let session = sessions.entry(out_root.to_path_buf()).or_default();
+    if let Some(idx) = existing_idx {
+        session.slots[idx] = entry;
+    } else {
+        session.slots.push(entry);
+    }
+    let count = u32::try_from(session.slots.len())?;
+    let mut header = String::new();
+    let mut table = Vec::with_capacity(session.slots.len());
+    let mut libraries = BTreeSet::new();
+    let mut slot_keys = Vec::with_capacity(session.slots.len());
+    for (idx, item) in session.slots.iter().enumerate() {
+        libraries.extend(item.libraries.iter().cloned());
+        slot_keys.push((&item.output, item.header_key, item.code_key));
+        push_bridge_slot(&mut header, &mut table, idx, item.dynamic.as_deref(), "pe64")?;
+    }
+    let tag = calls::tag(format!("builder-v4:{memory}:{header}:{slot_keys:?}"));
+    changed |= write_bridge_files(&dir, header, 4, tag, count, &table, &libraries)?;
+    changed |= write_changed(&out_root.join("winelib_pe64.rs"), pe64_entry_file(tag, count))?;
+    Ok(changed)
 }
 
 /// Select system and/or dynamic bindings for `#[winelib::main]`.
@@ -386,7 +615,8 @@ impl Wow64App {
         let mut rust = format!(
             "const _: () = assert!(::winelib::matches_selection(\"wow64\", {memory:?}));\n"
         );
-        let (tag, count) = generate_paired(&dir, &self.0, "", &mut rust)?;
+        let (tag, count) =
+            generate_paired_with(&dir, &self.0, "", &mut rust, crate::Paired::Pe32, None)?;
         writeln!(
             rust,
             "#[allow(dead_code)]\nconst __WINELIB_TAG: u32 = {tag};\n#[allow(dead_code)]\nconst __WINELIB_COUNT: u32 = {count};"
@@ -399,6 +629,8 @@ impl Wow64App {
 #[derive(Default)]
 pub(super) struct Pairing {
     pub(super) slot: usize,
+    pub(super) width: crate::Paired,
+    pub(super) header_path: Option<PathBuf>,
     libraries: BTreeSet<String>,
     keys: Vec<(u32, u32)>,
 }
@@ -603,5 +835,180 @@ mod tests {
         assert!(!i386_dir.join("winelib/bridge.h").exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn app_generates_pe64_win64_tree_and_validates_duplicate_apis() {
+        let root = env::temp_dir().join(format!("winelib-pe64-app-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let mut sys = builder();
+        sys.filters(["GetCurrentThreadId", "GetTickCount64"]);
+        let mut dyn_api = builder();
+        dyn_api
+            .abi(
+                r#"pub type Scale = unsafe extern "system" fn(i32, i32) -> i32;
+                   pub mod exports { pub use super::Scale as scale; }"#,
+            )
+            .dynamic_library_name("Sample");
+
+        let dup_err = app()
+            .win64_bindings("a", &dyn_api)
+            .win64_bindings("b", &dyn_api)
+            .generate_for(&root.join("dup"), "x86_64", "native", true)
+            .unwrap_err()
+            .to_string();
+        assert!(dup_err.contains("duplicate win64 API Sample"), "{dup_err}");
+
+        let pe64_dir = root.join("pe64");
+        app()
+            .win64_bindings("win", &sys)
+            .win64_bindings("sample", &dyn_api)
+            .generate_for(&pe64_dir, "x86_64", "native", true)
+            .unwrap();
+
+        let winelib_rs = fs::read_to_string(pe64_dir.join("winelib.rs")).unwrap();
+        assert!(winelib_rs.contains(r#"matches_selection("x86_64", "native")"#));
+        assert!(winelib_rs.contains("pub mod win64"));
+        assert!(winelib_rs.contains("pub use ::winelib::wow64_callback as callback;"));
+        assert!(winelib_rs.contains("pub use ::winelib::native as mem;"));
+        assert!(winelib_rs.contains("pub mod win"));
+        assert!(winelib_rs.contains("pub mod sample"));
+        assert!(!winelib_rs.contains("__WINELIB_TAG"));
+        assert!(!winelib_rs.contains("__WINELIB_COUNT"));
+
+        let pe64_rs = fs::read_to_string(pe64_dir.join("winelib_pe64.rs")).unwrap();
+        assert!(pe64_rs.contains("const __WINELIB_TAG: u32 ="));
+        assert!(pe64_rs.contains("const __WINELIB_COUNT: u32 = 2;"));
+
+        let bridge_h = fs::read_to_string(pe64_dir.join("winelib/bridge.h")).unwrap();
+        assert!(bridge_h.contains("#define winelib_wow64_dispatch winelib_system_dispatch_0"));
+        assert!(bridge_h.contains("#include \"slot0.pe64.h\""));
+        assert!(bridge_h.contains("#include \"slot1.pe64.h\""));
+        assert!(bridge_h.contains("#define WINELIB_BRIDGE_VERSION 4u"));
+        assert!(bridge_h.contains("#define WINELIB_COUNT 2u"));
+        assert!(bridge_h.contains("(uintptr_t)winelib_system_dispatch_0, (uintptr_t)winelib_Sample_dispatch"));
+        assert_eq!(
+            fs::read_to_string(pe64_dir.join("winelib/bridge.libs")).unwrap(),
+            "-lkernel32\n"
+        );
+        let slot0_rs = fs::read_to_string(pe64_dir.join("winelib/slot0.rs")).unwrap();
+        assert!(slot0_rs.contains("pub use ::winelib::native as mem;"));
+        assert!(!slot0_rs.contains("matches_selection"));
+        assert!(pe64_dir.join("winelib/slot0.pe64.h").exists());
+        assert!(pe64_dir.join("winelib/slot1.pe64.h").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pe64_builder_aggregates_slots_and_is_idempotent() {
+        if let Ok(dir_str) = env::var("WINELIB_PE64_BUILDER_CHILD") {
+            let dir = Path::new(&dir_str);
+            let abi = r#"
+                pub type Scale = unsafe extern "system" fn(i32, i32) -> i32;
+                pub mod exports {
+                    pub use super::Scale as scale_v1;
+                    pub use super::Scale as scale_v2;
+                }
+            "#;
+            let mut sample = builder();
+            sample
+                .abi(abi)
+                .dynamic_library_name("Sample")
+                .optional("scale_v1")
+                .optional("scale_v2");
+            assert!(sample.write());
+
+            let mut windows = builder();
+            windows
+                .filters(["GetCurrentThreadId", "GetLastError"])
+                .output(dir.join("windows.rs"));
+            assert!(windows.write());
+
+            let mut strict = builder();
+            strict
+                .abi(abi)
+                .dynamic_library_name("Strict")
+                .filter("scale_v2")
+                .output(dir.join("strict.rs"));
+            assert!(strict.write());
+
+            assert_eq!(
+                fs::read(dir.join("bindings.winmd")).unwrap(),
+                fs::read(dir.join("strict.winmd")).unwrap(),
+            );
+
+            // Rewriting the first builder keeps its slot and returns false.
+            assert!(!sample.write());
+
+            // A duplicate dynamic API at another output fails before mutating bridge files.
+            let before_h = fs::read_to_string(dir.join("winelib/bridge.h")).unwrap();
+            let before_pe64 = fs::read_to_string(dir.join("winelib_pe64.rs")).unwrap();
+            let dup_out = dir.join("dup.rs");
+            let mut dup = builder();
+            dup.abi(abi)
+                .dynamic_library_name("Sample")
+                .output(&dup_out);
+            let err = dup.try_write().unwrap_err().to_string();
+            assert!(err.contains("duplicate win64 API Sample"), "{err}");
+            assert!(!dup_out.exists());
+            assert_eq!(
+                fs::read_to_string(dir.join("winelib/bridge.h")).unwrap(),
+                before_h
+            );
+            assert_eq!(
+                fs::read_to_string(dir.join("winelib_pe64.rs")).unwrap(),
+                before_pe64
+            );
+            return;
+        }
+
+        let dir = env::temp_dir().join(format!("winelib-pe64-builder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+
+        let output = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--nocapture",
+                "--exact",
+                "builder::app::tests::pe64_builder_aggregates_slots_and_is_idempotent",
+            ])
+            .env("WINELIB_PE64_BUILDER_CHILD", &dir)
+            .env("OUT_DIR", &dir)
+            .env("TARGET", "x86_64-apple-darwin")
+            .env("WINELIB_TARGET", "x86_64")
+            .env_remove("WINELIB_MEMORY")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        assert!(stdout.contains("cargo::rustc-cfg=winelib_pe64"), "{stdout}");
+
+        let bridge_h = fs::read_to_string(dir.join("winelib/bridge.h")).unwrap();
+        assert!(bridge_h.contains("#define WINELIB_BRIDGE_VERSION 4u"));
+        assert!(bridge_h.contains("#define WINELIB_COUNT 3u"));
+        assert!(bridge_h.contains(
+            "(uintptr_t)winelib_Sample_dispatch, (uintptr_t)winelib_system_dispatch_1, (uintptr_t)winelib_Strict_dispatch"
+        ));
+        assert_eq!(
+            fs::read_to_string(dir.join("winelib/bridge.libs")).unwrap(),
+            "-lkernel32\n"
+        );
+        let pe64_rs = fs::read_to_string(dir.join("winelib_pe64.rs")).unwrap();
+        assert!(pe64_rs.contains("const __WINELIB_COUNT: u32 = 3;"));
+        let bindings = fs::read_to_string(dir.join("bindings.rs")).unwrap();
+        assert!(bindings.contains(r#"matches_selection("x86_64", "native")"#));
+        assert!(!bindings.contains("pub fn close("));
+        assert!(!bindings.contains("allow(dead_code)"));
+        assert!(dir.join("windows.rs").exists());
+        assert!(dir.join("strict.rs").exists());
+        assert!(dir.join("winelib/slot0.pe64.h").exists());
+        assert!(dir.join("winelib/slot1.pe64.h").exists());
+        assert!(dir.join("winelib/slot2.pe64.h").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

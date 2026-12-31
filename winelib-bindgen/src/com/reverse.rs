@@ -10,18 +10,18 @@ pub(super) fn generate(
     names: &[String],
     selected: &[Interface],
     items: &[Item],
-    paired: bool,
+    paired: Option<crate::Paired>,
     typed: &super::typed::Methods,
 ) -> Result<String, String> {
     if names.is_empty() {
         return Ok(String::new());
     }
-    let callback_attr: syn::Path = if paired {
+    let callback_attr: syn::Path = if paired.is_some() {
         parse_quote!(::winelib::wow64_callback)
     } else {
         parse_quote!(::winelib::native_callback)
     };
-    let guest = paired.then(|| Types::new(items, Mode::App));
+    let guest = paired.map(|w| Types::new(items, Mode::App, w));
     let mut seen = BTreeSet::new();
     let mut file: syn::File = parse_quote! { #[allow(unused_imports)] use super::*; };
     for name in names {
@@ -113,7 +113,7 @@ pub(super) fn generate(
     let mut source = include_str!("../implement.rs.in")
         .replace(
             "@CALLBACK@",
-            if paired {
+            if paired.is_some() {
                 "wow64_callback"
             } else {
                 "native_callback"
@@ -121,7 +121,7 @@ pub(super) fn generate(
         )
         .replace(
             "@REQUIRE@",
-            if paired {
+            if paired == Some(crate::Paired::Pe32) {
                 "require_wow64"
             } else {
                 "require_native"

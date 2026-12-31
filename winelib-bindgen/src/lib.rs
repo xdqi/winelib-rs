@@ -24,6 +24,29 @@ use syn::{
 
 const IMPORT_PREFIX: &str = "__winelib_";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Paired {
+    #[default]
+    Pe32,
+    Pe64,
+}
+
+impl Paired {
+    pub(crate) const fn target(self) -> Target {
+        match self {
+            Self::Pe32 => Target::I386,
+            Self::Pe64 => Target::X86_64,
+        }
+    }
+
+    pub(crate) const fn ptr_size(self) -> usize {
+        match self {
+            Self::Pe32 => 4,
+            Self::Pe64 => 8,
+        }
+    }
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }

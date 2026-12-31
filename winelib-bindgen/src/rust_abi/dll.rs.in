@@ -5,9 +5,7 @@
 /// Sharing this owner does not make the DLL thread-safe.
 pub struct @API@ {
     module: u32,
-    // A required-only contract has no presence probes.
-    #[allow(dead_code)]
-    available: u32,
+    @AVAILABLE_FIELD@
 }
 
 #[allow(non_snake_case, clippy::too_many_arguments, clippy::type_complexity)]
@@ -37,7 +35,7 @@ impl @API@ {
     }
 
     unsafe fn @LOAD_HELPER@(path: &str, tag: u32) -> winelib_error::Result<Self> {
-        ::winelib::thread::require_wow64();
+        ::winelib::thread::@REQUIRE@();
         if path.is_empty() || path.contains('\0') || path.len() > 3 * 32767 {
             return Err(winelib_error::Error::InvalidPath);
         }
@@ -61,7 +59,7 @@ impl @API@ {
             let name = *exports.get((high - 1) as usize).ok_or(winelib_error::Error::ProtocolMismatch)?;
             return Err(winelib_error::Error::MissingExport { name, code: winelib_error::Win32Error(reply.last_error) });
         }
-        Ok(Self { module, available: high })
+        Ok(Self { module @AVAILABLE_INIT@ })
     }
 
     fn __release(&mut self) -> winelib_error::Result<()> {
@@ -78,18 +76,11 @@ impl @API@ {
         Ok(())
     }
 
-    /// Consume the binding on a live Wine thread. Resident modules stay loaded.
-    /// Drop is best-effort and skips retirement outside a live Wine scope.
-    ///
-    /// # Errors
-    ///
-    /// Reports dispatch, reply validation or unload errors. The binding is
-    /// consumed even on failure; do not retry a possibly completed unload.
-    pub fn close(mut self) -> winelib_error::Result<()> { self.__release() }
+    @CLOSE_METHOD@
 
     @METHODS@
 }
 
 impl Drop for @API@ {
-    fn drop(&mut self) { if !::winelib::thread::active_wow64() { return; } let _ = self.__release(); }
+    fn drop(&mut self) { if !::winelib::thread::@ACTIVE@() { return; } let _ = self.__release(); }
 }

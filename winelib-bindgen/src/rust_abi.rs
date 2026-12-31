@@ -178,8 +178,9 @@ impl Metadata {
 }
 
 impl Contract {
-    pub(super) fn guest(self, mode: guest::Mode) -> Result<String, String> {
-        let guest = guest::lower(&prettyplease::unparse(&self.types), mode)?;
+    pub(super) fn guest(self, mode: guest::Mode, width: crate::Paired) -> Result<String, String> {
+        let guest =
+            guest::lower_paired(&prettyplease::unparse(&self.types), mode, &BTreeSet::new(), width)?;
         Ok(guest.code)
     }
 

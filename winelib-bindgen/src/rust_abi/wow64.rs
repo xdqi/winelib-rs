@@ -25,6 +25,7 @@ fn c_arguments(params: Vec<String>) -> String {
 
 struct Pair {
     types: Types,
+    width: crate::Paired,
     app_slot: usize,
     tags: BTreeSet<u32>,
     key: String,
@@ -70,11 +71,13 @@ impl Pair {
             c_args.push(match slot {
                 Slot::Integer(t) => format!("({t})words[{word}]"),
                 Slot::Pointer => {
-                    writeln!(
-                        checks,
-                        "        if (words[{word}] > UINT32_MAX) goto reject;"
-                    )
-                    .unwrap();
+                    if self.width == crate::Paired::Pe32 {
+                        writeln!(
+                            checks,
+                            "        if (words[{word}] > UINT32_MAX) goto reject;"
+                        )
+                        .unwrap();
+                    }
                     format!("(void *)(uintptr_t)words[{word}]")
                 }
             });
@@ -109,6 +112,10 @@ impl Pair {
         };
         let (output, result) = calls::return_clause(output, result);
         let doc = super::export_doc(mask != 0);
+        let require: syn::Path = match self.width {
+            crate::Paired::Pe32 => parse_quote!(::winelib::thread::require_wow64),
+            crate::Paired::Pe64 => parse_quote!(::winelib::thread::require_native),
+        };
         Ok(parse_quote! {
             #[doc = #doc]
             /// A failed checked conversion or unrecoverable bridge error aborts.
@@ -118,7 +125,7 @@ impl Pair {
             /// Uphold the DLL contract, including concurrency, affinity, and
             /// lifetimes of guest memory, code and callback registrations.
             pub unsafe fn #name(&self, #(#params),*) #output {
-                ::winelib::thread::require_wow64();
+                #require();
                 #check
                 let __reply = #call;
                 #result
@@ -127,28 +134,128 @@ impl Pair {
     }
 }
 
+fn collect_type_refs(
+    ty: &Type,
+    defs: &BTreeMap<String, (Ident, &Type)>,
+    fields: &BTreeMap<String, Vec<&Type>>,
+    seen: &mut BTreeSet<String>,
+    queue: &mut Vec<String>,
+) {
+    match ty {
+        Type::Path(p) => {
+            if let Some(id) = p.path.get_ident() {
+                let name = id.to_string();
+                if (defs.contains_key(&name) || fields.contains_key(&name))
+                    && seen.insert(name.clone())
+                {
+                    queue.push(name);
+                }
+            }
+            for seg in &p.path.segments {
+                if let PathArguments::AngleBracketed(args) = &seg.arguments {
+                    for arg in &args.args {
+                        if let GenericArgument::Type(inner) = arg {
+                            collect_type_refs(inner, defs, fields, seen, queue);
+                        }
+                    }
+                }
+            }
+        }
+        Type::Ptr(p) => collect_type_refs(&p.elem, defs, fields, seen, queue),
+        Type::Array(a) => collect_type_refs(&a.elem, defs, fields, seen, queue),
+        Type::Paren(p) => collect_type_refs(&p.elem, defs, fields, seen, queue),
+        Type::Group(g) => collect_type_refs(&g.elem, defs, fields, seen, queue),
+        Type::BareFn(f) => {
+            for input in &f.inputs {
+                collect_type_refs(&input.ty, defs, fields, seen, queue);
+            }
+            if let ReturnType::Type(_, out) = &f.output {
+                collect_type_refs(out, defs, fields, seen, queue);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn referenced_aliases(contract: &Contract) -> Vec<Ident> {
+    let mut defs = BTreeMap::new();
+    let mut fields = BTreeMap::new();
+    for item in &contract.types.items {
+        match item {
+            Item::Type(t) => {
+                defs.insert(t.ident.to_string(), (t.ident.clone(), &*t.ty));
+            }
+            Item::Struct(s) => {
+                fields.insert(
+                    s.ident.to_string(),
+                    s.fields.iter().map(|f| &f.ty).collect(),
+                );
+            }
+            Item::Union(u) => {
+                fields.insert(
+                    u.ident.to_string(),
+                    u.fields.named.iter().map(|f| &f.ty).collect(),
+                );
+            }
+            _ => {}
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut queue = Vec::new();
+    for alias in contract.exports.values() {
+        let name = alias.to_string();
+        if defs.contains_key(&name) && seen.insert(name.clone()) {
+            queue.push(name);
+        }
+    }
+    for field_tys in fields.values() {
+        for &ty in field_tys {
+            collect_type_refs(ty, &defs, &fields, &mut seen, &mut queue);
+        }
+    }
+    while let Some(name) = queue.pop() {
+        if let Some((_, ty)) = defs.get(&name) {
+            collect_type_refs(ty, &defs, &fields, &mut seen, &mut queue);
+        } else if let Some(field_tys) = fields.get(&name) {
+            for &ty in field_tys {
+                collect_type_refs(ty, &defs, &fields, &mut seen, &mut queue);
+            }
+        }
+    }
+    defs.into_iter()
+        .filter(|(name, _)| seen.contains(name))
+        .map(|(_, (id, _))| id)
+        .collect()
+}
+
 impl Contract {
-    pub(crate) fn wow64(
+    pub(crate) fn paired(
         self,
         name: &str,
         optional: &BTreeSet<String>,
         metadata: &[u8],
         app_slot: usize,
+        width: crate::Paired,
     ) -> Result<(String, calls::Pe), String> {
         self.api_name(name)?;
         if optional.len() > 32 {
             return Err("WoW64 supports at most 32 optional exports per binding".into());
         }
-        let types = Types::new(&self.types.items, guest::Mode::App);
+        let types = Types::new(&self.types.items, guest::Mode::App, width);
         // Include type layouts and symbol policy in every dispatch key. A stale
         // client must not silently use a table with different slot assignments.
         let fingerprint = calls::tag(metadata);
-        let mut key = format!("dll-v2:{name}:{fingerprint}");
+        let prefix = match width {
+            crate::Paired::Pe32 => "dll-v2",
+            crate::Paired::Pe64 => "dll-pe64-v4",
+        };
+        let mut key = format!("{prefix}:{name}:{fingerprint}");
         for symbol in self.exports.keys() {
             write!(key, ":{symbol}:{}", u8::from(optional.contains(symbol))).unwrap();
         }
         let mut pair = Pair {
             types,
+            width,
             app_slot,
             key,
             tags: BTreeSet::new(),
@@ -163,10 +270,9 @@ impl Contract {
         let mut exports = String::new();
         for (index, (symbol, alias)) in self.exports.iter().enumerate() {
             let probe = format!("has_{symbol}");
-            if matches!(
-                symbol.as_str(),
-                "load" | "load_resident" | "close" | "__release"
-            ) || (optional.contains(symbol) && self.exports.contains_key(&probe))
+            if matches!(symbol.as_str(), "load" | "load_resident" | "__release")
+                || (width == crate::Paired::Pe32 && symbol == "close")
+                || (optional.contains(symbol) && self.exports.contains_key(&probe))
             {
                 return Err(format!("export {symbol} conflicts with a generated method"));
             }
@@ -193,12 +299,49 @@ impl Contract {
         }
         let count = self.exports.len();
         let load_helper = self.load_helper();
-        let mut code = self.guest(guest::Mode::App)?;
+        let alias_refs: Vec<syn::Stmt> = referenced_aliases(&self)
+            .into_iter()
+            .map(|id| parse_quote!(let _: fn(&#id) = |_| {};))
+            .collect();
+        let mut code = self.guest(guest::Mode::App, width)?;
+        if !alias_refs.is_empty() {
+            let check_aliases: syn::File = parse_quote! {
+                const _: () = { #(#alias_refs)* };
+            };
+            code.push_str(&prettyplease::unparse(&check_aliases));
+        }
         let methods: syn::File = parse_quote! { #(#methods)* };
+        let (require, active) = match width {
+            crate::Paired::Pe32 => ("require_wow64", "active_wow64"),
+            crate::Paired::Pe64 => ("require_native", "active_native"),
+        };
+        let (available_field, available_init) = if optional.is_empty() {
+            ("", "")
+        } else {
+            ("available: u32,", ", available: high")
+        };
+        let close_method = match width {
+            crate::Paired::Pe32 => {
+                "/// Consume the binding on a live Wine thread. Resident modules stay loaded.\n\
+                 /// Drop is best-effort and skips retirement outside a live Wine scope.\n\
+                 ///\n\
+                 /// # Errors\n\
+                 ///\n\
+                 /// Reports dispatch, reply validation or unload errors. The binding is\n\
+                 /// consumed even on failure; do not retry a possibly completed unload.\n\
+                 pub fn close(mut self) -> winelib_error::Result<()> { self.__release() }"
+            }
+            crate::Paired::Pe64 => "",
+        };
         let host = include_str!("dll.rs.in")
             .replace("@SLOT@", &app_slot.to_string())
             .replace("@API@", name)
             .replace("@LOAD_HELPER@", &load_helper)
+            .replace("@REQUIRE@", require)
+            .replace("@ACTIVE@", active)
+            .replace("@AVAILABLE_FIELD@", available_field)
+            .replace("@AVAILABLE_INIT@", available_init)
+            .replace("@CLOSE_METHOD@", close_method)
             .replace("@OPEN@", &open.to_string())
             .replace("@RESIDENT@", &resident.to_string())
             .replace("@CLOSE@", &close.to_string())
@@ -208,7 +351,7 @@ impl Contract {
             &syn::parse_file(&host).map_err(|e| e.to_string())?,
         ));
         let header = include_str!("dll.h.in")
-            .replace("@REPLY@", include_str!("../reply.h.in"))
+            .replace("@REPLY@", &calls::reply_header(width))
             .replace("@OPEN@", &format!("{open}u"))
             .replace("@RESIDENT@", &format!("{resident}u"))
             .replace("@CLOSE@", &format!("{close}u"))
@@ -224,5 +367,84 @@ impl Contract {
                 libraries: "-lkernel32\n".into(),
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn paired_pe64_contract_emits_64bit_slots_and_omits_pe32_surface() {
+        let dir = std::env::temp_dir().join(format!("winelib-pe64-abi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let source = r#"
+            pub type Hook = unsafe extern "system" fn(*mut core::ffi::c_void) -> usize;
+            pub type Unused = u32;
+            #[repr(C)]
+            pub struct Row {
+                pub len: usize,
+                pub name: *const u8,
+                pub hook: Option<Hook>,
+            }
+            pub type Visit =
+                unsafe extern "system" fn(*const Row, Option<Hook>, *mut core::ffi::c_void) -> usize;
+            pub type Scale = unsafe extern "system" fn(isize, usize) -> isize;
+            pub mod exports {
+                pub use super::Visit as visit;
+                pub use super::Scale as scale;
+            }
+        "#;
+        let metadata = Metadata::parse(source).unwrap();
+        let optional = BTreeSet::from(["scale".to_owned()]);
+        let contract = metadata
+            .project(&dir.join("opt.raw.rs"), &BTreeSet::new(), &optional)
+            .unwrap();
+        let (opt_code, opt_pe) = contract
+            .paired("Sample", &optional, &metadata.bytes, 0, crate::Paired::Pe64)
+            .unwrap();
+
+        assert!(opt_pe.header.contains("WINELIB_PE64_REPLY_V4"));
+        assert!(opt_pe.header.contains("sizeof(void *) == 8"));
+        // Only the opaque module ID in words[2] keeps its > UINT32_MAX bounds check;
+        // pointer arguments in words[3..] do not (while dll.h.in keeps ==/!= UINT32_MAX caps).
+        assert_eq!(opt_pe.header.matches("> UINT32_MAX").count(), 1);
+        assert!(opt_pe.header.contains("if (words[2] > UINT32_MAX"));
+        assert!(!opt_pe.header.contains("words[3] > UINT32_MAX"));
+        assert!(!opt_pe.header.contains("words[4] > UINT32_MAX"));
+        assert!(!opt_pe.header.contains("words[5] > UINT32_MAX"));
+        assert!(opt_code.contains("::winelib::thread::require_native()"));
+        assert!(opt_code.contains("::winelib::thread::active_native()"));
+        assert!(opt_code.contains("available: u32"));
+        assert!(opt_code.contains("Callback64<"));
+        assert!(opt_code.contains("pub unsafe fn scale(&self, arg0: isize, arg1: usize) -> Option<isize>"));
+        assert!(!opt_code.contains("Ptr32") && !opt_code.contains("ConstPtr32"));
+        assert!(!opt_code.contains("allow(dead_code)"));
+        assert!(!opt_code.contains("pub fn close("));
+        assert!(!opt_code.contains("require_wow64") && !opt_code.contains("active_wow64"));
+        assert!(opt_code.contains("fn(&Hook)"));
+        assert!(opt_code.contains("fn(&Visit)"));
+        assert!(opt_code.contains("fn(&Scale)"));
+        assert!(!opt_code.contains("fn(&Unused)"));
+
+        let req_contract = metadata
+            .project(&dir.join("req.raw.rs"), &BTreeSet::new(), &BTreeSet::new())
+            .unwrap();
+        let (req_code, _) = req_contract
+            .paired(
+                "Strict",
+                &BTreeSet::new(),
+                &metadata.bytes,
+                1,
+                crate::Paired::Pe64,
+            )
+            .unwrap();
+        assert!(!req_code.contains("available"));
+        assert!(!req_code.contains("allow(dead_code)"));
+        assert!(!req_code.contains("pub fn close("));
+        let _ = Path::new(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

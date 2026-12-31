@@ -1,21 +1,24 @@
-//! Select PE32 declarations but emit only data that an ELF64 process can store.
+//! Select PE32 or PE64 declarations and lower them for a 64-bit host process.
 pub(crate) use crate::projection::Mode;
 use crate::projection::Types;
-use crate::{render, Import, Target};
+use crate::{render, Import, Paired, Target};
 use std::collections::BTreeSet;
 use syn::{parse_quote, Attribute, Field, Item};
 
-// The consumer is x86-64. Leaving a selected x86 cfg in the output would
+// The consumer is x86-64. Leaving a selected target cfg in the output would
 // silently discard that definition when rustc compiles the guest records.
-fn select(attrs: &mut Vec<Attribute>) -> Result<bool, String> {
-    let enabled = Target::I386.enabled(attrs)?;
+fn select(attrs: &mut Vec<Attribute>, target: Target) -> Result<bool, String> {
+    let enabled = target.enabled(attrs)?;
     attrs.retain(|a| !a.path().is_ident("cfg"));
     Ok(enabled)
 }
 
-fn fields(fields: &mut syn::punctuated::Punctuated<Field, syn::Token![,]>) -> Result<(), String> {
+fn fields(
+    fields: &mut syn::punctuated::Punctuated<Field, syn::Token![,]>,
+    target: Target,
+) -> Result<(), String> {
     for mut field in std::mem::take(fields) {
-        if select(&mut field.attrs)? {
+        if select(&mut field.attrs, target)? {
             fields.push(field);
         }
     }
@@ -30,22 +33,25 @@ pub(super) struct Guest {
     pub c_checks: String,
 }
 
+#[cfg(test)]
 pub(super) fn lower(raw: &str, mode: Mode) -> Result<Guest, String> {
-    lower_with_sdk(raw, mode, &BTreeSet::new())
+    lower_paired(raw, mode, &BTreeSet::new(), Paired::Pe32)
 }
 
-pub(super) fn lower_with_sdk(
+pub(super) fn lower_paired(
     raw: &str,
     mode: Mode,
     records: &BTreeSet<String>,
+    width: Paired,
 ) -> Result<Guest, String> {
+    let target = width.target();
     let mut file = syn::parse_file(raw).map_err(|e| e.to_string())?;
     let mut names = BTreeSet::new();
     let mut imports = Vec::new();
     for mut item in std::mem::take(&mut file.items) {
         let name = match &mut item {
             Item::Macro(m) if m.mac.path == parse_quote!(windows_link::link) => {
-                if select(&mut m.attrs)? {
+                if select(&mut m.attrs, target)? {
                     let import = m.mac.parse_body::<Import>().map_err(|e| e.to_string())?;
                     names.insert(import.sig.ident.to_string());
                     imports.push(import);
@@ -53,32 +59,32 @@ pub(super) fn lower_with_sdk(
                 continue;
             }
             Item::Struct(s) => {
-                if !select(&mut s.attrs)? {
+                if !select(&mut s.attrs, target)? {
                     continue;
                 }
                 match &mut s.fields {
-                    syn::Fields::Named(f) => fields(&mut f.named)?,
-                    syn::Fields::Unnamed(f) => fields(&mut f.unnamed)?,
+                    syn::Fields::Named(f) => fields(&mut f.named, target)?,
+                    syn::Fields::Unnamed(f) => fields(&mut f.unnamed, target)?,
                     syn::Fields::Unit => (),
                 }
                 &s.ident
             }
             Item::Union(u) => {
-                if !select(&mut u.attrs)? {
+                if !select(&mut u.attrs, target)? {
                     continue;
                 }
-                fields(&mut u.fields.named)?;
+                fields(&mut u.fields.named, target)?;
                 &u.ident
             }
             Item::Type(t) => {
-                if !select(&mut t.attrs)? {
+                if !select(&mut t.attrs, target)? {
                     continue;
                 }
                 &t.ident
             }
             // Keep sys zero initializers, but not host pointer helpers or constants.
             Item::Impl(i) => {
-                if select(&mut i.attrs)?
+                if select(&mut i.attrs, target)?
                     && i.trait_
                         .as_ref()
                         .is_some_and(|(_, p, _)| p.is_ident("Default"))
@@ -88,14 +94,14 @@ pub(super) fn lower_with_sdk(
                 continue;
             }
             Item::Const(_) => continue,
-            _ => return Err("unexpected item in guest32 WinMD output".into()),
+            _ => return Err("unexpected item in guest WinMD output".into()),
         };
         names.insert(name.to_string());
         file.items.push(item);
     }
-    let types = Types::new(&file.items, mode);
+    let types = Types::new(&file.items, mode, width);
     let (checks, c_checks) =
-        crate::layout::checks_with_sdk(&file.items, Target::I386, Some(&types), records)?;
+        crate::layout::checks_with_sdk(&file.items, target, Some(&types), records)?;
     if mode == Mode::App {
         crate::projection::helpers(&mut file.items, Some(&types))?;
     }
@@ -123,7 +129,7 @@ pub(super) fn lower_with_sdk(
         }
     }
     file.items.extend(checks);
-    // Natural i64/f64 alignment on x86-64 already matches Windows x86.
+    // Natural i64/f64 alignment on x86-64 already matches Windows x86 and x64.
     let code = render(file, Target::X86_64);
     Ok(Guest {
         code,
@@ -223,5 +229,76 @@ mod tests {
         ] {
             assert!(lower(raw, Mode::Layout).is_err(), "{raw}");
         }
+    }
+
+    #[test]
+    fn lower_paired_pe64_preserves_64bit_pointers_and_omits_pe32_bounds_checks() {
+        let raw = r#"
+            #[cfg(target_pointer_width = "32")]
+            windows_link::link!("USER32.dll" "system" "GetWindowLongW" fn GetWindowLongPtrW(hwnd: *mut core::ffi::c_void, index: i32) -> i32);
+            #[cfg(target_pointer_width = "64")]
+            windows_link::link!("USER32.dll" "system" fn GetWindowLongPtrW(hwnd: *mut core::ffi::c_void, index: i32) -> isize);
+            windows_link::link!("KERNEL32.dll" "system" fn EnumSystemLocalesW(cb: Option<unsafe extern "system" fn(*mut u16) -> i32>, flags: u32) -> i32);
+            #[repr(C)]
+            pub struct PairRecord {
+                pub ptr: *mut u8,
+                pub len: usize,
+                pub cb: Option<unsafe extern "system" fn(isize) -> usize>,
+            }
+        "#;
+        let mut guest = lower_paired(raw, Mode::App, &BTreeSet::new(), Paired::Pe64).unwrap();
+        let requested = BTreeSet::from(["GetWindowLongPtrW", "EnumSystemLocalesW"]);
+        let pe = crate::calls::generate(
+            &mut guest,
+            &requested,
+            0,
+            &crate::com::Projection::default(),
+            Paired::Pe64,
+        )
+        .unwrap();
+        assert!(guest.code.contains("pub ptr: *mut u8"), "{}", guest.code);
+        assert!(guest.code.contains("pub len: usize"), "{}", guest.code);
+        assert!(
+            guest
+                .code
+                .contains("pub cb: ::winelib::wow64::Callback64<fn(isize) -> usize>"),
+            "{}",
+            guest.code
+        );
+        assert!(
+            guest
+                .code
+                .contains("size_of:: < PairRecord > () == 24usize"),
+            "{}",
+            guest.code
+        );
+        assert!(
+            guest
+                .code
+                .contains("offset_of!(PairRecord, cb) == 16usize"),
+            "{}",
+            guest.code
+        );
+        assert!(
+            guest
+                .code
+                .contains("pub unsafe fn GetWindowLongPtrW(hwnd: *mut core::ffi::c_void, index: i32) -> isize"),
+            "{}",
+            guest.code
+        );
+        assert!(
+            guest
+                .code
+                .contains("cb: Option<::winelib::wow64::Token<fn(*mut u16) -> i32>>"),
+            "{}",
+            guest.code
+        );
+        assert!(!guest.code.contains("Ptr32") && !guest.code.contains("ConstPtr32"));
+        assert!(pe.header.contains("WINELIB_PE64_REPLY_V4"));
+        assert!(pe.header.contains("sizeof(void *) == 8"));
+        assert!(pe.header.contains("GetWindowLongPtrW((void *)(uintptr_t)words[2], (int32_t)words[3])"));
+        assert!(!pe.header.contains("UINT32_MAX"));
+        assert!(!pe.header.contains("GetWindowLongW("));
+        assert_eq!(pe.libraries, "-lkernel32\n-luser32\n");
     }
 }

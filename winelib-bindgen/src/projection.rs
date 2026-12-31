@@ -1,6 +1,6 @@
 //! The original WinMD signature is the source of both the Rust input and its
 //! representation in memory. Never classify a value by its lowered slot.
-use crate::calls::Slot;
+use crate::{calls::Slot, Paired};
 use std::collections::BTreeMap;
 use syn::{
     parse_quote, Expr, GenericArgument, Ident, Item, PathArguments, ReturnType, Type, TypeBareFn,
@@ -15,6 +15,7 @@ pub(crate) enum Mode {
 pub(crate) struct Types {
     pub aliases: BTreeMap<String, Type>,
     mode: Mode,
+    width: Paired,
 }
 
 enum Meaning<'a> {
@@ -65,7 +66,7 @@ pub(super) fn opaque(name: &str) -> bool {
 }
 
 impl Types {
-    pub fn new(items: &[Item], mode: Mode) -> Self {
+    pub fn new(items: &[Item], mode: Mode, width: Paired) -> Self {
         let aliases = items
             .iter()
             .filter_map(|item| match item {
@@ -73,7 +74,11 @@ impl Types {
                 _ => None,
             })
             .collect();
-        Self { aliases, mode }
+        Self {
+            aliases,
+            mode,
+            width,
+        }
     }
 
     fn meaning<'a>(&'a self, mut ty: &'a Type) -> Result<Meaning<'a>, String> {
@@ -97,12 +102,12 @@ impl Types {
                         }
                     }
                     if p.path.segments.iter().any(|s| !s.arguments.is_none()) {
-                        return Err(format!("unsupported generic guest32 type: {ty:?}"));
+                        return Err(format!("unsupported generic guest type: {ty:?}"));
                     }
                     let name = last.ident.to_string();
                     if let Some(alias) = self.aliases.get(&name) {
                         remaining = remaining.checked_sub(1).ok_or("cyclic WoW64 type alias")?;
-                        handle |= opaque(&name);
+                        handle |= self.width == Paired::Pe32 && opaque(&name);
                         ty = alias;
                         continue;
                     }
@@ -117,7 +122,7 @@ impl Types {
                             .and_then(|abi| abi.name.as_ref())
                             .is_none_or(|abi| abi.value() != "system")
                     {
-                        return Err("unsupported guest32 callback convention".into());
+                        return Err("unsupported guest callback convention".into());
                     }
                     return Ok(Meaning::Callback(f, nullable));
                 }
@@ -125,7 +130,7 @@ impl Types {
             }
         }
         if nullable {
-            return Err("unsupported guest32 Option type".into());
+            return Err("unsupported guest Option type".into());
         }
         if handle {
             if matches!(ty, Type::Ptr(_)) {
@@ -151,8 +156,16 @@ impl Types {
                     "i8" => "int8_t",
                     "u16" => "uint16_t",
                     "i16" => "int16_t",
-                    "u32" | "usize" => "uint32_t",
-                    "i32" | "isize" => "int32_t",
+                    "u32" => "uint32_t",
+                    "i32" => "int32_t",
+                    "usize" => match self.width {
+                        Paired::Pe32 => "uint32_t",
+                        Paired::Pe64 => "uint64_t",
+                    },
+                    "isize" => match self.width {
+                        Paired::Pe32 => "int32_t",
+                        Paired::Pe64 => "int64_t",
+                    },
                     "u64" => "uint64_t",
                     "i64" => "int64_t",
                     _ => return Err(format!("unsupported WoW64 value type {name}")),
@@ -185,7 +198,10 @@ impl Types {
             }
             Meaning::Callback(f, nullable) => {
                 if !app {
-                    return Ok(parse_quote!(u32));
+                    return Ok(match self.width {
+                        Paired::Pe32 => parse_quote!(u32),
+                        Paired::Pe64 => parse_quote!(u64),
+                    });
                 }
                 let args = f
                     .inputs
@@ -198,7 +214,10 @@ impl Types {
                 };
                 let signature: Type = parse_quote!(fn(#(#args),*) -> #ret);
                 return Ok(if stored {
-                    parse_quote!(::winelib::wow64::Callback32<#signature>)
+                    match self.width {
+                        Paired::Pe32 => parse_quote!(::winelib::wow64::Callback32<#signature>),
+                        Paired::Pe64 => parse_quote!(::winelib::wow64::Callback64<#signature>),
+                    }
                 } else if nullable {
                     parse_quote!(Option<::winelib::wow64::Token<#signature>>)
                 } else {
@@ -212,12 +231,12 @@ impl Types {
             Type::Ptr(ptr) => {
                 let elem = self.project(&ptr.elem, true, depth + 1)?;
                 if ptr.mutability.is_some() {
-                    if stored {
+                    if stored && self.width == Paired::Pe32 {
                         parse_quote!(Ptr32<#elem>)
                     } else {
                         parse_quote!(*mut #elem)
                     }
-                } else if stored {
+                } else if stored && self.width == Paired::Pe32 {
                     parse_quote!(ConstPtr32<#elem>)
                 } else {
                     parse_quote!(*const #elem)
@@ -230,15 +249,15 @@ impl Types {
             }
             Type::Paren(t) => self.project(&t.elem, stored, depth + 1)?,
             Type::Path(p) if p.qself.is_none() => {
-                if stored && p.path.is_ident("usize") {
+                if self.width == Paired::Pe32 && stored && p.path.is_ident("usize") {
                     parse_quote!(u32)
-                } else if stored && p.path.is_ident("isize") {
+                } else if self.width == Paired::Pe32 && stored && p.path.is_ident("isize") {
                     parse_quote!(i32)
                 } else {
                     original.clone()
                 }
             }
-            _ => return Err(format!("unsupported guest32 type: {original:?}")),
+            _ => return Err(format!("unsupported guest type: {original:?}")),
         })
     }
 
@@ -257,23 +276,62 @@ impl Types {
     }
 
     pub fn pack(&self, ty: &Type, arg: &Ident, site: &str) -> Result<Expr, String> {
+        let slot = self.slot(ty)?;
         let expr = self.convert(ty, parse_quote!(#arg), site)?;
-        if matches!(self.meaning(ty)?, Meaning::Handle(_)) {
+        let meaning = self.meaning(ty)?;
+        if matches!(meaning, Meaning::Handle(_)) {
             return Ok(parse_quote!(u64::from((#expr).0)));
         }
-        Ok(match self.slot(ty)? {
-            Slot::Pointer => parse_quote!(u64::from((#expr).addr())),
-            Slot::Integer("uint64_t") => expr,
-            Slot::Integer(_) => parse_quote!((#expr) as u64),
+        Ok(match (self.width, slot) {
+            (Paired::Pe32, Slot::Pointer) => parse_quote!(u64::from((#expr).addr())),
+            (Paired::Pe64, Slot::Pointer) => {
+                if matches!(meaning, Meaning::Callback(..)) {
+                    parse_quote!((#expr).addr())
+                } else {
+                    parse_quote!((#expr).addr() as u64)
+                }
+            }
+            (_, Slot::Integer("uint64_t"))
+                if matches!(meaning, Meaning::Other(t) if *t == parse_quote!(u64)) =>
+            {
+                expr
+            }
+            (_, Slot::Integer(_)) => parse_quote!((#expr) as u64),
         })
     }
 
-    // PE32 code pointers returned by Windows are not host tokens. Keep them
+    // PE32/PE64 code pointers returned by Windows are not host tokens. Keep them
     // typed but non-callable; unlike incoming callbacks they need no identity.
     pub fn result(&self, ty: &Type, value: Expr, site: &str) -> Result<(Type, Expr), String> {
+        let output = self.surface(ty)?;
+        if self.width == Paired::Pe64 {
+            let expr = match self.meaning(ty)? {
+                Meaning::Handle(_) => unreachable!("PE64 does not project handles"),
+                Meaning::Callback(..) => {
+                    return Ok((
+                        self.stored(ty)?,
+                        parse_quote!(::winelib::wow64::Callback64::from_addr(#value)),
+                    ))
+                }
+                Meaning::Other(Type::Ptr(p)) if p.mutability.is_some() => {
+                    parse_quote!(::core::ptr::with_exposed_provenance_mut((#value) as usize))
+                }
+                Meaning::Other(Type::Ptr(_)) => {
+                    parse_quote!(::core::ptr::with_exposed_provenance((#value) as usize))
+                }
+                Meaning::Other(t) if *t == parse_quote!(isize) => {
+                    parse_quote!((#value) as isize)
+                }
+                Meaning::Other(t) if *t == parse_quote!(usize) => {
+                    parse_quote!((#value) as usize)
+                }
+                Meaning::Other(t) if *t == parse_quote!(u64) => value,
+                _ => parse_quote!((#value) as #output),
+            };
+            return Ok((output, expr));
+        }
         let checked: Expr = parse_quote!(<u32 as ::core::convert::TryFrom<u64>>::try_from(#value)
             .unwrap_or_else(|_| ::winelib::fatal(format_args!("{}: invalid PE32 address {:#x}", #site, #value))));
-        let output = self.surface(ty)?;
         let expr = match self.meaning(ty)? {
             Meaning::Handle(_) => parse_quote!(::winelib::wow64::Handle((#checked) as usize)),
             Meaning::Callback(..) => {

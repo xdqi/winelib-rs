@@ -1,5 +1,5 @@
-//! Lower the same selected WinMD signatures to both halves of a WoW64 call.
-use crate::{export_name, guest, projection::Types, valid_name, Import, Target};
+//! Lower the same selected WinMD signatures to both halves of a paired bridge call.
+use crate::{export_name, guest, projection::Types, valid_name, Import, Paired};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use syn::{parse_quote, Expr, FnArg, ItemFn, Pat, ReturnType, Type};
@@ -16,11 +16,23 @@ pub(crate) enum Slot {
 }
 
 impl Slot {
-    fn encoding(self) -> &'static str {
-        match self {
-            Self::Integer(name) => name,
-            Self::Pointer => "ptr32",
+    fn encoding(self, width: Paired) -> &'static str {
+        match (self, width) {
+            (Self::Integer(name), _) => name,
+            (Self::Pointer, Paired::Pe32) => "ptr32",
+            (Self::Pointer, Paired::Pe64) => "ptr64",
         }
+    }
+}
+
+pub(crate) fn reply_header(width: Paired) -> String {
+    let raw = include_str!("reply.h.in");
+    match width {
+        Paired::Pe32 => raw.to_owned(),
+        Paired::Pe64 => raw
+            .replace("WINELIB_WOW64_REPLY_V2", "WINELIB_PE64_REPLY_V4")
+            .replace("sizeof(void *) == 4", "sizeof(void *) == 8")
+            .replace("\"PE32 reply v2\"", "\"PE64 reply v4\""),
     }
 }
 
@@ -48,6 +60,7 @@ fn method(
     types: &Types,
     app_slot: usize,
     com: &crate::com::Projection,
+    width: Paired,
 ) -> Result<Method, String> {
     let Import {
         dll,
@@ -58,12 +71,12 @@ fn method(
     let name = sig.ident.clone();
     let dll = dll.value().to_ascii_lowercase();
     let lib = dll.strip_suffix(".dll").ok_or("not a DLL")?;
-    let export = export_name(Target::I386, lib, &name.to_string(), renamed)?;
+    let export = export_name(width.target(), lib, &name.to_string(), renamed)?;
     if name != export.as_str() {
         crate::user32_pointer_signature(&mut sig)?;
     }
     if abi.value() != "system" || !valid_name(lib) || !valid_name(&export) {
-        return Err(format!("unsupported WoW64 import {dll}!{export}"));
+        return Err(format!("unsupported paired import {dll}!{export}"));
     }
     let mut inputs = sig.inputs;
     let mut packed = Vec::<Expr>::new();
@@ -82,22 +95,29 @@ fn method(
         packed.push(types.pack(&arg.ty, ident, &format!("{name}.{ident}"))?);
         *arg.ty = types.surface(&arg.ty)?;
         let word = i + 2;
-        encodings.push(kind.encoding());
+        encodings.push(kind.encoding(width));
         unpacked.push(match kind {
             Slot::Integer(ty) => format!("({ty})words[{word}]"),
             Slot::Pointer => {
-                writeln!(
-                    checks,
-                    "        if (words[{word}] > UINT32_MAX) goto invalid;"
-                )
-                .unwrap();
+                if width == Paired::Pe32 {
+                    writeln!(
+                        checks,
+                        "        if (words[{word}] > UINT32_MAX) goto invalid;"
+                    )
+                    .unwrap();
+                }
                 format!("(void *)(uintptr_t)words[{word}]")
             }
         });
     }
     let call = if lib == "winelib_com" {
         let (interface, method) = com.calls.get(&export).ok_or("unknown COM slot")?;
-        checks.push_str("        if (!words[2] || (words[2] & 3u)) goto invalid;\n");
+        let align_mask = width.ptr_size() - 1;
+        writeln!(
+            checks,
+            "        if (!words[2] || (words[2] & {align_mask}u)) goto invalid;"
+        )
+        .unwrap();
         format!(
             "(({interface} *)(uintptr_t)words[2])->lpVtbl->{method}({})",
             unpacked.join(", ")
@@ -124,20 +144,28 @@ fn method(
                 output,
                 value,
                 format!("reply.value = {cast}{call};"),
-                kind.encoding(),
+                kind.encoding(width),
             )
         }
     };
     let signature = encodings.join(",");
+    let proto = match width {
+        Paired::Pe32 => "wow64-v2",
+        Paired::Pe64 => "pe64-v4",
+    };
     let tag = tag(format!(
-        "wow64-v2:{name}:{lib}!{export}({signature})->{encoding}"
+        "{proto}:{name}:{lib}!{export}({signature})->{encoding}"
     ));
     let size = 8 * (2 + inputs.len());
     let case = format!("    case 0x{tag:08x}u:\n        if (size != {size}) goto invalid;\n{checks}        SetLastError(incoming);\n        {assignment}\n        break;\n");
     let call = invoke(app_slot, &name, tag, &packed);
     let (ret, value) = return_clause(ret, value);
+    let doc = match width {
+        Paired::Pe32 => "Dispatch a Windows call through the paired PE32 bridge on this thread.",
+        Paired::Pe64 => "Dispatch a Windows call through the paired PE64 bridge on this thread.",
+    };
     let rust = parse_quote! {
-        /// Dispatch a Windows call through the paired PE32 bridge on this thread.
+        #[doc = #doc]
         /// The result is the API's own return value. A bridge failure aborts.
         ///
         /// # Safety
@@ -180,6 +208,7 @@ pub(super) fn generate(
     requested: &BTreeSet<&str>,
     app_slot: usize,
     com: &crate::com::Projection,
+    width: Paired,
 ) -> Result<Pe, String> {
     let mut methods = Vec::new();
     let mut cases = String::new();
@@ -192,9 +221,10 @@ pub(super) fn generate(
             continue;
         }
         words = words.max(2 + import.sig.inputs.len());
-        let m = method(import, &guest.types, app_slot, com).map_err(|e| format!("{name}: {e}"))?;
+        let m = method(import, &guest.types, app_slot, com, width)
+            .map_err(|e| format!("{name}: {e}"))?;
         if !tags.insert(m.tag) {
-            return Err(format!("duplicate WoW64 dispatch key for {name}"));
+            return Err(format!("duplicate bridge dispatch key for {name}"));
         }
         if m.library != "winelib_com" {
             libraries.insert(m.library);
@@ -203,13 +233,16 @@ pub(super) fn generate(
         methods.push(m.rust);
     }
     if methods.is_empty() {
-        return Err("wow64 requires at least one Win32 function".into());
+        return Err(match width {
+            Paired::Pe32 => "wow64 requires at least one Win32 function".into(),
+            Paired::Pe64 => "pe64 requires at least one Windows function".into(),
+        });
     }
     let host = parse_quote! { #(#methods)* };
     guest.code.push_str(&prettyplease::unparse(&host));
     let header = include_str!("dispatch.h.in")
         .replace("@CHECKS@", &guest.c_checks)
-        .replace("@REPLY@", include_str!("reply.h.in"))
+        .replace("@REPLY@", &reply_header(width))
         .replace("@WORDS@", &words.to_string())
         .replace("@CASES@", &cases);
     let mut flags = String::new();

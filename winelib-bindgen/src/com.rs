@@ -283,7 +283,7 @@ pub(crate) fn extend(
     outputs: Option<&[(String, String)]>,
     options: (&[String], &[MethodSelection]),
     out: &Path,
-    paired: bool,
+    paired: Option<crate::Paired>,
 ) -> Result<Projection, String> {
     let (implementations, typed) = options;
     let mut projection = Projection::default();
@@ -361,6 +361,7 @@ pub(crate) fn extend(
             fields.next().ok_or("empty COM interface")?.ty = parse_quote!(IUnknown_Vtbl);
         }
         let inherited = prefix.iter_mut().filter(|_| name != "IUnknown");
+        let stride = paired.map_or(4, crate::Paired::ptr_size);
         let mut size = 0;
         for (declaring, field) in owners.iter().zip(inherited.chain(fields)) {
             let id = field
@@ -370,13 +371,13 @@ pub(crate) fn extend(
                 .to_string();
             let selected = wanted.remove(&id);
             let offset = size;
-            size += 4;
+            size += stride;
             if !field.attrs.is_empty() || !crate::valid_name(&id) {
                 return Err(format!("unsupported COM slot {name}.{id}"));
             }
             if !i.sink && !selected {
                 // Keep the native layout, not a callable unselected method.
-                if !paired {
+                if paired.is_none() {
                     if hidden.contains(&id) {
                         let mut placeholder = format!("__winelib_slot_{offset}");
                         while !names.insert(placeholder.clone()) {
@@ -444,13 +445,13 @@ pub(crate) fn extend(
                 {
                     return Err("duplicate COM method".into());
                 }
-                if paired {
+                if paired.is_some() {
                     // Logical import replaced by a named SDK call before linking.
                     extra.items.push(parse_quote!(windows_link::link!("winelib_com.dll" "system" fn #ident(#(#args),*) -> #ret);));
                 } else {
                     let params =
                         (0..args.len()).map(|k| syn::Ident::new(&format!("arg{k}"), ident.span()));
-                    let member: syn::Expr = if name != "IUnknown" && offset / 4 < prefix_len {
+                    let member: syn::Expr = if name != "IUnknown" && offset / stride < prefix_len {
                         parse_quote!((*vt).base__.#slot)
                     } else {
                         parse_quote!((*vt).#slot)
@@ -473,7 +474,7 @@ pub(crate) fn extend(
         if !wanted.is_empty() {
             return Err(format!("unknown methods on {name}: {wanted:?}"));
         }
-        if i.sink || (!paired && name != "IUnknown") {
+        if i.sink || (paired.is_none() && name != "IUnknown") {
             if name == "IUnknown" {
                 return Err("IUnknown already has a vtable".into());
             }
@@ -531,7 +532,7 @@ impl Projection {
         md: &Metadata,
         selections: &[Interface],
         outputs: &[(String, String)],
-        paired: bool,
+        paired: Option<crate::Paired>,
         reverse: &str,
     ) -> Result<(), String> {
         for method in [
@@ -545,7 +546,7 @@ impl Projection {
         }
         let mut module = String::from("\n#[allow(non_snake_case, dead_code)] pub mod com {\n");
         module.push_str(include_str!("com.rs.in"));
-        module.push_str(if paired {
+        module.push_str(if paired == Some(crate::Paired::Pe32) {
             "type Slot = ::winelib::Ptr32<c_void>; fn unpack(p: Slot) -> *mut c_void { p.as_ptr() }\n"
         } else {
             "type Slot = *mut c_void; fn unpack(p: Slot) -> *mut c_void { p }\n"

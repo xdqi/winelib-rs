@@ -57,7 +57,11 @@ impl Methods {
     pub fn get(&self, name: &str, method: &Ident) -> Option<&Method> {
         self.methods.get(&(name.into(), method.to_string()))
     }
-    pub fn forward(&self, filters: &BTreeSet<String>, paired: bool) -> Result<String, String> {
+    pub fn forward(
+        &self,
+        filters: &BTreeSet<String>,
+        paired: Option<crate::Paired>,
+    ) -> Result<String, String> {
         if let Some((name, id)) = self.pending.keys().next() {
             return Err(format!("unavailable typed COM method {name}.{id}"));
         }
@@ -75,7 +79,7 @@ impl Methods {
             {
                 code.push_str(include_str!("alloc_bstr.rs.in"));
             }
-            code.push_str(if paired {
+            code.push_str(if paired == Some(crate::Paired::Pe32) {
                 "fn check_units(p: *const u16, n: usize) { unsafe { ::winelib::ConstPtr32::try_from_ptr(p).and_then(|p| p.try_with_slice(n as u32, |_| ())).expect(\"invalid BSTR extent\"); } }\n"
             } else { "fn check_units(_: *const u16, _: usize) {}\n" });
         }
