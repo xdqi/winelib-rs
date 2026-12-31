@@ -1,8 +1,9 @@
 //! Drive real generated win64 callback entries from a local Rust caller.
 extern crate self as winelib;
-pub use runtime::{abi, callback, fatal, implement, matches_selection, native};
+pub use runtime::{abi, callback, fatal, implement, matches_selection, native, native_callback};
 pub mod thread {
     pub fn require() {}
+    pub fn require_native() {}
 }
 #[allow(
     dead_code,

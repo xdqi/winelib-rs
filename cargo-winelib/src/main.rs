@@ -31,6 +31,7 @@
 //!   not Wine or additional DLLs.
 //! - Set `WINELIB_WINE_ROOT` to the Wine installation prefix, not the Wine
 //!   user prefix. See the [setup and linking guide](https://github.com/xdqi/winelib-rs/blob/v0.2.0/docs/guide.md#quick-start).
+mod dual;
 mod image;
 mod link;
 mod manifest;
@@ -47,7 +48,7 @@ use std::{
 };
 use winelib_bindgen::Target;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "cargo winelib <build|run> [--target x86_64|i386|wow64] [--memory native|mixed|low31|low32] [--single-elf] [--release] [--manifest-path PATH] [--frozen]\nWoW64 only: [--dll PATH]... [--large-address-aware|--no-large-address-aware]";
+const HELP: &str = "cargo winelib <build|run> [--target x86_64|i386|wow64|dual] [--memory native|mixed|low31|low32] [--single-elf] [--release] [--manifest-path PATH] [--frozen] [-- <args>...]\nWoW64/dual only: [--dll PATH]... [--large-address-aware|--no-large-address-aware]";
 fn check(c: &mut Command) -> Result<()> {
     let status = c.status()?;
     if !status.success() {
@@ -88,8 +89,13 @@ fn run() -> Result<()> {
     let mut single = false;
     let mut release = false;
     let mut lock = "--offline";
+    let mut app_args = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--" if launch => {
+                app_args.extend(args);
+                break;
+            }
             "--manifest-path" => manifest = PathBuf::from(args.next().ok_or(HELP)?),
             "--target" | "--memory" => {
                 let input = if arg == "--target" {
@@ -121,10 +127,12 @@ fn run() -> Result<()> {
         Selection::discover(&manifest, lock, target.as_deref(), memory.as_deref(), laa)?;
     let arch = selection.arch();
     let wow64 = selection.target == "wow64";
-    if wow64 {
+    let dual = selection.is_dual();
+    let has_wow64 = selection.has_wow64();
+    if has_wow64 {
         options.validate()?;
     } else if !options.dlls.is_empty() {
-        return Err("--dll requires --target wow64".into());
+        return Err("--dll requires --target wow64 or --target dual".into());
     }
     eprintln!(
         "Winelib selection: {}/{}",
@@ -151,7 +159,7 @@ fn run() -> Result<()> {
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return Err("unsupported crate name".into());
     }
-    let wine = wine::Wine::discover(launch, wow64)?;
+    let wine = wine::Wine::discover(launch, has_wow64)?;
     eprintln!("Wine: {}", wine.root.display());
     let root = Path::new(
         info["target_directory"]
@@ -159,7 +167,9 @@ fn run() -> Result<()> {
             .ok_or("target directory")?,
     )
     .join("winelib")
-    .join(if wow64 {
+    .join(if dual {
+        "dual"
+    } else if wow64 {
         "wow64"
     } else if arch == Target::I386 {
         "i386"
@@ -183,13 +193,22 @@ fn run() -> Result<()> {
     if release {
         cmd.arg("--release");
     }
-    let tools = if wow64 {
-        Some(wow64::Tools::configure(
+    enum BackendTools {
+        Native,
+        Wow64(wow64::Tools),
+        Dual(dual::Tools),
+    }
+    let tools = if dual {
+        BackendTools::Dual(dual::Tools::configure(
+            &wine, &mut cmd, release, selection, single,
+        )?)
+    } else if wow64 {
+        BackendTools::Wow64(wow64::Tools::configure(
             &wine, &mut cmd, release, selection, single,
         )?)
     } else {
         cmd.args(["--crate-type", "staticlib"]);
-        None
+        BackendTools::Native
     };
     let mut configured = std::collections::BTreeSet::new();
     let mut runtimes = std::collections::BTreeSet::new();
@@ -223,8 +242,10 @@ fn run() -> Result<()> {
                 .map(PathBuf::from);
         }
     }
-    if !runtimes.is_subset(&configured) || (wow64 && !configured.contains(&pkg["id"].to_string())) {
-        return Err("missing Winelib selection in runtime or WoW64 build.rs; rebuild with a matching generator".into());
+    if !runtimes.is_subset(&configured)
+        || (has_wow64 && !configured.contains(&pkg["id"].to_string()))
+    {
+        return Err("missing Winelib selection in runtime or WoW64/dual build.rs; rebuild with a matching generator".into());
     }
     let artifact =
         artifact.ok_or_else(|| format!("Cargo returned no {suffix} artifact for {name}"))?;
@@ -244,22 +265,40 @@ fn run() -> Result<()> {
         if single {
             fs::create_dir(staging.join("app"))?;
         }
-        if let Some(tools) = tools {
-            tools.package(
-                &staging,
-                name,
-                &artifact,
-                out_dir.as_deref(),
-                &options,
-                &wine,
-            )?;
-            if !single {
-                return wow64::publish(&staging, &app);
+        match tools {
+            BackendTools::Dual(tools) => {
+                tools.package(
+                    &staging,
+                    name,
+                    &artifact,
+                    out_dir.as_deref(),
+                    &options,
+                    &wine,
+                )?;
+                if !single {
+                    return wow64::publish_dual(&staging, &app, name);
+                }
             }
-        } else if single {
-            link::single(&staging, name, &artifact, selection, &wine)?;
-        } else {
-            return link::package(&staging, &exe, &artifact, &app, selection, &wine);
+            BackendTools::Wow64(tools) => {
+                tools.package(
+                    &staging,
+                    name,
+                    &artifact,
+                    out_dir.as_deref(),
+                    &options,
+                    &wine,
+                )?;
+                if !single {
+                    return wow64::publish(&staging, &app);
+                }
+            }
+            BackendTools::Native => {
+                if single {
+                    link::single(&staging, name, &artifact, selection, &wine)?;
+                } else {
+                    return link::package(&staging, &exe, &artifact, &app, selection, &wine);
+                }
+            }
         }
         wow64::publish_single(&staging, &root.join("single"), name)
     })();
@@ -277,8 +316,16 @@ fn run() -> Result<()> {
     let (launcher, wine_arch) = if single {
         (
             format!("{name}.dll"),
-            if wow64 { "wow64" } else { arch.wine_arch() },
+            if dual {
+                "dual"
+            } else if wow64 {
+                "wow64"
+            } else {
+                arch.wine_arch()
+            },
         )
+    } else if dual {
+        ("launch".to_owned(), "dual")
     } else if wow64 {
         let path = if selection.base().is_some() {
             "launch".to_owned()
@@ -298,7 +345,8 @@ fn run() -> Result<()> {
             .arg(app)
             .arg(launcher)
             .arg(wine_arch)
-            .arg(&wine.root);
+            .arg(&wine.root)
+            .args(&app_args);
         // Preserve the application's exit code on both execution backends.
         use std::os::unix::process::CommandExt;
         return Err(runner.exec().into());

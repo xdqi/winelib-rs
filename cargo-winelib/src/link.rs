@@ -12,7 +12,7 @@ use std::{
 use winelib_bindgen::Target;
 
 mod single;
-mod soname;
+pub(crate) mod soname;
 pub use single::single;
 
 pub const LINK_DIR: &str = "CARGO_WINELIB_LINK_DIR";
@@ -27,10 +27,18 @@ pub fn relocatable(target: Target) -> Command {
     ld
 }
 
-fn extract_entry(dir: &Path, archive: &Path, selection: Selection) -> Result<()> {
+pub(crate) fn extract_entry(dir: &Path, archive: &Path, selection: Selection) -> Result<()> {
     let object = dir.join("entry.o");
     let mut ld = relocatable(selection.arch());
     ld.args(["-u", "main"]);
+    if selection.is_dual() {
+        ld.args([
+            "-u",
+            "winelib_dual_select",
+            "-u",
+            "__wine_unix_call_wow64_funcs",
+        ]);
+    }
     // Inspect the archive before extracting main: the marker can be in
     // another codegen unit, including an unexpected marker in native mode.
     if selection.check_artifact(archive)? {
@@ -184,7 +192,7 @@ pub fn winebuild(dir: &Path) -> Result<()> {
 }
 
 // Both winegcc and the direct ELF link must scan exactly the same inputs.
-fn build_spec(
+pub(crate) fn build_spec(
     dir: &Path,
     target: Target,
     spec: &Path,

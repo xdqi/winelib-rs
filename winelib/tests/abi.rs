@@ -35,9 +35,9 @@ mod binding {
         }
     }
 }
-#[cfg(winelib_pointer_width = "32")]
+#[cfg(any(winelib_pointer_width = "32", winelib_pointer_width = "dual"))]
 use binding as win32;
-#[cfg(winelib_pointer_width = "64")]
+#[cfg(any(winelib_pointer_width = "64", winelib_pointer_width = "dual"))]
 use binding as win64;
 
 #[winelib::for_abi(win32, win64)]
@@ -68,12 +68,18 @@ mod engine {
 
 #[test]
 fn alias_order_shorthand_immediate_sizes_and_update_base() {
-    let count = AtomicUsize::new(0);
-    #[cfg(winelib_pointer_width = "32")]
-    engine::win32::check(make::win32(&count, 42));
-    #[cfg(winelib_pointer_width = "64")]
-    engine::win64::check(make::win64(&count, 42));
-    assert_eq!(count.load(Relaxed), 2);
+    #[cfg(any(winelib_pointer_width = "32", winelib_pointer_width = "dual"))]
+    {
+        let count = AtomicUsize::new(0);
+        engine::win32::check(make::win32(&count, 42));
+        assert_eq!(count.load(Relaxed), 2);
+    }
+    #[cfg(any(winelib_pointer_width = "64", winelib_pointer_width = "dual"))]
+    {
+        let count = AtomicUsize::new(0);
+        engine::win64::check(make::win64(&count, 42));
+        assert_eq!(count.load(Relaxed), 2);
+    }
 }
 
 mod dual_bindings {
@@ -145,7 +151,7 @@ fn wide_literals_use_static_utf16_with_one_terminator() {
     }
 }
 
-#[cfg(winelib_target = "wow64")]
+#[cfg(any(winelib_target = "wow64", winelib_target = "dual"))]
 #[test]
 fn signed_integer_and_opaque_token_conversions_are_distinct() {
     use winelib::wow64::{Handle, Handle32};

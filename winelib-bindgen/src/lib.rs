@@ -10,7 +10,7 @@ mod layout;
 mod projection;
 mod rust_abi;
 mod target;
-pub use builder::{builder, wow64_app, Bindgen, Wow64App};
+pub use builder::{app, builder, wow64_app, App, Bindgen, TargetAbi, Wow64App};
 pub use com::ComReturn;
 pub use target::Target;
 
@@ -260,7 +260,7 @@ fn lower_native(raw: &str, target: Target, app: bool) -> Result<Output, String> 
                 #[allow(non_snake_case, clippy::too_many_arguments)]
                 pub unsafe #sig {
                     #foreign
-                    ::winelib::thread::require();
+                    ::winelib::thread::require_native();
                     unsafe { __winelib_import(#(#args),*) }
                 }
             };

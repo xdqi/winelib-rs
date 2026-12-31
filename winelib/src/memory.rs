@@ -11,6 +11,7 @@ macro_rules! __winelib_native_vec {
 
 #[cfg(any(
     winelib_target = "wow64",
+    winelib_target = "dual",
     all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
 ))]
 #[doc(hidden)]
@@ -160,6 +161,7 @@ pub mod native {
 
 #[cfg(any(
     winelib_target = "wow64",
+    winelib_target = "dual",
     all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
 ))]
 pub mod wow64 {

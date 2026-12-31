@@ -460,7 +460,7 @@ pub(crate) fn extend(
                         /// Pass a live interface and uphold the method's Windows contract.
                         #[allow(non_snake_case, clippy::too_many_arguments)]
                         pub unsafe fn #ident(#(#args),*) -> #ret {
-                            ::winelib::thread::require();
+                            ::winelib::thread::require_native();
                             unsafe {
                                 let vt = *arg0.cast::<*const #table>();
                                 (#member)(#(#params),*)

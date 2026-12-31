@@ -17,8 +17,14 @@ pub mod thread {
     pub fn active() -> bool {
         super::ACTIVE.get()
     }
+    pub fn active_native() -> bool {
+        active()
+    }
     pub fn require() {
         assert!(active());
+    }
+    pub fn require_native() {
+        require();
     }
 }
 

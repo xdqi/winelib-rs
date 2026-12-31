@@ -31,6 +31,7 @@ pub fn abi_at<Dst, Src: Abi<Dst>>(value: Src, field: &str) -> Dst {
 
 #[cfg(any(
     winelib_target = "wow64",
+    winelib_target = "dual",
     all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
 ))]
 mod pe32 {

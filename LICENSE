@@ -28,12 +28,13 @@ and LINKING-EXCEPTION.
 
 - winelib: the runtime entry points, Wine thread support, image checks,
   low-memory allocator and WoW64 execution machinery in src/lib.rs,
-  src/thread.rs, src/image.rs, src/low.rs, src/low/{pool,vm}.rs and
-  src/wow64/{mod,callback,stack,transport}.rs, plus the pe32 module of
+  src/dual.rs, src/thread.rs, src/image.rs, src/low.rs, src/low/{pool,vm}.rs
+  and src/wow64/{mod,callback,stack,transport}.rs, plus the pe32 module of
   src/abi.rs and the wow64 module of src/memory.rs.
 - cargo-winelib: Wine startup and bridge code in src/launch.c,
-  src/link/native.c, src/callbacks.h.in, src/wow64/{boot.c,boot.h,
-  bridge.c,guest.S,host.c,main.c} and the emitted Wine callback thunks.
+  src/dual/{host.c,launch.c}, src/link/native.c, src/callbacks.h.in,
+  src/wow64/{boot.c,boot.h,bridge.c,guest.S,host.c,main.c} and the emitted
+  Wine callback thunks.
 - winelib-bindgen: runtime templates (*.rs.in and *.h.in under src/)
   and emitted implementations of Wine calls, DLL loaders, COM adapters
   and PE32 dispatchers. This does not include plain ABI declarations.

@@ -127,15 +127,15 @@ impl Selection {
     fn new(target: Option<&str>, memory: Option<&str>, laa: Option<bool>) -> Result<Self> {
         let (target, memory) = resolve(None, target, memory)?;
         let laa = match (target, memory, laa) {
-            ("wow64", "mixed", value) => value.unwrap_or(true),
-            ("wow64", "low31", Some(true)) | ("wow64", "low32", Some(false)) => {
+            ("wow64" | "dual", "mixed", value) => value.unwrap_or(true),
+            ("wow64" | "dual", "low31", Some(true)) | ("wow64" | "dual", "low32", Some(false)) => {
                 return Err(
                     format!("large-address-aware flag conflicts with --memory {memory}").into(),
                 );
             }
-            ("wow64", _, _) => memory == "low32",
+            ("wow64" | "dual", _, _) => memory == "low32",
             (_, _, Some(_)) => {
-                return Err("large-address-aware switches require --target wow64".into())
+                return Err("large-address-aware switches require --target wow64 or dual".into())
             }
             _ => false,
         };
@@ -144,6 +144,14 @@ impl Selection {
             memory,
             laa,
         })
+    }
+
+    pub fn is_dual(self) -> bool {
+        self.target == "dual"
+    }
+
+    pub fn has_wow64(self) -> bool {
+        matches!(self.target, "wow64" | "dual")
     }
 
     pub fn arch(self) -> Target {
@@ -171,10 +179,10 @@ impl Selection {
     }
 
     pub fn check_artifact(self, file: &Path) -> Result<bool> {
-        self.check_symbols(file, self.target == "wow64")
+        self.check_symbols(file, self.target == "wow64", false)
     }
 
-    pub fn check_symbols(self, file: &Path, dynamic: bool) -> Result<bool> {
+    pub fn check_symbols(self, file: &Path, dynamic: bool, linked: bool) -> Result<bool> {
         let mut cmd = Command::new("nm");
         if dynamic {
             cmd.arg("-D");
@@ -192,10 +200,20 @@ impl Selection {
         if !(markers.is_empty() && self.memory == "native") && markers != [self.marker()] {
             return Err(format!("Winelib artifact mismatch: expected {}, found {markers:?}; rebuild with #[winelib::main]", self.marker()).into());
         }
-        if self.target == "wow64" && !symbols.lines().any(|s| s == "__wine_unix_call_wow64_funcs") {
+        if self.has_wow64() && !symbols.lines().any(|s| s == "__wine_unix_call_wow64_funcs") {
             return Err("missing WoW64 Unix table; use #[winelib::main]".into());
         }
-        if self.target != "wow64" && !symbols.lines().any(|s| s == "main") {
+        if self.is_dual() {
+            if !symbols.lines().any(|s| s == "winelib_dual_select") {
+                return Err("missing dual selection entry; use #[winelib::main]".into());
+            }
+            let rust_entry = if linked { "winelib_rust_main" } else { "main" };
+            if !symbols.lines().any(|s| s == rust_entry) {
+                return Err(
+                    format!("missing dual Rust entry {rust_entry}; use #[winelib::main]").into(),
+                );
+            }
+        } else if self.target != "wow64" && !symbols.lines().any(|s| s == "main") {
             return Err("missing native main; use #[winelib::main]".into());
         }
         Ok(!markers.is_empty())

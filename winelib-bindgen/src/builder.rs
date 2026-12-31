@@ -1,6 +1,6 @@
 mod app;
 use crate::{calls, guest, lower, valid_name, Target};
-pub use app::{wow64_app, Wow64App};
+pub use app::{app, wow64_app, App, TargetAbi, Wow64App};
 use std::{
     collections::BTreeSet,
     env, fs, io,
@@ -179,7 +179,10 @@ impl Bindgen {
         } else {
             let (backend, memory) = crate::configure();
             if backend == "wow64" {
-                return Err("use wow64_app() for a WoW64 application".into());
+                return Err("use wow64_app() or app() for a WoW64 application".into());
+            }
+            if backend == "dual" {
+                return Err("use app() for a dual-target application".into());
             }
             if self.target.is_some_and(|t| Ok(t) != backend.parse()) {
                 return Err("explicit binding target conflicts with the application".into());

@@ -1,6 +1,7 @@
 //! Package an ELF64 application with a paired or embedded PE32 bootstrap.
 mod single;
 use super::{check, image, selection::Selection, wine::Wine, Result};
+pub(crate) use single::ticket_offset;
 use std::{
     collections::BTreeSet,
     fs,
@@ -59,7 +60,7 @@ fn pe_characteristics(path: &Path) -> std::io::Result<Option<u16>> {
     .then(|| u16::from_le_bytes([pe[22], pe[23]])))
 }
 
-fn check_exe(path: &Path, laa: bool) -> Result<()> {
+pub(crate) fn check_exe(path: &Path, laa: bool) -> Result<()> {
     let flags = pe_characteristics(path)?.ok_or("invalid PE32 launcher")?;
     if flags & 0x2002 != 2 || (flags & 0x20 != 0) != laa {
         return Err(
@@ -219,28 +220,50 @@ impl Tools {
 
 // A successful rebuild must not carry over a DLL omitted from --dll, or
 // silently remove files someone added by hand to a previous bundle.
-fn inventory(app: &Path) -> Result<String> {
-    contents(app, None)
+#[derive(Clone, Copy)]
+enum Layout<'a> {
+    Wow64,
+    Single(&'a str),
+    Dual(&'a str),
 }
 
-fn contents(app: &Path, single: Option<&str>) -> Result<String> {
+fn inventory(app: &Path) -> Result<String> {
+    contents(app, Layout::Wow64)
+}
+
+pub(crate) fn dual_inventory(app: &Path, exe_so: &str) -> Result<String> {
+    contents(app, Layout::Dual(exe_so))
+}
+
+fn contents(app: &Path, layout: Layout<'_>) -> Result<String> {
+    let single = matches!(layout, Layout::Single(_));
     let mut files = BTreeSet::new();
     for entry in fs::read_dir(app)? {
         let entry = entry?;
         let dir = entry.file_name();
-        if single.is_none() && dir == ".winelib-files" && entry.file_type()?.is_file() {
+        let kind = entry.file_type()?;
+        if !single && dir == ".winelib-files" && kind.is_file() {
             continue;
         }
-        if dir == single.unwrap_or("launch") && entry.file_type()?.is_file() {
-            files.insert(format!("{}\n", dir.to_string_lossy()));
-            continue;
+        match layout {
+            Layout::Single(dll) if dir == dll && kind.is_file() => {
+                files.insert(format!("{dll}\n"));
+                continue;
+            }
+            Layout::Wow64 if dir == "launch" && kind.is_file() => {
+                files.insert("launch\n".into());
+                continue;
+            }
+            Layout::Dual(exe_so) if (dir == "launch" || dir == exe_so) && kind.is_file() => {
+                files.insert(format!("{}\n", dir.to_string_lossy()));
+                continue;
+            }
+            _ => {}
         }
-        if !entry.file_type()?.is_dir()
-            || (dir != "i386-windows" && (single.is_some() || dir != "x86_64-unix"))
-        {
+        if !kind.is_dir() || (dir != "i386-windows" && (single || dir != "x86_64-unix")) {
             return Err(format!("unexpected bundle entry {dir:?}").into());
         }
-        if single.is_some() {
+        if single {
             files.insert(format!("{}/\n", dir.to_string_lossy()));
         }
         for file in fs::read_dir(entry.path())? {
@@ -249,7 +272,24 @@ fn contents(app: &Path, single: Option<&str>) -> Result<String> {
                 .file_name()
                 .into_string()
                 .map_err(|_| "invalid bundle filename")?;
-            if !file.file_type()?.is_file() || name.contains('\n') {
+            if name.contains('\n') {
+                return Err("unexpected bundle entry".into());
+            }
+            let file_kind = file.file_type()?;
+            if let Layout::Dual(exe_so) = layout {
+                if dir == "x86_64-unix" {
+                    let expected = format!("../{exe_so}");
+                    if name != "winelib_bridge.so"
+                        || !file_kind.is_symlink()
+                        || fs::read_link(file.path())? != Path::new(&expected)
+                    {
+                        return Err("unexpected dual bridge symlink entry".into());
+                    }
+                    files.insert(format!("x86_64-unix/{name} -> {expected}\n"));
+                    continue;
+                }
+            }
+            if !file_kind.is_file() {
                 return Err("unexpected bundle entry".into());
             }
             files.insert(format!("{}/{name}\n", dir.to_string_lossy()));
@@ -262,6 +302,13 @@ pub fn publish(stage: &Path, app: &Path) -> Result<()> {
     replace(stage, &stage.join("app"), app, inventory)
 }
 
+pub fn publish_dual(stage: &Path, app: &Path, name: &str) -> Result<()> {
+    let exe_so = format!("{name}.exe.so");
+    replace(stage, &stage.join("app"), app, |dir| {
+        dual_inventory(dir, &exe_so)
+    })
+}
+
 // Publish the inventory atomically with the directory, outside the payload.
 // Without additional DLLs the application directory holds exactly one file.
 pub fn publish_single(stage: &Path, dest: &Path, name: &str) -> Result<()> {
@@ -271,13 +318,13 @@ pub fn publish_single(stage: &Path, dest: &Path, name: &str) -> Result<()> {
     fs::rename(stage.join("app"), next.join("app"))?;
     fs::write(
         next.join(".winelib-files"),
-        contents(&next.join("app"), Some(&exe))?,
+        contents(&next.join("app"), Layout::Single(&exe))?,
     )?;
     replace(stage, &next, dest, |dir| {
         if fs::read_dir(dir)?.count() != 2 || dir.join("app").is_symlink() {
             return Err("refusing to replace modified single-ELF directory".into());
         }
-        contents(&dir.join("app"), Some(&exe))
+        contents(&dir.join("app"), Layout::Single(&exe))
     })
 }
 
@@ -389,6 +436,55 @@ mod tests {
             .contains("modified bundle"));
         assert_eq!(fs::read_to_string(extra).unwrap(), "keep");
         assert_eq!(fs::read_to_string(exe).unwrap(), "old");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dual_publish_validates_symlink_and_protects_extra_files() {
+        use std::os::unix::fs::symlink;
+        let dir = env::temp_dir().join(format!("winelib-dual-package-{}", std::process::id()));
+        let stage = dir.join("link");
+        let app = dir.join("app");
+        let make_staged = |tag: &str| {
+            let s = stage.join("app");
+            fs::create_dir_all(s.join("i386-windows")).unwrap();
+            fs::create_dir_all(s.join("x86_64-unix")).unwrap();
+            fs::write(s.join("launch"), tag).unwrap();
+            fs::write(s.join("demo.exe.so"), tag).unwrap();
+            fs::write(s.join("i386-windows/demo.exe"), tag).unwrap();
+            fs::write(s.join("i386-windows/winelib_bridge.dll"), tag).unwrap();
+            symlink("../demo.exe.so", s.join("x86_64-unix/winelib_bridge.so")).unwrap();
+            fs::write(
+                s.join(".winelib-files"),
+                dual_inventory(&s, "demo.exe.so").unwrap(),
+            )
+            .unwrap();
+        };
+        fs::create_dir_all(&stage).unwrap();
+        make_staged("v1");
+        publish_dual(&stage, &app, "demo").unwrap();
+        assert_eq!(fs::read_to_string(app.join("demo.exe.so")).unwrap(), "v1");
+
+        // Unmodified dual bundle can be atomically replaced.
+        make_staged("v2");
+        publish_dual(&stage, &app, "demo").unwrap();
+        assert_eq!(fs::read_to_string(app.join("demo.exe.so")).unwrap(), "v2");
+        let _ = fs::remove_dir_all(stage.join("previous"));
+
+        // Tampering with the bridge symlink must fail and preserve the existing bundle.
+        fs::remove_file(app.join("x86_64-unix/winelib_bridge.so")).unwrap();
+        symlink("../other.exe.so", app.join("x86_64-unix/winelib_bridge.so")).unwrap();
+        make_staged("v3");
+        assert!(publish_dual(&stage, &app, "demo").is_err());
+        assert_eq!(fs::read_to_string(app.join("demo.exe.so")).unwrap(), "v2");
+        let _ = fs::remove_dir_all(stage.join("app"));
+
+        // Replacing the symlink with a regular file must also fail.
+        fs::remove_file(app.join("x86_64-unix/winelib_bridge.so")).unwrap();
+        fs::write(app.join("x86_64-unix/winelib_bridge.so"), "regular").unwrap();
+        make_staged("v4");
+        assert!(publish_dual(&stage, &app, "demo").is_err());
+        assert_eq!(fs::read_to_string(app.join("demo.exe.so")).unwrap(), "v2");
         fs::remove_dir_all(dir).unwrap();
     }
 }

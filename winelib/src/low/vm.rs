@@ -142,7 +142,7 @@ impl Vm {
             };
             if !teb.is_null() {
                 saved.native = Some(Slot::read(teb.add(0x68)));
-                #[cfg(winelib_target = "wow64")]
+                #[cfg(any(winelib_target = "wow64", winelib_target = "dual"))]
                 {
                     let offset = teb.add(0x180c).cast::<i32>().read(); // WowTebOffset
                     if offset != 0 {

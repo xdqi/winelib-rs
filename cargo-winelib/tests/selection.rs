@@ -12,10 +12,15 @@ fn target_and_policy_matrix_is_independent_of_the_build_script_host() {
         resolve(Some(x64), Some("wow64"), None).unwrap(),
         ("wow64", "mixed")
     );
+    assert_eq!(
+        resolve(Some(x64), Some("dual"), None).unwrap(),
+        ("dual", "mixed")
+    );
     for (target, triple, width, supported) in [
         ("x86_64", x64, "64", &["native", "low31", "low32"][..]),
         ("i386", x86, "32", &["native"][..]),
         ("wow64", x64, "32", &["mixed", "low31", "low32"][..]),
+        ("dual", x64, "dual", &["mixed", "low31", "low32"][..]),
     ] {
         assert_eq!(pointer_width(target), width);
         for memory in ["native", "mixed", "low31", "low32", "", "LOW32"] {
@@ -104,9 +109,31 @@ fn cargo_defaults_cli_overrides_and_rejections_from_outside_the_project() {
         "Winelib selection: x86_64/low32",
     );
     cli(&["--target", "i386"], &[], "Winelib selection: i386/native");
+    cli(&["--target", "dual"], &[], "Winelib selection: dual/mixed");
+    cli(
+        &["--target", "dual", "--no-large-address-aware"],
+        &[],
+        "Winelib selection: dual/mixed",
+    );
+    cli(
+        &["--target", "dual", "--large-address-aware"],
+        &[],
+        "Winelib selection: dual/mixed",
+    );
+    cli(
+        &["--target", "dual", "--memory", "low31"],
+        &[],
+        "Winelib selection: dual/low31",
+    );
+    cli(
+        &["--target", "dual", "--memory", "low32"],
+        &[],
+        "Winelib selection: dual/low32",
+    );
     for args in [
         &["--target", "i386", "--memory", "low31"][..],
         &["--target", "x86_64", "--memory", "mixed"],
+        &["--target", "dual", "--memory", "native"],
         &["--memory", "native"],
     ] {
         cli(args, &[], "unsupported WINELIB_MEMORY");
@@ -125,7 +152,29 @@ fn cargo_defaults_cli_overrides_and_rejections_from_outside_the_project() {
         "conflicts with --memory low31",
     );
     cli(
+        &[
+            "--target",
+            "dual",
+            "--memory",
+            "low31",
+            "--large-address-aware",
+        ],
+        &[],
+        "conflicts with --memory low31",
+    );
+    cli(
         &["--memory", "low32", "--no-large-address-aware"],
+        &[],
+        "conflicts with --memory low32",
+    );
+    cli(
+        &[
+            "--target",
+            "dual",
+            "--memory",
+            "low32",
+            "--no-large-address-aware",
+        ],
         &[],
         "conflicts with --memory low32",
     );

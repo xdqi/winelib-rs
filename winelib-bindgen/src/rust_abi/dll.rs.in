@@ -37,7 +37,7 @@ impl @API@ {
     }
 
     unsafe fn @LOAD_HELPER@(path: &str, tag: u32) -> winelib_error::Result<Self> {
-        ::winelib::thread::require();
+        ::winelib::thread::require_wow64();
         if path.is_empty() || path.contains('\0') || path.len() > 3 * 32767 {
             return Err(winelib_error::Error::InvalidPath);
         }
@@ -91,5 +91,5 @@ impl @API@ {
 }
 
 impl Drop for @API@ {
-    fn drop(&mut self) { if !::winelib::thread::active() { return; } let _ = self.__release(); }
+    fn drop(&mut self) { if !::winelib::thread::active_wow64() { return; } let _ = self.__release(); }
 }

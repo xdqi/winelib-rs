@@ -9,7 +9,11 @@ const DLL_PATH: &str = "Z:\\sample-\u{1f31f}.dll";
 thread_local! { static STEP: Cell<usize> = const { Cell::new(0) }; }
 pub mod thread {
     pub fn require() {}
+    pub fn require_wow64() {}
     pub fn active() -> bool {
+        true
+    }
+    pub fn active_wow64() -> bool {
         true
     }
 }

@@ -40,9 +40,10 @@ pub fn resolve(
         "x86_64" => "x86_64",
         "i386" => "i386",
         "wow64" => "wow64",
+        "dual" => "dual",
         other => {
             return Err(format!(
-                "unsupported WINELIB_TARGET={other:?}; expected x86_64, i386 or wow64"
+                "unsupported WINELIB_TARGET={other:?}; expected x86_64, i386, wow64 or dual"
             ))
         }
     };
@@ -53,12 +54,16 @@ pub fn resolve(
             ));
         }
     }
-    let default = if target == "wow64" { "mixed" } else { "native" };
+    let default = if matches!(target, "wow64" | "dual") {
+        "mixed"
+    } else {
+        "native"
+    };
     let memory = match (target, memory.unwrap_or(default)) {
         ("i386" | "x86_64", "native") => "native",
-        ("wow64", "mixed") => "mixed",
-        ("x86_64" | "wow64", "low31") => "low31",
-        ("x86_64" | "wow64", "low32") => "low32",
+        ("wow64" | "dual", "mixed") => "mixed",
+        ("x86_64" | "wow64" | "dual", "low31") => "low31",
+        ("x86_64" | "wow64" | "dual", "low32") => "low32",
         (_, other) => {
             return Err(format!(
                 "unsupported WINELIB_MEMORY={other:?} for WINELIB_TARGET={target}"
@@ -68,13 +73,13 @@ pub fn resolve(
     Ok((target, memory))
 }
 
-/// Windows pointer width (`"32"` or `"64"`) for a backend from [`resolve`].
-/// This is not the Rust pointer width when the backend is `wow64`.
+/// Windows pointer width (`"32"`, `"64"` or `"dual"`) for a backend from [`resolve`].
+/// This is not the Rust pointer width when the backend is `wow64` or `dual`.
 pub fn pointer_width(target: &str) -> &'static str {
-    if target == "x86_64" {
-        "64"
-    } else {
-        "32"
+    match target {
+        "x86_64" => "64",
+        "dual" => "dual",
+        _ => "32",
     }
 }
 
@@ -106,10 +111,14 @@ pub fn configure() -> (&'static str, &'static str) {
     )
     .unwrap_or_else(|e| panic!("winelib: {e}"));
     for (key, values, selected) in [
-        ("winelib_target", r#""x86_64", "i386", "wow64""#, target),
+        (
+            "winelib_target",
+            r#""x86_64", "i386", "wow64", "dual""#,
+            target,
+        ),
         (
             "winelib_pointer_width",
-            r#""32", "64""#,
+            r#""32", "64", "dual""#,
             pointer_width(target),
         ),
         (
@@ -125,5 +134,6 @@ pub fn configure() -> (&'static str, &'static str) {
         println!("cargo::rustc-check-cfg=cfg({key}, values({values}))");
         println!("cargo::rustc-cfg={key}=\"{selected}\"");
     }
+    println!("cargo::rustc-check-cfg=cfg(winelib_app)");
     (target, memory)
 }

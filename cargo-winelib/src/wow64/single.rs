@@ -85,7 +85,7 @@ pub(super) fn package(
 
 // check_exe already validated the machine, PE signature, magic and LAA.
 // Only a unique, read-only, file-backed template can carry the launch ticket.
-fn ticket_offset(pe: &[u8]) -> Result<usize> {
+pub(crate) fn ticket_offset(pe: &[u8]) -> Result<usize> {
     let nt = u64::from(word(range(pe, 0, 64)?, 60));
     let header = range(pe, nt, 24)?;
     let start = nt + 24 + half(header, 20) as u64;

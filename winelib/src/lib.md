@@ -134,7 +134,7 @@ For development set `WINELIB_TARGET` and optionally `WINELIB_MEMORY` under
 
 - **Threads.** Call Windows from the entry function or a [Wine worker](thread).
   A Linux thread created by `std::thread::spawn` is not attached. A
-  [callback](macro@callback) can re-enter the caller before a call returns;
+  [callback](macro@native_callback) can re-enter the caller before a call returns;
   do not hold incompatible borrows or locks across that call. Only register
   callbacks delivered on a live Winelib thread, not a DLL's private worker.
 - **Storage.** Use the generated module's `mem`, which selects [native]

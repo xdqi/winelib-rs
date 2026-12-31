@@ -168,19 +168,62 @@ struct BasicInfo {
     processors: u8,
 }
 const _: () = assert!(size_of::<BasicInfo>() == 64);
-unsafe extern "C" {
-    fn NtQuerySystemInformation(class: u32, info: *mut BasicInfo, len: u32, used: *mut u32) -> i32;
-    fn NtCurrentTeb() -> *const u8;
+struct Ntdll {
+    query_system_info: unsafe extern "C" fn(u32, *mut BasicInfo, u32, *mut u32) -> i32,
+    current_teb: unsafe extern "C" fn() -> *const u8,
+    user_mode_callback:
+        unsafe extern "C" fn(u32, *const c_void, u32, *mut *const c_void, *mut u32) -> i32,
 }
+static NTDLL: OnceLock<Ntdll> = OnceLock::new();
+
+fn ntdll() -> Option<&'static Ntdll> {
+    if let Some(nt) = NTDLL.get() {
+        return Some(nt);
+    }
+    // SAFETY: resolve only against the already-loaded Wine Unix ntdll.so.
+    let loaded = unsafe {
+        let module = libc::dlopen(c"ntdll.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
+        if module.is_null() {
+            return None;
+        }
+        macro_rules! sym {
+            ($name:expr, $ty:ty) => {{
+                let addr = libc::dlsym(module, $name.as_ptr());
+                if addr.is_null() {
+                    return None;
+                }
+                std::mem::transmute::<*mut c_void, $ty>(addr)
+            }};
+        }
+        Ntdll {
+            query_system_info: sym!(
+                c"NtQuerySystemInformation",
+                unsafe extern "C" fn(u32, *mut BasicInfo, u32, *mut u32) -> i32
+            ),
+            current_teb: sym!(c"NtCurrentTeb", unsafe extern "C" fn() -> *const u8),
+            user_mode_callback: sym!(
+                c"KeUserModeCallback",
+                unsafe extern "C" fn(u32, *const c_void, u32, *mut *const c_void, *mut u32) -> i32
+            ),
+        }
+    };
+    let _ = NTDLL.set(loaded);
+    NTDLL.get()
+}
+
 fn check_tid(tid: u32) -> bool {
+    let Some(nt) = ntdll() else {
+        return false;
+    };
     // ClientId.UniqueThread in the native x86-64 TEB, not the Linux TID.
-    let teb = unsafe { NtCurrentTeb() };
+    let teb = unsafe { (nt.current_teb)() };
     tid != 0 && !teb.is_null() && unsafe { teb.add(0x48).cast::<usize>().read() } == tid as usize
 }
 fn limits(laa: u32) -> Option<(usize, usize)> {
+    let nt = ntdll()?;
     let mut info = BasicInfo::default();
     let status = unsafe {
-        NtQuerySystemInformation(
+        (nt.query_system_info)(
             62,
             &mut info,
             size_of::<BasicInfo>() as u32,
@@ -208,6 +251,15 @@ pub unsafe fn start<T: MainResult>(
     tag: u32,
     count: u32,
     main: fn() -> T,
+) -> i32 {
+    unsafe { start_closure(data, tag, count, main) }
+}
+
+pub(crate) unsafe fn start_closure<T: MainResult>(
+    data: *mut c_void,
+    tag: u32,
+    count: u32,
+    main: impl FnOnce() -> T,
 ) -> i32 {
     let args = data.cast::<Startup>();
     // Do not read even the fixed v3 header from an old, shorter packet.
@@ -316,7 +368,7 @@ pub unsafe fn exchange(slot: usize, tag: u32, words: &mut [u64]) -> Result<Reply
     send(*dispatch, tag, words)
 }
 unsafe fn send(dispatch: u32, tag: u32, words: &mut [u64]) -> Result<Reply> {
-    if !thread::active() {
+    if !thread::active_wow64() {
         return Err(Error::WrongThread(NtStatus(INVALID)));
     }
     if words.len() < 2 {

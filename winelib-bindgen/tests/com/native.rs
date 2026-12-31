@@ -11,6 +11,7 @@ pub const fn matches_selection(target: &str, memory: &str) -> bool {
 }
 pub mod thread {
     pub fn require() {}
+    pub fn require_native() {}
 }
 pub mod native {
     pub fn new<T>(v: T) -> Result<Box<T>, ()> {

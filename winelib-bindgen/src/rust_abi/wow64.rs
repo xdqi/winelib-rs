@@ -118,7 +118,7 @@ impl Pair {
             /// Uphold the DLL contract, including concurrency, affinity, and
             /// lifetimes of guest memory, code and callback registrations.
             pub unsafe fn #name(&self, #(#params),*) #output {
-                ::winelib::thread::require();
+                ::winelib::thread::require_wow64();
                 #check
                 let __reply = #call;
                 #result

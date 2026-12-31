@@ -21,6 +21,9 @@ struct artifact {
     ino_t ino;
 };
 #include "launch.h"
+#if defined(DUAL) && !defined(SINGLE_ELF)
+#include <dirent.h>
+#endif
 #ifdef SINGLE_ELF
 #include <sys/auxv.h>
 #if !WOW64
@@ -31,6 +34,14 @@ extern const char __wine_spec_pe_header[];
 
 static void *image;
 static int ready;
+#ifdef DUAL
+static int wine_started;
+static int dual_wow64;
+#ifndef SINGLE_ELF
+static char *bridge_dir;
+static char *bridge_link;
+#endif
+#endif
 
 /* Check contents before dlopen, and both contents and identity again after
  * constructors and on application entry. Keep the real pathname for $ORIGIN. */
@@ -67,6 +78,23 @@ static int check_files(const char *dir)
             f->ino = st.st_ino;
         }
     }
+#if defined(DUAL) && !defined(SINGLE_ELF)
+    if (dir) {
+        if (asprintf(&bridge_dir, "%s/x86_64-unix", dir) < 0 ||
+            asprintf(&bridge_link, "%s/x86_64-unix/winelib_bridge.so", dir) < 0)
+            return 0;
+    }
+    struct stat dir_st, link_st, target_st;
+    char link_target[PATH_MAX];
+    ssize_t link_len = readlink(bridge_link, link_target, sizeof(link_target));
+    if (lstat(bridge_dir, &dir_st) || !S_ISDIR(dir_st.st_mode) ||
+        lstat(bridge_link, &link_st) || !S_ISLNK(link_st.st_mode) ||
+        link_len < 0 || (size_t)link_len != strlen(BRIDGE_LINK_TARGET) ||
+        memcmp(link_target, BRIDGE_LINK_TARGET, (size_t)link_len) ||
+        stat(bridge_link, &target_st) ||
+        target_st.st_dev != files[0].dev || target_st.st_ino != files[0].ino)
+        return 0;
+#endif
     return 1;
 }
 
@@ -94,7 +122,12 @@ static int mapped(const ElfW(Phdr) *load, uintptr_t addr, uintptr_t last,
 #if !WOW64
         /* Native Wine installs the PE header in winebuild's .init padding.
          * This is not Rust code or data. No exception before Wine starts. */
-        if (ready && NATIVE_PE_HEADER && cursor == NATIVE_PE_HEADER && start == cursor && end - start == 4096 &&
+#ifdef DUAL
+        if (wine_started && !dual_wow64 && NATIVE_PE_HEADER &&
+#else
+        if (ready && NATIVE_PE_HEADER &&
+#endif
+            cursor == NATIVE_PE_HEADER && start == cursor && end - start == 4096 &&
             load->p_flags == (PF_R | PF_X) && !ino && !strcmp(mode, "rw-p") &&
             !memcmp((void *)cursor, "MZ", 2)) {
             cursor = next;
@@ -170,7 +203,11 @@ static int check_image(const void *anchor, uintptr_t limit)
  * second copy of the application) cannot use the original's approval. */
 int winelib_verify_image_v3(const void *anchor, uintptr_t limit)
 {
+#ifdef DUAL
+    return ready && wine_started && anchor && check_image(anchor, limit);
+#else
     return ready && anchor && check_image(anchor, limit);
+#endif
 }
 
 #ifdef SINGLE_ELF
@@ -187,6 +224,19 @@ int winelib_prepare_image(void)
     if (!ready) fprintf(stderr, "winelib: invalid main ELF placement or application artifact\n");
     return ready;
 }
+
+#ifdef DUAL
+int winelib_recheck_image(void)
+{
+    return ready && !wine_started && check_image(NULL, IMAGE_LIMIT);
+}
+
+void winelib_enter_wine(int wow64)
+{
+    dual_wow64 = wow64 != 0;
+    wine_started = 1;
+}
+#endif
 #else
 static void *load(const char *path)
 {
@@ -198,6 +248,85 @@ static void *load(const char *path)
     return handle;
 }
 
+#ifdef DUAL
+static int is_single_threaded(void)
+{
+    DIR *tasks = opendir("/proc/self/task");
+    if (!tasks) return 0;
+    int count = 0;
+    struct dirent *ent;
+    while ((ent = readdir(tasks))) {
+        if (ent->d_name[0] == '.') continue;
+        if (++count > 1) break;
+    }
+    closedir(tasks);
+    return count == 1;
+}
+
+int main(int argc, char **argv)
+{
+    char *dir = realpath("/proc/self/exe", NULL);
+    if (!dir || !strrchr(dir, '/')) return 1;
+    *strrchr(dir, '/') = 0;
+    if (!check_files(dir)) {
+        fprintf(stderr, "winelib: missing or substituted application artifacts\n");
+        return 1;
+    }
+    if (dlopen(files[0].path, RTLD_NOLOAD | RTLD_NOW)) {
+        fprintf(stderr, "winelib: unexpected preloaded application\n");
+        return 1;
+    }
+    image = load(files[0].path);
+    if (!check_image(NULL, IMAGE_LIMIT)) {
+        fprintf(stderr, "winelib: invalid image placement or identity (expected base %#lx)\n", IMAGE_BASE);
+        return 1;
+    }
+    int (*select_fn)(int *) = dlsym(image, "winelib_dual_select");
+    if (!select_fn || !check_image((const void *)(uintptr_t)select_fn, IMAGE_LIMIT)) {
+        fprintf(stderr, "winelib: missing or foreign winelib_dual_select\n");
+        return 1;
+    }
+    int exit_code = 1;
+    int choice = select_fn(&exit_code);
+    if (choice == 0) return exit_code;
+    if (choice != 1 && choice != 2) {
+        fprintf(stderr, "winelib: dual backend selection failed\n");
+        return 1;
+    }
+    if (!is_single_threaded()) {
+        fprintf(stderr, "winelib: dual selection must not leave background threads running\n");
+        return 1;
+    }
+    if (!check_image(NULL, IMAGE_LIMIT)) {
+        fprintf(stderr, "winelib: image verification failed after selection\n");
+        return 1;
+    }
+    int wow64 = choice == 2;
+    /* WINE_LIBDIR selects an alternate installation for the same bundle. */
+    const char *lib = getenv("WINE_LIBDIR");
+    char *ntdll = DEFAULT_NTDLL;
+    if (lib && *lib && asprintf(&ntdll, "%s/x86_64-unix/ntdll.so", lib) < 0) return 1;
+    void *nt = load(ntdll);
+    void (*init)(int, char **) = dlsym(nt, "__wine_main");
+    if (!init) {
+        fprintf(stderr, "winelib: unsupported Wine startup ABI: %s\n", dlerror());
+        return 1;
+    }
+    char **args = calloc((size_t)argc + 2, sizeof(char *));
+    if (!args || setenv("WINELOADERNOEXEC", "1", 1) ||
+        (wow64 && (setenv("WINEARCH", "wow64", 0) || setenv("WINEDLLPATH", dir, 1)))) return 1;
+    args[0] = argv[0];
+    args[1] = strdup(files[wow64].path);
+    if (!args[1]) return 1;
+    for (int i = 1; i < argc; ++i) args[i + 1] = argv[i];
+    dual_wow64 = wow64;
+    ready = 1;
+    wine_started = 1;
+    init(argc + 1, args);
+    fprintf(stderr, "winelib: Wine startup unexpectedly returned\n");
+    return 1;
+}
+#else
 int main(int argc, char **argv)
 {
     char *dir = realpath("/proc/self/exe", NULL);
@@ -238,4 +367,5 @@ int main(int argc, char **argv)
     fprintf(stderr, "winelib: Wine startup unexpectedly returned\n");
     return 1;
 }
+#endif
 #endif

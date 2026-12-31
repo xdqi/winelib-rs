@@ -16,6 +16,11 @@ pub(super) fn generate(
     if names.is_empty() {
         return Ok(String::new());
     }
+    let callback_attr: syn::Path = if paired {
+        parse_quote!(::winelib::wow64_callback)
+    } else {
+        parse_quote!(::winelib::native_callback)
+    };
     let guest = paired.then(|| Types::new(items, Mode::App));
     let mut seen = BTreeSet::new();
     let mut file: syn::File = parse_quote! { #[allow(unused_imports)] use super::*; };
@@ -86,7 +91,7 @@ pub(super) fn generate(
             };
             methods.push(definition);
             file.items.push(parse_quote! {
-                #[::winelib::callback]
+                #[#callback_attr]
                 unsafe fn #callback(this: *mut core::ffi::c_void, #(#args),*) -> #ret #body
             });
             fields.push(parse_quote!(#method: #callback));
@@ -105,7 +110,23 @@ pub(super) fn generate(
             }
         });
     }
-    let mut source = String::from(include_str!("../implement.rs.in"));
+    let mut source = include_str!("../implement.rs.in")
+        .replace(
+            "@CALLBACK@",
+            if paired {
+                "wow64_callback"
+            } else {
+                "native_callback"
+            },
+        )
+        .replace(
+            "@REQUIRE@",
+            if paired {
+                "require_wow64"
+            } else {
+                "require_native"
+            },
+        );
     source.push_str(&prettyplease::unparse(&file));
     Ok(source)
 }

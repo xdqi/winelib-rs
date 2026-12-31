@@ -103,7 +103,7 @@ fn validate(file: &Path, selection: Selection, single: bool) -> Result<()> {
     {
         return Err(format!("expected a matching ELF image: {}", file.display()).into());
     }
-    selection.check_symbols(file, !single && selection.target == "wow64")?;
+    selection.check_symbols(file, !single && selection.has_wow64(), true)?;
     if let Some(base) = selection.base() {
         // Ensure the linker actually honored the hint. The launcher and the
         // runtime must check again with the real bias and effective limit.
@@ -148,6 +148,7 @@ pub fn launcher(
 ) -> Result<()> {
     let base = selection.base().ok_or("expected a constrained image")?;
     let wow64 = selection.target == "wow64";
+    let dual = selection.is_dual();
     let lib = wine.unix_libdir();
     let nt = lib.join("x86_64-unix/ntdll.so").canonicalize()?;
     if !nt.starts_with(&wine.root) || !nt.is_file() {
@@ -158,6 +159,13 @@ pub fn launcher(
         if selection.memory == "low31" { 0x7fff_ffffu64 } else { 0xffff_ffff },
         u8::from(wow64), c_string(nt.as_os_str().as_bytes())
     );
+    if dual {
+        writeln!(
+            config,
+            "#define DUAL 1\n#define BRIDGE_LINK_TARGET {}",
+            c_string(format!("../{exe}.so").as_bytes())
+        )?;
+    }
     let mut files = vec![format!("{exe}.so")];
     // Native winebuild reserves padding in .init for a synthetic PE header.
     // Only Wine may replace that particular 64 KiB-aligned header page.
@@ -169,26 +177,37 @@ pub fn launcher(
                 .arg(app.join(&files[0])),
         )?;
         for line in std::str::from_utf8(&symbols)?.lines() {
-            if let Some(value) = line.strip_suffix(" t __wine_spec_pe_header") {
+            if let Some(value) = line
+                .strip_suffix(" t __wine_spec_pe_header")
+                .or_else(|| line.strip_suffix(" T __wine_spec_pe_header"))
+            {
                 pe_header = u64::from_str_radix(value, 16)?
                     .checked_next_multiple_of(65536)
                     .ok_or("invalid native PE header reservation")?;
             }
         }
+        if pe_header == 0 {
+            return Err("missing native PE header symbol __wine_spec_pe_header".into());
+        }
     }
     writeln!(config, "#define NATIVE_PE_HEADER {pe_header:#x}UL")?;
     if wow64 {
         files[0] = "x86_64-unix/winelib_bridge.so".into();
+    }
+    if wow64 || dual {
         files.push(format!("i386-windows/{exe}"));
+        let mut extra = Vec::new();
         for entry in fs::read_dir(app.join("i386-windows"))? {
             let entry = entry?;
             if entry.file_name() != exe {
-                files.push(format!(
+                extra.push(format!(
                     "i386-windows/{}",
                     entry.file_name().to_str().ok_or("invalid DLL filename")?
                 ));
             }
         }
+        extra.sort();
+        files.extend(extra);
     }
     write_config(stage, app, config, files, false)?;
     fs::write(stage.join("launch.c"), include_str!("launch.c"))?;
@@ -209,7 +228,7 @@ pub fn launcher(
             "-lcrypto",
             "-o",
         ])
-        .arg(app.join(if wow64 { "launch" } else { exe })))
+        .arg(app.join(if wow64 || dual { "launch" } else { exe })))
 }
 
 fn write_config(
@@ -258,11 +277,14 @@ pub fn single_verifier(stage: &Path, selection: Selection) -> Result<()> {
         }
         files.sort();
     }
-    let config = format!(
+    let mut config = format!(
         "#define SINGLE_ELF 1\n#define IMAGE_BASE {base:#x}UL\n#define IMAGE_LIMIT {:#x}UL\n#define WOW64 {}\n",
         if selection.memory == "low31" { 0x7fff_ffffu64 } else { 0xffff_ffff },
         u8::from(selection.target == "wow64")
     );
+    if selection.is_dual() {
+        config.push_str("#define DUAL 1\n");
+    }
     write_config(stage, &app, config, files, true)?;
     fs::write(stage.join("verify.c"), include_str!("launch.c"))?;
     Ok(())

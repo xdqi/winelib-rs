@@ -6,9 +6,11 @@
 #![cfg_attr(winelib_allocator_ext, feature(allocator_ext))]
 
 include!(concat!(env!("OUT_DIR"), "/marker.rs"));
-#[cfg(all(test, winelib_target = "wow64"))]
+#[cfg(all(test, any(winelib_target = "wow64", winelib_target = "dual")))]
 extern crate self as winelib;
 mod abi;
+#[doc(hidden)]
+pub mod dual;
 /// Library and loader failures, distinct from the result of a Windows API call.
 ///
 /// Propagate [`Result`] with `?` in the application entry point. A failing
@@ -28,6 +30,7 @@ mod image;
 // so collect WoW64 examples only when the library also exports those items.
 #[cfg(any(
     winelib_target = "wow64",
+    winelib_target = "dual",
     all(doc, not(doctest), feature = "wow64", target_arch = "x86_64"),
     winelib_memory = "low31",
     winelib_memory = "low32"
@@ -36,6 +39,7 @@ mod low;
 mod memory;
 #[cfg(any(
     winelib_target = "wow64",
+    winelib_target = "dual",
     all(doc, not(doctest), feature = "wow64", target_arch = "x86_64"),
     winelib_memory = "low31",
     winelib_memory = "low32"
@@ -48,33 +52,49 @@ mod stack;
 pub mod thread;
 #[cfg(any(
     winelib_target = "wow64",
+    winelib_target = "dual",
     all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
 ))]
 pub mod wow64;
-#[cfg(all(winelib_target = "wow64", not(feature = "wow64")))]
-compile_error!("WINELIB_TARGET=wow64 requires the winelib wow64 feature");
+#[cfg(all(
+    any(winelib_target = "wow64", winelib_target = "dual"),
+    not(feature = "wow64")
+))]
+compile_error!("WINELIB_TARGET=wow64 and WINELIB_TARGET=dual require the winelib wow64 feature");
 
 pub use abi::{abi, abi_at, Abi};
+pub use dual::{launched_target, Backend, Launch};
 pub use error::{Error, Execution, NtStatus, Result, Win32Error};
 pub use memory::native;
 pub use thread::startup_thread_id;
+#[cfg(winelib_target = "dual")]
+pub use winelib_macros::dual_main as main;
+#[cfg(winelib_pointer_width = "dual")]
+pub use winelib_macros::for_dual as for_abi;
 #[cfg(winelib_pointer_width = "32")]
 pub use winelib_macros::for_win32 as for_abi;
 #[cfg(winelib_pointer_width = "64")]
 pub use winelib_macros::for_win64 as for_abi;
-pub use winelib_macros::{abi, implement, w};
-#[cfg(not(winelib_target = "wow64"))]
+#[cfg(any(
+    winelib_target = "wow64",
+    winelib_target = "dual",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
+pub use winelib_macros::wow64_callback;
+pub use winelib_macros::{abi, implement, native_callback, w};
+#[cfg(not(any(winelib_target = "wow64", winelib_target = "dual")))]
 pub use winelib_macros::{native_callback as callback, native_main as main};
 #[cfg(winelib_target = "wow64")]
 pub use winelib_macros::{wow64_callback as callback, wow64_main as main};
 #[cfg(any(
     winelib_target = "wow64",
+    winelib_target = "dual",
     all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
 ))]
 pub use wow64::{ConstPtr32, Ptr32, Wow64Allocator, Wow64Box, Wow64Vec};
 
-/// Windows backend selected at build time: `x86_64`, `i386` or `wow64`.
-/// It is shared across the target dependency graph, not chosen at run time.
+/// Windows backend selected at build time: `x86_64`, `i386`, `wow64` or `dual`.
+/// Single-target modes fix the backend at build time; `dual` selects at launch.
 pub const WINELIB_TARGET: &str = env!("WINELIB_BUILD_TARGET");
 /// Memory policy selected at build time: `native`, `mixed`, `low31` or `low32`.
 /// The low policies constrain placement, not the width of Rust pointers.
@@ -117,6 +137,42 @@ macro_rules! __allocator {
 #[macro_export]
 macro_rules! __allocator {
     () => {};
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __winelib_keep {
+    ($($tt:tt)*) => {
+        $($tt)*
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __winelib_drop {
+    ($($tt:tt)*) => {};
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __winelib_select_win32 {
+    (win32 => $win32:expr, win64 => $win64:expr $(,)?) => {
+        $win32
+    };
+    (win64 => $win64:expr, win32 => $win32:expr $(,)?) => {
+        $win32
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __winelib_select_win64 {
+    (win32 => $win32:expr, win64 => $win64:expr $(,)?) => {
+        $win64
+    };
+    (win64 => $win64:expr, win32 => $win32:expr $(,)?) => {
+        $win64
+    };
 }
 
 // Non-allocating diagnostics, including failures on the way back from a DLL.

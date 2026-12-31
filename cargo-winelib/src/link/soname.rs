@@ -5,11 +5,11 @@ use super::{Result, Target};
 use crate::image::{half, range, wide, word};
 use std::{fs, path::Path};
 
-pub(super) const PLACEHOLDER: &str = "placeholder-winelib";
+pub(crate) const PLACEHOLDER: &str = "placeholder-winelib";
 const SLOT_SIZE: usize = 8192;
 const MARKER: &[u8] = b"Winelib-application-name";
 
-pub(super) fn finish(file: &Path, target: Target) -> Result<()> {
+pub(crate) fn finish(file: &Path, target: Target) -> Result<()> {
     let mut elf = fs::read(file)?;
     patch(&mut elf, target)?;
     fs::write(file, elf)?;

@@ -358,7 +358,8 @@ fn method(
     } else {
         parse_quote!(unsafe { (self.#name)(#(#args),*) })
     };
-    let require: Option<syn::Stmt> = app.then(|| parse_quote!(::winelib::thread::require();));
+    let require: Option<syn::Stmt> =
+        app.then(|| parse_quote!(::winelib::thread::require_native();));
     let doc = export_doc(optional);
     Ok(parse_quote! {
         #[doc = #doc]
@@ -383,7 +384,7 @@ pub(super) fn with_loader(code: String, imports: String, app: bool) -> String {
         .replace(
             "@REQUIRE@",
             if app {
-                "::winelib::thread::require();"
+                "::winelib::thread::require_native();"
             } else {
                 ""
             },
@@ -400,7 +401,7 @@ pub(super) fn with_loader(code: String, imports: String, app: bool) -> String {
             "@DROP@",
             if app {
                 r#"
-            if !::winelib::thread::active() { return; }
+            if !::winelib::thread::active_native() { return; }
             let _saved = SavedError(unsafe { GetLastError() });
             unsafe { FreeLibrary(self.handle) };"#
             } else {

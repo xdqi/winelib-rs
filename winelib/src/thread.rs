@@ -19,7 +19,11 @@
 //! Joining waits for TLS destruction, not just a signaled Windows handle.
 //! This needs Linux 6.9 or later with `pidfd_open(PIDFD_THREAD)` allowed.
 //! Application shutdown waits for detached Wine workers too.
+#[cfg(winelib_target = "dual")]
+use crate::Backend;
 use crate::{fatal, Error, MainResult};
+#[cfg(winelib_target = "dual")]
+use std::sync::atomic::AtomicU8;
 use std::{
     cell::Cell,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -34,6 +38,28 @@ thread_local! {
     static TID: Cell<u32> = const { Cell::new(0) };
 }
 static STARTUP: AtomicU32 = AtomicU32::new(0);
+#[cfg(winelib_target = "dual")]
+static BACKEND: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(winelib_target = "dual")]
+pub(crate) fn set_backend(backend: Backend) -> bool {
+    let value = match backend {
+        Backend::Win64 => 1,
+        Backend::Wow64 => 2,
+    };
+    BACKEND
+        .compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+#[cfg(winelib_target = "dual")]
+pub(crate) fn active_backend() -> Option<Backend> {
+    match BACKEND.load(Ordering::Acquire) {
+        1 => Some(Backend::Win64),
+        2 => Some(Backend::Wow64),
+        _ => None,
+    }
+}
 
 /// Windows thread ID of the original application entry, not the current caller.
 pub fn startup_thread_id() -> u32 {
@@ -51,16 +77,72 @@ pub fn active() -> bool {
     {
         attached
     }
-    #[cfg(not(winelib_memory = "native"))]
+    #[cfg(all(winelib_target = "dual", winelib_memory = "mixed"))]
+    {
+        attached
+            && (active_backend() == Some(Backend::Win64)
+                || crate::stack::contains(&[std::hint::black_box(0)]))
+    }
+    #[cfg(all(
+        not(winelib_memory = "native"),
+        not(all(winelib_target = "dual", winelib_memory = "mixed"))
+    ))]
     {
         attached && crate::stack::contains(&[std::hint::black_box(0)])
     }
 }
+
+#[doc(hidden)]
+pub fn active_native() -> bool {
+    #[cfg(winelib_target = "dual")]
+    {
+        active() && active_backend() == Some(Backend::Win64)
+    }
+    #[cfg(not(winelib_target = "dual"))]
+    {
+        active()
+    }
+}
+
+#[doc(hidden)]
+pub fn active_wow64() -> bool {
+    #[cfg(winelib_target = "dual")]
+    {
+        active() && active_backend() == Some(Backend::Wow64)
+    }
+    #[cfg(not(winelib_target = "dual"))]
+    {
+        active()
+    }
+}
+
 #[doc(hidden)]
 pub fn require() {
     if !active() {
         fatal(format_args!(
             "no live application stack on this Wine thread"
+        ));
+    }
+}
+
+#[doc(hidden)]
+pub fn require_native() {
+    require();
+    #[cfg(winelib_target = "dual")]
+    if active_backend() != Some(Backend::Win64) {
+        fatal(format_args!(
+            "Win64 binding called while running in WoW64 mode"
+        ));
+    }
+}
+
+#[doc(hidden)]
+pub fn require_wow64() {
+    require();
+    #[cfg(winelib_target = "dual")]
+    if active_backend() != Some(Backend::Wow64) {
+        fatal(format_args!(
+            "WoW64 binding called while running in Win64 mode"
         ));
     }
 }
@@ -82,7 +164,15 @@ fn scope(tid: u32, f: impl FnOnce()) -> bool {
         TID.set(0);
         0
     };
-    #[cfg(winelib_memory = "mixed")]
+    #[cfg(all(winelib_target = "dual", winelib_memory = "mixed"))]
+    {
+        if active_backend() == Some(Backend::Win64) {
+            run();
+            return true;
+        }
+        crate::stack::run(run) == 0
+    }
+    #[cfg(all(not(winelib_target = "dual"), winelib_memory = "mixed"))]
     return crate::stack::run(run) == 0;
     #[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
     {
@@ -103,11 +193,11 @@ fn scope(tid: u32, f: impl FnOnce()) -> bool {
     }
 }
 
-pub(crate) fn application<T: MainResult>(main: fn() -> T) -> Option<i32> {
+pub(crate) fn application<T: MainResult>(main: impl FnOnce() -> T) -> Option<i32> {
     let mut exit = None;
     scope(startup_thread_id(), || {
         REGISTRY.lock().unwrap().accepting = true;
-        exit = Some(catch_unwind(|| main().exit_code()).unwrap_or(1));
+        exit = Some(catch_unwind(AssertUnwindSafe(|| main().exit_code())).unwrap_or(1));
         // Detached jobs still own live call stacks. Freeze creation first, but
         // keep the registry available to threads that have not entered yet.
         REGISTRY.lock().unwrap().accepting = false;
@@ -340,10 +430,20 @@ where
 
 #[cfg(winelib_target = "wow64")]
 use crate::wow64::create;
-#[cfg(not(winelib_target = "wow64"))]
+#[cfg(not(any(winelib_target = "wow64", winelib_target = "dual")))]
 use native::create;
+#[cfg(winelib_target = "dual")]
+fn create(id: u32) -> bool {
+    match active_backend() {
+        Some(Backend::Win64) => native::create(id),
+        Some(Backend::Wow64) => crate::wow64::create(id),
+        None => false,
+    }
+}
 #[cfg(not(winelib_target = "wow64"))]
 pub use native::start_native;
+#[cfg(winelib_target = "dual")]
+pub(crate) use native::start_native_closure;
 
 #[cfg(not(winelib_target = "wow64"))]
 mod native {
@@ -414,6 +514,10 @@ mod native {
     /// Only from Wine's application CRT entry on its live startup thread.
     #[doc(hidden)]
     pub unsafe fn start_native<T: MainResult>(main: fn() -> T) -> i32 {
+        unsafe { start_native_closure(main) }
+    }
+
+    pub(crate) unsafe fn start_native_closure<T: MainResult>(main: impl FnOnce() -> T) -> i32 {
         if !begin(unsafe { tid() }) {
             return 1;
         }
