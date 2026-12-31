@@ -64,7 +64,7 @@ pub fn package(
     image::check(&dir.join(&so), selection)?;
     if selection.base().is_some() {
         fs::remove_file(dir.join(exe))?;
-        image::launcher(dir, dir, exe, selection, wine)?;
+        image::launcher(dir, dir, exe, selection)?;
     }
     fs::create_dir_all(app)?;
     if app.is_symlink() {

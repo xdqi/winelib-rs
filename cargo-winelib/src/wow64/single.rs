@@ -1,6 +1,6 @@
 //! Link the Rust staticlib twice: first discover callbacks, then embed the
 //! matching PE32 and check the final ELF before publishing either artifact.
-use super::{check, check_exe, image, Selection, Wine};
+use super::{check, check_exe, image, Selection};
 use crate::{manifest, Result};
 use image::{half, range, word};
 use std::{fs, path::Path, process::Command};
@@ -10,17 +10,18 @@ pub(super) fn package(
     name: &str,
     archive: &Path,
     selection: Selection,
-    wine: &Wine,
     mut guest: Command,
 ) -> Result<()> {
     fs::write(stage.join("host.c"), include_str!("host.c"))?;
+    fs::write(stage.join("ntdll.h"), include_str!("../ntdll.h"))?;
     fs::write(stage.join("boot.c"), include_str!("boot.c"))?;
     fs::write(stage.join("boot.h"), include_str!("boot.h"))?;
     fs::write(stage.join("guest.S"), include_str!("guest.S"))?;
     if selection.base().is_some() {
         image::single_verifier(stage, selection)?;
     }
-    let unix = wine.unix_libdir().join("x86_64-unix").canonicalize()?;
+    // host.c locates the runtime Wine's ntdll.so itself; nothing is linked
+    // against a build-time Wine.
     let link = |out: &Path, offset: usize| -> Result<()> {
         let mut cmd = Command::new("cc");
         cmd.current_dir(stage)
@@ -47,19 +48,7 @@ pub(super) fn package(
         check(
             cmd.args(["host.c", "guest.S"])
                 .arg(archive)
-                .arg("-L")
-                .arg(&unix)
-                .args(["-Xlinker", "-rpath", "-Xlinker"])
-                .arg(&unix)
-                .args([
-                    "-l:ntdll.so",
-                    "-ldl",
-                    "-lpthread",
-                    "-lm",
-                    "-lrt",
-                    "-lutil",
-                    "-o",
-                ])
+                .args(["-ldl", "-lpthread", "-lm", "-lrt", "-lutil", "-o"])
                 .arg(out),
         )
     };

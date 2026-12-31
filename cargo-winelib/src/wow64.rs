@@ -1,6 +1,6 @@
 //! Package an ELF64 application with a paired or embedded PE32 bootstrap.
 mod single;
-use super::{check, image, selection::Selection, wine::Wine, Result};
+use super::{check, image, selection::Selection, Result};
 pub(crate) use single::ticket_offset;
 use std::{
     collections::BTreeSet,
@@ -70,38 +70,43 @@ pub(crate) fn check_exe(path: &Path, laa: bool) -> Result<()> {
     Ok(())
 }
 
+// Wine's loader recognizes a PE module as its own builtin by the 32-byte
+// marker the DOS header reserves at file offset 64 (between e_res and the
+// start of the code Wine's CRT0 keeps there). Replaces `winebuild --builtin`.
+const BUILTIN_MARK: [u8; 32] = *b"Wine builtin DLL\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
+pub(crate) fn stamp_builtin(path: &Path) -> Result<()> {
+    let mut pe = fs::read(path)?;
+    if pe.len() < 96 || &pe[..2] != b"MZ" {
+        return Err(format!("expected a PE image: {}", path.display()).into());
+    }
+    let e_lfanew = u32::from_le_bytes(pe[60..64].try_into().unwrap());
+    // The stamp must not spill into the PE signature or headers.
+    if e_lfanew < 96 {
+        return Err(format!("PE header at {e_lfanew:#x} overlaps the builtin marker").into());
+    }
+    if usize::try_from(e_lfanew)? > pe.len() {
+        return Err("PE header offset beyond end of file".into());
+    }
+    pe[64..96].copy_from_slice(&BUILTIN_MARK);
+    fs::write(path, pe)?;
+    Ok(())
+}
+
 pub struct Tools {
-    crt: Option<PathBuf>,
     selection: Selection,
+    single: bool,
 }
 
 impl Tools {
+    /// Configures `cargo rustc`. No Wine installation is consulted: the
+    /// paired cdylib resolves `ntdll.so` at runtime through `RTLD_NOLOAD`.
     pub fn configure(
-        wine: &Wine,
         cmd: &mut Command,
         release: bool,
         selection: Selection,
         single: bool,
     ) -> Result<Self> {
-        let lib = wine.unix_libdir();
-        let crt = if lib == wine.root.join("lib64/wine") && !lib.join("i386-windows").is_dir() {
-            wine.root.join("lib/wine/i386-windows/libwinecrt0.a")
-        } else {
-            lib.join("i386-windows/libwinecrt0.a")
-        };
-        let unix = lib.join("x86_64-unix");
-        for file in [unix.join("ntdll.so")]
-            .iter()
-            .chain((!single).then_some(&crt))
-        {
-            if !file.is_file() || !file.canonicalize()?.starts_with(&wine.root) {
-                return Err(format!(
-                    "missing or foreign WoW64 library {} (check WINE_LIBDIR and WINELIB_WINE_ROOT)",
-                    file.display()
-                )
-                .into());
-            }
-        }
         let profile = if release { "release" } else { "dev" };
         cmd.args([
             "--crate-type",
@@ -109,23 +114,14 @@ impl Tools {
             "--config",
         ])
         .arg(format!("profile.{profile}.panic=\"abort\""));
-        if single {
-            return Ok(Self {
-                selection,
-                crt: None,
-            });
+        if !single {
+            cmd.args(["--", "-C", "link-arg=-Wl,-z,defs"]);
+            if let Some(base) = selection.base() {
+                cmd.arg("-C")
+                    .arg(format!("link-arg=-Wl,--image-base={base:#x}"));
+            }
         }
-        cmd.args(["--", "-C", "link-arg=-Wl,-z,defs", "-L"])
-            .arg(format!("native={}", unix.canonicalize()?.display()))
-            .args(["-l", "dylib:+verbatim=ntdll.so"]);
-        if let Some(base) = selection.base() {
-            cmd.arg("-C")
-                .arg(format!("link-arg=-Wl,--image-base={base:#x}"));
-        }
-        Ok(Self {
-            selection,
-            crt: Some(crt.canonicalize()?),
-        })
+        Ok(Self { selection, single })
     }
 
     pub fn package(
@@ -135,7 +131,6 @@ impl Tools {
         artifact: &Path,
         out: Option<&Path>,
         options: &Options,
-        wine: &Wine,
     ) -> Result<()> {
         let generated = out
             .ok_or("WoW64 requires a build.rs using wow64_app()")?
@@ -156,7 +151,7 @@ impl Tools {
         let app = stage.join("app");
         let pe = app.join("i386-windows");
         let unix = app.join("x86_64-unix");
-        if self.crt.is_some() || !options.dlls.is_empty() {
+        if !self.single || !options.dlls.is_empty() {
             fs::create_dir_all(&pe)?;
         }
         for dll in &options.dlls {
@@ -176,7 +171,7 @@ impl Tools {
         } else {
             "-Wl,--disable-large-address-aware"
         };
-        let Some(crt) = &self.crt else {
+        if self.single {
             let mut guest = cc();
             guest
                 .arg("-DWINELIB_SINGLE")
@@ -185,8 +180,8 @@ impl Tools {
                 .args([laa, "main.c", "bridge.c", "boot.c", "-lntdll"])
                 .args(libs.lines())
                 .args(["-o", "guest.exe"]);
-            return single::package(stage, name, artifact, self.selection, wine, guest);
-        };
+            return single::package(stage, name, artifact, self.selection, guest);
+        }
         let exe = format!("{name}.exe");
         fs::create_dir(&unix)?;
         let so = unix.join("winelib_bridge.so");
@@ -197,21 +192,19 @@ impl Tools {
         check(
             cc().arg("-I")
                 .arg(generated)
-                .args(["-shared", "bridge.c"])
-                .arg(crt)
-                .arg("-lntdll")
+                .args(["-shared", "bridge.c", "-lntdll"])
                 .args(libs.lines())
                 .args(["-Wl,--out-implib,bridge.a", "-o"])
                 .arg(&bridge),
         )?;
-        check(Command::new(&wine.winebuild).arg("--builtin").arg(&bridge))?;
+        stamp_builtin(&bridge)?;
         check(
             cc().args([laa, "main.c", "bridge.a", "-o"])
                 .arg(pe.join(&exe)),
         )?;
         check_exe(&pe.join(&exe), self.selection.laa)?;
         if self.selection.base().is_some() {
-            image::launcher(stage, &app, &exe, self.selection, wine)?;
+            image::launcher(stage, &app, &exe, self.selection)?;
         }
         fs::write(app.join(".winelib-files"), inventory(&app)?)?;
         Ok(())
@@ -355,6 +348,57 @@ fn replace(
 mod tests {
     use super::*;
     use std::env;
+
+    fn pe_image(e_lfanew: u32) -> Vec<u8> {
+        let mut pe = vec![0u8; 512];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[60..64].copy_from_slice(&e_lfanew.to_le_bytes());
+        if let Some(end) = (e_lfanew as usize).checked_add(4) {
+            if end <= pe.len() {
+                pe[e_lfanew as usize..end].copy_from_slice(b"PE\0\0");
+            }
+        }
+        pe
+    }
+
+    #[test]
+    fn builtin_stamp_fills_the_dos_reserved_area_only() {
+        let dir = env::temp_dir().join(format!("winelib-stamp-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("bridge.dll");
+        fs::write(&path, pe_image(128)).unwrap();
+        stamp_builtin(&path).unwrap();
+        let pe = fs::read(&path).unwrap();
+        assert_eq!(&pe[64..96], &BUILTIN_MARK[..]);
+        assert_eq!(&pe[128..132], b"PE\0\0");
+        assert_eq!(&pe[..2], b"MZ");
+        assert!(pe[2..60].iter().all(|&b| b == 0));
+        assert!(pe[96..128].iter().all(|&b| b == 0));
+        // Re-stamping is idempotent.
+        stamp_builtin(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), pe);
+
+        fs::write(&path, b"MZ" as &[u8]).unwrap();
+        assert!(stamp_builtin(&path).is_err());
+        let mut not_pe = pe_image(128);
+        not_pe[..2].copy_from_slice(b"ZZ");
+        fs::write(&path, &not_pe).unwrap();
+        assert!(stamp_builtin(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("expected a PE image"));
+        fs::write(&path, pe_image(64)).unwrap();
+        assert!(stamp_builtin(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("overlaps"));
+        fs::write(&path, pe_image(96)).unwrap();
+        stamp_builtin(&path).unwrap();
+        assert_eq!(&fs::read(&path).unwrap()[96..100], b"PE\0\0");
+        fs::write(&path, pe_image(0xffff_fff0)).unwrap();
+        assert!(stamp_builtin(&path).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn reject_wrong_bitness_and_conflicting_dll_names() {

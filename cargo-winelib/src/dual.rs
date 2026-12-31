@@ -223,7 +223,7 @@ impl Tools {
         wow64::check_exe(&pe.join(&exe), self.selection.laa)?;
 
         if self.selection.base().is_some() {
-            image::launcher(stage, app, &exe, self.selection, wine)?;
+            image::launcher(stage, app, &exe, self.selection)?;
         } else {
             fs::write(stage.join("dual_launch.c"), include_str!("dual/launch.c"))?;
             check(

@@ -204,7 +204,7 @@ fn run() -> Result<()> {
         )?)
     } else if wow64 {
         BackendTools::Wow64(wow64::Tools::configure(
-            &wine, &mut cmd, release, selection, single,
+            &mut cmd, release, selection, single,
         )?)
     } else {
         cmd.args(["--crate-type", "staticlib"]);
@@ -280,14 +280,7 @@ fn run() -> Result<()> {
                 }
             }
             BackendTools::Wow64(tools) => {
-                tools.package(
-                    &staging,
-                    name,
-                    &artifact,
-                    out_dir.as_deref(),
-                    &options,
-                    &wine,
-                )?;
+                tools.package(&staging, name, &artifact, out_dir.as_deref(), &options)?;
                 if !single {
                     return wow64::publish(&staging, &app);
                 }

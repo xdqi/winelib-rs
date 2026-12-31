@@ -1,6 +1,6 @@
 //! Validate linked images without loading application code in the build process.
-use crate::{check as run, output, selection::Selection, wine::Wine, Result};
-use std::{fmt::Write as _, fs, io::Read, os::unix::ffi::OsStrExt, path::Path, process::Command};
+use crate::{check as run, output, selection::Selection, Result};
+use std::{fmt::Write as _, fs, io::Read, path::Path, process::Command};
 
 // Little-endian x86-64 DSOs, PIE and fixed-address executables. Check each table extent
 // before indexing a fixed-size header; reject extended numbering.
@@ -139,25 +139,19 @@ pub(crate) fn c_string(bytes: &[u8]) -> String {
 
 // Seal the staged files into this particular launcher. A digest detects stale
 // or substituted components, not a malicious replacement of the whole bundle.
-pub fn launcher(
-    stage: &Path,
-    app: &Path,
-    exe: &str,
-    selection: Selection,
-    wine: &Wine,
-) -> Result<()> {
+pub fn launcher(stage: &Path, app: &Path, exe: &str, selection: Selection) -> Result<()> {
     let base = selection.base().ok_or("expected a constrained image")?;
     let wow64 = selection.target == "wow64";
     let dual = selection.is_dual();
-    let lib = wine.unix_libdir();
-    let nt = lib.join("x86_64-unix/ntdll.so").canonicalize()?;
-    if !nt.starts_with(&wine.root) || !nt.is_file() {
-        return Err("expected x86_64-unix/ntdll.so from the selected Wine installation".into());
-    }
+    // launch.c resolves the runtime ntdll.so itself; no Wine path is baked in.
     let mut config = format!(
-        "#define IMAGE_BASE {base:#x}UL\n#define IMAGE_LIMIT {:#x}UL\n#define WOW64 {}\n#define DEFAULT_NTDLL {}\n",
-        if selection.memory == "low31" { 0x7fff_ffffu64 } else { 0xffff_ffff },
-        u8::from(wow64), c_string(nt.as_os_str().as_bytes())
+        "#define IMAGE_BASE {base:#x}UL\n#define IMAGE_LIMIT {:#x}UL\n#define WOW64 {}\n",
+        if selection.memory == "low31" {
+            0x7fff_ffffu64
+        } else {
+            0xffff_ffff
+        },
+        u8::from(wow64)
     );
     if dual {
         writeln!(
@@ -167,7 +161,7 @@ pub fn launcher(
         )?;
     }
     let mut files = vec![format!("{exe}.so")];
-    // Native winebuild reserves padding in .init for a synthetic PE header.
+    // The emitted spec reserves padding in .init for a synthetic PE header.
     // Only Wine may replace that particular 64 KiB-aligned header page.
     let mut pe_header = 0;
     if !wow64 {
@@ -211,6 +205,7 @@ pub fn launcher(
     }
     write_config(stage, app, config, files, false)?;
     fs::write(stage.join("launch.c"), include_str!("launch.c"))?;
+    fs::write(stage.join("ntdll.h"), include_str!("ntdll.h"))?;
     run(Command::new("cc")
         .current_dir(stage)
         .args([
