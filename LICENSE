@@ -32,9 +32,11 @@ and LINKING-EXCEPTION.
   and src/wow64/{mod,callback,stack,transport}.rs, plus the pe32 module of
   src/abi.rs and the wow64 module of src/memory.rs.
 - cargo-winelib: Wine startup and bridge code in src/launch.c,
-  src/dual/{host.c,launch.c}, src/link/native.c, src/callbacks.h.in,
-  src/wow64/{boot.c,boot.h,bridge.c,guest.S,host.c,main.c} and the emitted
-  Wine callback thunks.
+  src/dual/{host.c,launch.c}, src/link/{crt.c,native.c}, src/ntdll.h,
+  src/callbacks.h.in, src/wow64/{boot.c,boot.h,bridge.c,guest.S,host.c,main.c},
+  the emitted native PE spec assembly and the emitted Wine callback thunks.
+  The Rust spec generator, ELF/PE patchers and runtime discovery logic in
+  cargo-winelib remain MIT-licensed.
 - winelib-bindgen: runtime templates (*.rs.in and *.h.in under src/)
   and emitted implementations of Wine calls, DLL loaders, COM adapters
   and PE32 dispatchers. This does not include plain ABI declarations.
