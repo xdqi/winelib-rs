@@ -40,7 +40,14 @@ fn target_and_policy_matrix_is_independent_of_the_build_script_host() {
     }
     assert!(resolve(None, Some("i686"), None).is_err());
     let mac = "x86_64-apple-darwin";
-    assert_eq!(resolve(Some(mac), None, None).unwrap(), ("wow64", "mixed"));
+    assert_eq!(resolve(Some(mac), None, None).unwrap(), ("x86_64", "native"));
+    for memory in ["native", "low31", "low32"] {
+        assert_eq!(
+            resolve(Some(mac), Some("x86_64"), Some(memory)).unwrap(),
+            ("x86_64", memory)
+        );
+    }
+    assert!(resolve(Some(mac), Some("x86_64"), Some("mixed")).is_err());
     for memory in ["mixed", "low31", "low32"] {
         assert_eq!(
             resolve(Some(mac), Some("wow64"), Some(memory)).unwrap(),
@@ -48,7 +55,7 @@ fn target_and_policy_matrix_is_independent_of_the_build_script_host() {
         );
     }
     assert!(resolve(Some(mac), Some("wow64"), Some("native")).is_err());
-    for target in ["x86_64", "i386", "dual"] {
+    for target in ["i386", "dual"] {
         assert!(resolve(Some(mac), Some(target), None).is_err());
     }
 }
@@ -199,7 +206,7 @@ fn cargo_defaults_cli_overrides_and_rejections_from_outside_the_project() {
     }
     #[cfg(target_os = "macos")]
     {
-        cli(&[], &[], "Winelib selection: wow64/mixed");
+        cli(&[], &[], "Winelib selection: x86_64/native");
         fs::write(&config, defaults).unwrap();
         cli(&[], &[], "Winelib selection: wow64/low31");
         cli(
@@ -208,23 +215,46 @@ fn cargo_defaults_cli_overrides_and_rejections_from_outside_the_project() {
             "Winelib selection: wow64/mixed",
         );
         cli(
+            &["--target", "x86_64"],
+            &[],
+            "Winelib selection: x86_64/native",
+        );
+        cli(
+            &["--target", "x86_64", "--memory", "low31"],
+            &[],
+            "Winelib selection: x86_64/low31",
+        );
+        cli(
             &["--target", "wow64"],
             &[],
             "Winelib selection: wow64/mixed",
         );
         cli(
             &[],
+            &[("WINELIB_TARGET", "x86_64"), ("WINELIB_MEMORY", "low32")],
+            "Winelib selection: x86_64/low32",
+        );
+        cli(
+            &[],
             &[("WINELIB_TARGET", "wow64"), ("WINELIB_MEMORY", "low32")],
             "Winelib selection: wow64/low32",
         );
-        for target in ["x86_64", "i386", "dual"] {
+        for target in ["i386", "dual"] {
             cli(
                 &["--target", target],
                 &[],
                 "not supported on x86_64-apple-darwin",
             );
         }
-        cli(&["--memory", "native"], &[], "unsupported WINELIB_MEMORY");
+        for args in [
+            &["--memory", "native"][..],
+            &["--target", "x86_64", "--memory", "mixed"],
+        ] {
+            cli(args, &[], "unsupported WINELIB_MEMORY");
+        }
+        for flag in ["--large-address-aware", "--no-large-address-aware"] {
+            cli(&["--target", "x86_64", flag], &[], "require --target wow64");
+        }
         cli(
             &["--large-address-aware", "--no-large-address-aware"],
             &[],
@@ -243,16 +273,9 @@ fn cargo_defaults_cli_overrides_and_rejections_from_outside_the_project() {
     }
     assert_eq!(fs::read_to_string(&config).unwrap(), defaults);
     fs::write(&config,"[env]\nWINELIB_TARGET={value='wow64',force=true}\nWINELIB_MEMORY={value='low31',force=true}\n").unwrap();
-    #[cfg(not(target_os = "macos"))]
     cli(
         &["--target", "x86_64"],
         &[],
-        "conflicting Cargo override for WINELIB_TARGET",
-    );
-    #[cfg(target_os = "macos")]
-    cli(
-        &[],
-        &[("WINELIB_TARGET", "x86_64")],
         "conflicting Cargo override for WINELIB_TARGET",
     );
     cli(

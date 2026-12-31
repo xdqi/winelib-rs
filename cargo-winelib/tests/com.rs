@@ -60,7 +60,7 @@ fn run(backend: &str, memory: &str, flags: &[&str]) {
     let expected = format!(
         "COM PASS backend={backend} memory={memory} slot={bytes} apartments=2 nested=32 written=8 destroyed=2 bstr=ok"
     );
-    let formats: &[bool] = if cfg!(target_os = "macos") && memory != "mixed" {
+    let formats: &[bool] = if cfg!(target_os = "macos") && matches!(memory, "low31" | "low32") {
         &[true]
     } else {
         &[false, true]
@@ -114,6 +114,11 @@ fn run(backend: &str, memory: &str, flags: &[&str]) {
                     "launch"
                 }
             );
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(exe.file_name().unwrap(), "com_roundtrip.exe");
+            assert_eq!(exe.parent().unwrap().file_name().unwrap(), "x86_64-windows");
+            let root = exe.parent().unwrap().parent().unwrap();
+            check_elf(&root.join("x86_64-unix/winelib_bridge.so"), backend);
         } else {
             assert_eq!(exe.file_name().unwrap(), "com_roundtrip.exe");
             check_elf(&exe.with_extension("exe.so"), backend);

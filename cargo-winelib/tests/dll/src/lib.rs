@@ -23,10 +23,39 @@ use std::{
 };
 use winelib::{Error, Win32Error};
 
-const CREATOR: &str = r"Z:\app\sample_creator.dll";
-const TLS: &str = r"Z:\app\sample_tls.dll";
-const UNATTACHED: &str = r"Z:\app\sample_unattached.dll";
+const CREATOR_NAME: &str = "sample_creator.dll";
+const TLS_NAME: &str = "sample_tls.dll";
+const UNATTACHED_NAME: &str = "sample_unattached.dll";
 const ROUNDS: u32 = 8;
+
+#[cfg(not(target_os = "macos"))]
+fn dll_path(name: &str) -> String {
+    format!(r"Z:\app\{name}")
+}
+
+#[cfg(target_os = "macos")]
+fn dll_path(name: &str) -> String {
+    let mut dirs = Vec::new();
+    if let Some(paths) = std::env::var_os("WINEDLLPATH") {
+        dirs.extend(std::env::split_paths(&paths));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    let path = dirs
+        .iter()
+        .map(|dir| dir.join("x86_64-windows").join(name))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| {
+            dirs.first()
+                .map(|dir| dir.join("x86_64-windows").join(name))
+                .unwrap_or_else(|| std::path::PathBuf::from(name))
+        });
+    let unix = path.to_str().expect("UTF-8 DLL path");
+    format!("Z:{}", unix.replace('/', "\\"))
+}
 const LIMIT: usize = if cfg!(winelib_memory = "low31") {
     i32::MAX as usize
 } else if cfg!(winelib_memory = "low32") {
@@ -82,6 +111,7 @@ thread_local! {
 
 // A constrained native application runs on its own guarded mapping, not the
 // original stack reported by the Windows TEB. Check both independently.
+#[cfg(not(target_os = "macos"))]
 fn app_stack(row: &Row, wine: &Range<usize>) -> Range<usize> {
     if LIMIT == usize::MAX {
         return wine.clone();
@@ -104,6 +134,61 @@ fn app_stack(row: &Row, wine: &Range<usize>) -> Range<usize> {
     assert!(pages[1].1.starts_with("rw-"));
     assert!(pages[0].1.starts_with("---") && pages[0].0.end == stack.start);
     assert!(pages[2].1.starts_with("---") && pages[2].0.start == stack.end);
+    assert!(stack.end - 1 <= LIMIT);
+    stack
+}
+
+// On macOS, PE64 applications always execute on a dedicated guarded stack.
+#[cfg(target_os = "macos")]
+fn app_stack(row: &Row, _wine: &Range<usize>) -> Range<usize> {
+    const VM_REGION_BASIC_INFO_64: i32 = 9;
+    const VM_PROT_READ: i32 = 1;
+    const VM_PROT_WRITE: i32 = 2;
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn mach_vm_region(
+            target_task: u32,
+            address: *mut u64,
+            size: *mut u64,
+            flavor: i32,
+            info: *mut i32,
+            info_cnt: *mut u32,
+            object_name: *mut u32,
+        ) -> i32;
+    }
+    let query = |probe: u64| -> (Range<usize>, i32) {
+        let mut addr = probe;
+        let mut size = 0u64;
+        let mut info = [0i32; 16];
+        let mut count = info.len() as u32;
+        let mut object = 0u32;
+        let kr = unsafe {
+            mach_vm_region(
+                mach_task_self_,
+                &mut addr,
+                &mut size,
+                VM_REGION_BASIC_INFO_64,
+                info.as_mut_ptr(),
+                &mut count,
+                &mut object,
+            )
+        };
+        assert_eq!(kr, 0, "mach_vm_region({probe:#x}) failed: {kr}");
+        let start = addr as usize;
+        let end = start.checked_add(size as usize).unwrap();
+        (start..end, info[0])
+    };
+    let target = ptr::from_ref(row).addr() as u64;
+    let (stack, prot) = query(target);
+    assert!(stack.contains(&(target as usize)));
+    assert_eq!(
+        prot & (VM_PROT_READ | VM_PROT_WRITE),
+        VM_PROT_READ | VM_PROT_WRITE
+    );
+    let (below, below_prot) = query((stack.start - 1) as u64);
+    assert!(below.contains(&(stack.start - 1)) && below_prot == 0);
+    let (above, above_prot) = query(stack.end as u64);
+    assert!(above.contains(&stack.end) && above_prot == 0);
     assert!(stack.end - 1 <= LIMIT);
     stack
 }
@@ -258,9 +343,13 @@ fn overlap(api: &Sample, rendezvous: &Barrier, slot: u32) -> Thread {
 }
 
 fn creator_exit() {
-    unload_control(CREATOR);
-    let api = winelib::thread::spawn(|| load(CREATOR)).join().unwrap();
-    assert!(!module(CREATOR).is_null());
+    let creator = dll_path(CREATOR_NAME);
+    unload_control(&creator);
+    let creator_for_worker = creator.clone();
+    let api = winelib::thread::spawn(move || load(&creator_for_worker))
+        .join()
+        .unwrap();
+    assert!(!module(&creator).is_null());
     assert_eq!(unsafe { api.scale_v1(14, 3) }, Some(42));
     let slot = unsafe { windows::TlsAlloc() };
     assert_ne!(slot, u32::MAX);
@@ -277,11 +366,11 @@ fn creator_exit() {
     assert!(a.wine.end <= b.wine.start || b.wine.end <= a.wine.start);
     assert!(a.app.end <= b.app.start || b.app.end <= a.app.start);
     assert_ne!(unsafe { windows::TlsFree(slot) }, 0);
-    assert!(!module(CREATOR).is_null());
+    assert!(!module(&creator).is_null());
     unsafe { windows::SetLastError(0x2468) };
     drop(api);
     assert_eq!(unsafe { windows::GetLastError() }, 0x2468);
-    assert!(module(CREATOR).is_null());
+    assert!(module(&creator).is_null());
 }
 
 struct LateDrop {
@@ -304,12 +393,14 @@ impl Drop for LateDrop {
 }
 
 fn late_tls_drop() {
-    unload_control(TLS);
+    let tls = dll_path(TLS_NAME);
+    unload_control(&tls);
     let (send_id, id) = mpsc::channel();
     let (permit, gate) = mpsc::channel();
     let (progress, dropped) = mpsc::channel();
+    let tls_for_worker = tls.clone();
     let worker = winelib::thread::spawn(move || {
-        let owner = load(TLS);
+        let owner = load(&tls_for_worker);
         let buffer = vec![9u8; 2 << 20];
         placed(buffer.as_slice());
         send_id
@@ -332,7 +423,7 @@ fn late_tls_drop() {
         assert_ne!(windows::CloseHandle(handle), 0);
     }
     dropped.recv_timeout(Duration::from_secs(3)).unwrap();
-    let handle = module(TLS);
+    let handle = module(&tls);
     assert!(!handle.is_null());
     let (report, waiter_state) = mpsc::sync_channel(0);
     let waiter = std::thread::spawn(move || {
@@ -349,13 +440,14 @@ fn late_tls_drop() {
     permit.send(()).unwrap();
     waiter_state.recv_timeout(Duration::from_secs(3)).unwrap();
     waiter.join().unwrap();
-    assert_eq!(module(TLS), handle);
+    assert_eq!(module(&tls), handle);
 }
 
 fn unattached_drop() {
-    unload_control(UNATTACHED);
-    let owner = load(UNATTACHED);
-    let handle = module(UNATTACHED);
+    let unattached = dll_path(UNATTACHED_NAME);
+    unload_control(&unattached);
+    let owner = load(&unattached);
+    let handle = module(&unattached);
     std::thread::spawn(move || {
         assert!(!winelib::thread::active());
         assert!(winelib::thread::try_spawn(|| panic!("unattached job")).is_err());
@@ -363,27 +455,30 @@ fn unattached_drop() {
     })
     .join()
     .unwrap();
-    assert_eq!(module(UNATTACHED), handle);
+    assert_eq!(module(&unattached), handle);
 }
 
 #[winelib::main]
 fn main() -> i32 {
     std::panic::catch_unwind(|| unsafe {
-        let path = r"Z:\app\sample_provider.dll";
-        assert!(module(path).is_null());
+        let path = dll_path("sample_provider.dll");
+        let missing = dll_path("not-present.dll");
+        let other = dll_path("sample_strict.dll");
+        let tls = dll_path(TLS_NAME);
+        assert!(module(&path).is_null());
         windows::SetLastError(0x1234);
         assert!(matches!(
-            strict::Strict::load(path),
+            strict::Strict::load(&path),
             Err(Error::MissingExport {
                 name: "scale_v2",
                 code: Win32Error(127)
             })
         ));
         assert_eq!(windows::GetLastError(), 0x1234);
-        assert!(module(path).is_null());
+        assert!(module(&path).is_null());
         windows::SetLastError(0x2345);
         assert!(matches!(
-            Sample::load(r"Z:\app\not-present.dll"),
+            Sample::load(&missing),
             Err(Error::Module(Win32Error(126)))
         ));
         assert_eq!(windows::GetLastError(), 0x2345);
@@ -391,9 +486,9 @@ fn main() -> i32 {
             Sample::load("invalid\0path"),
             Err(Error::InvalidPath)
         ));
-        let api = Sample::load(path).unwrap();
+        let api = Sample::load(&path).unwrap();
         assert_eq!(windows::GetLastError(), 0x2345);
-        assert!(!module(path).is_null());
+        assert!(!module(&path).is_null());
         assert!(api.has_scale_v1());
         assert!(!api.has_scale_v2());
         windows::SetLastError(0x3456);
@@ -426,25 +521,24 @@ fn main() -> i32 {
         assert_eq!(calls, 1);
         assert_eq!(windows::GetLastError(), 0x1234_abcd);
         drop(api);
-        assert!(module(path).is_null());
-        let resident = Sample::load_resident(path).unwrap();
+        assert!(module(&path).is_null());
+        let resident = Sample::load_resident(&path).unwrap();
         assert_eq!(resident.scale_v1(14, 3), Some(42));
         drop(resident);
-        assert!(!module(path).is_null());
-        let other = r"Z:\app\sample_strict.dll";
-        assert!(module(other).is_null());
+        assert!(!module(&path).is_null());
+        assert!(module(&other).is_null());
         assert!(matches!(
-            strict::Strict::load_resident(other),
+            strict::Strict::load_resident(&other),
             Err(Error::MissingExport {
                 name: "scale_v2",
                 code: Win32Error(127)
             })
         ));
-        assert!(!module(other).is_null());
+        assert!(!module(&other).is_null());
         creator_exit();
         late_tls_drop();
         unattached_drop();
-        assert!(!module(TLS).is_null());
+        assert!(!module(&tls).is_null());
         println!(
             "dynamic DLL checks passed ({}-bit, {})",
             usize::BITS,
