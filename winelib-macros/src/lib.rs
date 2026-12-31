@@ -272,12 +272,23 @@ pub fn native_main(attr: TokenStream, item: TokenStream) -> TokenStream {
 pub fn dual_main(attr: TokenStream, item: TokenStream) -> TokenStream {
     entry(attr, item, EntryKind::Dual)
 }
+/// Enter an x86-64 macOS Rust application through its generated PE64 bridge.
+///
+/// Use `#[winelib::main] fn main()` in the final application. Generate the
+/// bindings with `winelib_bindgen::builder().write()` or `app().write()` in
+/// `build.rs`; the attribute includes them and installs the matching entry
+/// table. Return `()`, `i32` or a `Result` of either with a debuggable error.
+#[proc_macro_attribute]
+pub fn pe64_main(attr: TokenStream, item: TokenStream) -> TokenStream {
+    entry(attr, item, EntryKind::Pe64)
+}
 
 #[derive(Clone, Copy)]
 enum EntryKind {
     Native,
     Wow64,
     Dual,
+    Pe64,
 }
 
 fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
@@ -335,6 +346,26 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
             pub static __wine_unix_call_wow64_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
                 unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
                     unsafe { ::winelib::dual::start_wow64(data, __WINELIB_TAG, __WINELIB_COUNT, main) }
+                }
+                [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
+            };
+        },
+        EntryKind::Pe64 => quote! {
+            #[allow(unexpected_cfgs)]
+            #[cfg(not(winelib_pe64))]
+            ::core::compile_error!("macOS x86_64 requires winelib-bindgen bindings (builder().write() or app().write())");
+            #[allow(unexpected_cfgs)]
+            #[cfg(winelib_app)]
+            include!(concat!(env!("OUT_DIR"), "/winelib.rs"));
+            #[allow(unexpected_cfgs)]
+            #[cfg(winelib_pe64)]
+            include!(concat!(env!("OUT_DIR"), "/winelib_pe64.rs"));
+            #[allow(unexpected_cfgs)]
+            #[cfg(all(not(test), winelib_pe64))]
+            #[unsafe(no_mangle)]
+            pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
+                unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
+                    unsafe { ::winelib::wow64::start_pe64(data, __WINELIB_TAG, __WINELIB_COUNT, main) }
                 }
                 [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
             };

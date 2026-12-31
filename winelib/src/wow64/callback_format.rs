@@ -2,6 +2,8 @@
 //! little-endian. Neither link order nor the ordinal survives a rebuild.
 
 pub(super) const VERSION: u32 = u32::from_le_bytes(*b"WCB\x01");
+#[allow(dead_code)]
+pub(super) const VERSION_64: u32 = u32::from_le_bytes(*b"WCB\x02");
 pub(super) const ACK: u64 = 0x5743_4241_0000_0000;
 pub(super) const LIMIT: usize = 4096; // including the empty-table anchor
 pub(super) const ARGS: usize = 24;
@@ -9,6 +11,7 @@ pub(super) const SIZE: usize = 48;
 
 // Header, ordered records (descriptor and PE address), then the independently
 // indexed PE dispatch vector. Check both before exposing even one address.
+#[allow(dead_code)]
 pub(super) fn header(count: usize) -> [u32; 4] {
     [
         VERSION,
@@ -18,8 +21,24 @@ pub(super) fn header(count: usize) -> [u32; 4] {
     ]
 }
 
+#[allow(dead_code)]
+pub(super) fn header_64(count: usize) -> [u32; 4] {
+    [
+        VERSION_64,
+        (16 + (SIZE + 16) * count) as u32,
+        count as u32,
+        SIZE as u32,
+    ]
+}
+
+#[allow(dead_code)]
 pub(super) fn packet(index: usize, argc: usize) -> u64 {
     (u64::from(VERSION) << 32) | ((index as u64) << 16) | argc as u64
+}
+
+#[allow(dead_code)]
+pub(super) fn packet_64(index: usize, argc: usize) -> u64 {
+    (u64::from(VERSION_64) << 32) | ((index as u64) << 16) | argc as u64
 }
 
 pub(super) mod kind {

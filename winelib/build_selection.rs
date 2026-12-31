@@ -30,7 +30,7 @@ pub fn resolve(
     let (native, is_macos) = match rust_target {
         None | Some("x86_64-unknown-linux-gnu") => ("x86_64", false),
         Some("i686-unknown-linux-gnu") => ("i386", false),
-        Some("x86_64-apple-darwin") => ("wow64", true),
+        Some("x86_64-apple-darwin") => ("x86_64", true),
         Some(other) => {
             return Err(format!(
                 "unsupported Rust TARGET={other}; expected Linux GNU x86 or x86-64, or x86_64-apple-darwin"
@@ -39,12 +39,12 @@ pub fn resolve(
     };
     let target = match target.unwrap_or(native) {
         "wow64" => "wow64",
+        "x86_64" => "x86_64",
         t if is_macos => {
             return Err(format!(
-                "WINELIB_TARGET={t} is not supported on x86_64-apple-darwin; macOS currently supports wow64 (native and dual Mach-O Winelib conflict with macOS pthread TSD / %gs)"
+                "WINELIB_TARGET={t} is not supported on x86_64-apple-darwin; macOS currently supports x86_64 (PE64 bridge) and wow64 (PE32 bridge)"
             ))
         }
-        "x86_64" => "x86_64",
         "i386" => "i386",
         "dual" => "dual",
         other => {
@@ -141,6 +141,7 @@ pub fn configure() -> (&'static str, &'static str) {
         println!("cargo::rustc-cfg={key}=\"{selected}\"");
     }
     println!("cargo::rustc-check-cfg=cfg(winelib_app)");
+    println!("cargo::rustc-check-cfg=cfg(winelib_pe64)");
     (target, memory)
 }
 
@@ -161,6 +162,19 @@ mod tests {
         );
         assert_eq!(
             resolve(Some("x86_64-apple-darwin"), None, None).unwrap(),
+            ("x86_64", "native")
+        );
+        assert_eq!(
+            resolve(Some("x86_64-apple-darwin"), Some("x86_64"), Some("low31")).unwrap(),
+            ("x86_64", "low31")
+        );
+        assert_eq!(
+            resolve(Some("x86_64-apple-darwin"), Some("x86_64"), Some("low32")).unwrap(),
+            ("x86_64", "low32")
+        );
+        assert!(resolve(Some("x86_64-apple-darwin"), Some("x86_64"), Some("mixed")).is_err());
+        assert_eq!(
+            resolve(Some("x86_64-apple-darwin"), Some("wow64"), None).unwrap(),
             ("wow64", "mixed")
         );
         assert_eq!(
@@ -172,7 +186,7 @@ mod tests {
             ("wow64", "low32")
         );
         assert!(resolve(Some("x86_64-apple-darwin"), Some("wow64"), Some("native")).is_err());
-        for unsupported in ["x86_64", "i386", "dual", "other"] {
+        for unsupported in ["i386", "dual", "other"] {
             let err = resolve(Some("x86_64-apple-darwin"), Some(unsupported), None).unwrap_err();
             assert!(err.contains("is not supported on x86_64-apple-darwin"), "{err}");
         }
