@@ -4,10 +4,17 @@
  * Resolution order (shared with cargo-winelib's Wine::discover_runtime):
  *  1. WINE_LIBDIR, WINELIB_WINE_ROOT, WINELOADER: explicit, fail-closed.
  *  2. Otherwise: PATH (wine64 then wine per directory), /opt/wine-devel,
- *     /opt/wine-staging, /opt/wine-stable, then the distribution defaults.
+ *     /opt/wine-staging, /opt/wine-stable, /Applications/Wine *.app (macOS),
+ *     then the distribution defaults.
  */
 #ifndef WINELIB_NTDLL_H
 #define WINELIB_NTDLL_H
+
+#ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#endif
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -235,6 +242,18 @@ static void *winelib_load_ntdll(const char *arch_dir)
         char *ntdll = winelib_ntdll_find(opt[i], arch_dir);
         if (ntdll) return winelib_ntdll_open(ntdll);
     }
+#ifdef __APPLE__
+    static const char *const macos[] = {
+        "/Applications/Wine Devel.app/Contents/Resources/wine",
+        "/Applications/Wine Staging.app/Contents/Resources/wine",
+        "/Applications/Wine Stable.app/Contents/Resources/wine",
+        "/Applications/Wine Crossover.app/Contents/Resources/wine"
+    };
+    for (size_t i = 0; i < sizeof(macos) / sizeof(macos[0]); ++i) {
+        char *ntdll = winelib_ntdll_find(macos[i], arch_dir);
+        if (ntdll) return winelib_ntdll_open(ntdll);
+    }
+#endif
     static const char *const distro_x86_64[] = { "/usr/lib/x86_64-linux-gnu/wine", "/usr/lib64/wine", "/usr/lib/wine", NULL };
     static const char *const distro_i386[] = { "/usr/lib/i386-linux-gnu/wine", "/usr/lib32/wine", "/usr/lib/wine", NULL };
     const char *const *distro = strcmp(arch_dir, "i386-unix") ? distro_x86_64 : distro_i386;
@@ -244,8 +263,13 @@ static void *winelib_load_ntdll(const char *arch_dir)
         if (winelib_ntdll_regular(ntdll)) return winelib_ntdll_open(ntdll);
         free(ntdll);
     }
+#ifdef __APPLE__
+    fprintf(stderr, "winelib: cannot find %s/ntdll.so on PATH, under /opt/wine-{devel,staging,stable}, "
+                    "/Applications/Wine *.app or the system library directories; set WINE_LIBDIR or WINELIB_WINE_ROOT\n", arch_dir);
+#else
     fprintf(stderr, "winelib: cannot find %s/ntdll.so on PATH, under /opt/wine-{devel,staging,stable} "
                     "or the system library directories; set WINE_LIBDIR or WINELIB_WINE_ROOT\n", arch_dir);
+#endif
     return NULL;
 }
 

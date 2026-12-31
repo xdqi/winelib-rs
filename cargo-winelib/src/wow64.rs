@@ -4,11 +4,65 @@ use super::{check, image, selection::Selection, Result};
 pub(crate) use single::ticket_offset;
 use std::{
     collections::BTreeSet,
+    env,
+    ffi::OsStr,
     fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::Command,
 };
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+fn find_mingw_gcc_in(name: &str, path: Option<&OsStr>, extra_bins: &[PathBuf]) -> PathBuf {
+    if let Some(path) = path {
+        for dir in env::split_paths(path) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(name);
+            if is_executable(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    for dir in extra_bins {
+        let candidate = dir.join(name);
+        if is_executable(&candidate) {
+            return candidate;
+        }
+    }
+    PathBuf::from(name)
+}
+
+fn find_mingw_gcc(name: &str) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let extra_bins = {
+        let mut dirs = Vec::new();
+        if let Some(prefix) = env::var_os("MSYS2_CROSS_PREFIX") {
+            if !prefix.is_empty() {
+                dirs.push(PathBuf::from(prefix).join("bin"));
+            }
+        }
+        dirs.extend([
+            PathBuf::from("/opt/msys2-cross/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ]);
+        dirs
+    };
+    #[cfg(not(target_os = "macos"))]
+    let extra_bins: Vec<PathBuf> = Vec::new();
+    find_mingw_gcc_in(name, env::var_os("PATH").as_deref(), &extra_bins)
+}
+
+pub(crate) fn mingw32_gcc() -> PathBuf {
+    find_mingw_gcc("i686-w64-mingw32-gcc")
+}
 
 #[derive(Default)]
 pub struct Options {
@@ -114,6 +168,14 @@ impl Tools {
             "--config",
         ])
         .arg(format!("profile.{profile}.panic=\"abort\""));
+        #[cfg(target_os = "macos")]
+        if !single && selection.base().is_some() {
+            return Err(
+                "macOS --memory low31/low32 requires --single-elf (dyld relocates dynamic libraries above 4 GiB)"
+                    .into(),
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
         if !single {
             cmd.args(["--", "-C", "link-arg=-Wl,-z,defs"]);
             if let Some(base) = selection.base() {
@@ -160,7 +222,7 @@ impl Tools {
         fs::write(stage.join("bridge.c"), include_str!("wow64/bridge.c"))?;
         fs::write(stage.join("main.c"), include_str!("wow64/main.c"))?;
         let cc = || {
-            let mut cmd = Command::new("i686-w64-mingw32-gcc");
+            let mut cmd = Command::new(mingw32_gcc());
             cmd.current_dir(stage)
                 .arg(format!("-DWINELIB_LAA={}", u8::from(self.selection.laa)))
                 .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]);
@@ -529,6 +591,45 @@ mod tests {
         make_staged("v4");
         assert!(publish_dual(&stage, &app, "demo").is_err());
         assert_eq!(fs::read_to_string(app.join("demo.exe.so")).unwrap(), "v2");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn find_mingw_gcc_prefers_path_then_extra_prefixes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = env::temp_dir().join(format!("winelib-mingw-find-{}", std::process::id()));
+        let on_path = dir.join("path_bin");
+        let extra1 = dir.join("msys2/bin");
+        let extra2 = dir.join("homebrew/bin");
+        fs::create_dir_all(&on_path).unwrap();
+        fs::create_dir_all(&extra1).unwrap();
+        fs::create_dir_all(&extra2).unwrap();
+
+        let mk_exec = |p: &Path| {
+            fs::write(p, "").unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let tool = "i686-w64-mingw32-gcc";
+        mk_exec(&extra1.join(tool));
+        mk_exec(&extra2.join(tool));
+
+        // Non-executable file on PATH must be skipped in favor of extra1.
+        fs::write(on_path.join(tool), "").unwrap();
+        let path_val = env::join_paths([Path::new(""), on_path.as_path()]).unwrap();
+        let found = find_mingw_gcc_in(tool, Some(&path_val), &[extra1.clone(), extra2.clone()]);
+        assert_eq!(found, extra1.join(tool));
+
+        // Executable file on PATH wins over extra prefixes.
+        mk_exec(&on_path.join(tool));
+        let found = find_mingw_gcc_in(tool, Some(&path_val), &[extra1.clone(), extra2.clone()]);
+        assert_eq!(found, on_path.join(tool));
+
+        // Fallback returns bare tool name when nothing exists.
+        assert_eq!(
+            find_mingw_gcc_in(tool, Some(OsStr::new("")), &[dir.join("missing")]),
+            PathBuf::from(tool)
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

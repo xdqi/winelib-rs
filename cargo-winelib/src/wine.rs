@@ -24,6 +24,14 @@ pub struct Wine {
 
 const OPT_BRANCHES: [&str; 3] = ["/opt/wine-devel", "/opt/wine-staging", "/opt/wine-stable"];
 
+#[cfg(target_os = "macos")]
+const MACOS_BUNDLES: [&str; 4] = [
+    "/Applications/Wine Devel.app/Contents/Resources/wine",
+    "/Applications/Wine Staging.app/Contents/Resources/wine",
+    "/Applications/Wine Stable.app/Contents/Resources/wine",
+    "/Applications/Wine Crossover.app/Contents/Resources/wine",
+];
+
 fn is_file(path: &Path) -> bool {
     path.metadata().is_ok_and(|m| m.is_file())
 }
@@ -273,6 +281,13 @@ fn select(
     path: &OsStr,
     target: &str,
 ) -> Result<Wine> {
+    #[cfg(target_os = "macos")]
+    let opt: Vec<PathBuf> = OPT_BRANCHES
+        .iter()
+        .chain(MACOS_BUNDLES.iter())
+        .map(PathBuf::from)
+        .collect();
+    #[cfg(not(target_os = "macos"))]
     let opt: Vec<PathBuf> = OPT_BRANCHES.iter().map(PathBuf::from).collect();
     select_in(
         libdir,
@@ -345,10 +360,15 @@ fn select_in(
             return Ok(wine);
         }
     }
-    Err(format!(
+    #[cfg(target_os = "macos")]
+    let missing = format!(
+        "no Wine {target} runtime found on PATH or under /opt/wine-{{devel,staging,stable}}, /Applications/Wine *.app and the system library directories; set {ROOT} or WINE_LIBDIR"
+    );
+    #[cfg(not(target_os = "macos"))]
+    let missing = format!(
         "no Wine {target} runtime found on PATH or under /opt/wine-{{devel,staging,stable}} and the system library directories; set {ROOT} or WINE_LIBDIR"
-    )
-    .into())
+    );
+    Err(missing.into())
 }
 
 impl Wine {
@@ -761,5 +781,41 @@ mod tests {
         let path = format!(":{}::", proton.0.join("bin-wow64").display());
         let by_path = select(None, None, None, OsStr::new(&path), "x86_64").unwrap();
         assert_eq!(by_path.root, proton.0);
+    }
+
+    #[test]
+    fn macos_app_bundle_and_homebrew_symlink() {
+        let l = layout("macos-bundle");
+        let bundle_root = l.0.join("Wine Stable.app/Contents/Resources/wine");
+        unified(&bundle_root);
+
+        // Bundle prefix layout resolves cleanly for wow64.
+        let by_bundle = select_in(
+            None,
+            None,
+            None,
+            OsStr::new(""),
+            "wow64",
+            &[bundle_root.clone()],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(by_bundle.root, bundle_root);
+        assert_eq!(by_bundle.loader, bundle_root.join("bin/wine"));
+        assert_eq!(by_bundle.server, bundle_root.join("bin/wineserver"));
+        assert_eq!(by_bundle.unix_libdir, bundle_root.join("lib/wine"));
+
+        // Explicit WINELIB_WINE_ROOT against the bundle Resources/wine works directly.
+        let by_root = discover(&bundle_root, "wow64").unwrap();
+        assert_eq!(by_root.root, bundle_root);
+
+        // A Homebrew-style symlink on PATH resolves back to the app bundle root.
+        let homebrew_bin = l.0.join("homebrew/bin");
+        fs::create_dir_all(&homebrew_bin).unwrap();
+        symlink(bundle_root.join("bin/wine"), homebrew_bin.join("wine")).unwrap();
+        let by_symlink = select(None, None, None, homebrew_bin.as_os_str(), "wow64").unwrap();
+        assert_eq!(by_symlink.root, bundle_root);
+        assert_eq!(by_symlink.loader, bundle_root.join("bin/wine"));
+        assert_eq!(by_symlink.unix_libdir, bundle_root.join("lib/wine"));
     }
 }

@@ -190,7 +190,7 @@ fn run() -> Result<()> {
         lock,
         "--message-format=json-render-diagnostics",
         "--target",
-        arch.triple(),
+        selection.rust_triple(),
         "--manifest-path",
     ])
     .arg(&manifest);
@@ -218,7 +218,15 @@ fn run() -> Result<()> {
     let mut runtimes = std::collections::BTreeSet::new();
     let mut artifact = None;
     let mut out_dir = None;
-    let suffix = if wow64 && !single { ".so" } else { ".a" };
+    let suffix = if wow64 && !single {
+        if cfg!(target_os = "macos") {
+            ".dylib"
+        } else {
+            ".so"
+        }
+    } else {
+        ".a"
+    };
     for line in String::from_utf8(output(&mut cmd)?)?.lines() {
         let msg: Value = serde_json::from_str(line)?;
         if msg["reason"] == "build-script-executed" {
@@ -329,9 +337,13 @@ fn run() -> Result<()> {
     println!("Winelib: {}", app.join(&launcher).display());
     if let Some(wine) = &wine {
         // Never run under a user's desktop or prefix. Only mount the built app directory.
+        #[cfg(target_os = "macos")]
+        let script = include_str!("isolated-run-macos.sh");
+        #[cfg(not(target_os = "macos"))]
+        let script = include_str!("isolated-run.sh");
         let mut runner = Command::new("bash");
         runner
-            .args(["-c", include_str!("isolated-run.sh"), "cargo-winelib-run"])
+            .args(["-c", script, "cargo-winelib-run"])
             .arg(app)
             .arg(launcher)
             .arg(wine_arch)

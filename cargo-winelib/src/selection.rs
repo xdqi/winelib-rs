@@ -16,6 +16,11 @@ const PROBE: &str = "CARGO_WINELIB_CONFIG_PROBE";
 const TARGET: &str = "WINELIB_TARGET";
 const MEMORY: &str = "WINELIB_MEMORY";
 
+#[cfg(target_os = "macos")]
+const HOST_TARGET: Option<&str> = Some("x86_64-apple-darwin");
+#[cfg(not(target_os = "macos"))]
+const HOST_TARGET: Option<&str> = None;
+
 fn input(key: &str) -> Result<Option<String>> {
     env::var_os(key)
         .map(|v| {
@@ -71,7 +76,7 @@ impl Selection {
         // selection has the same target. Pass overrides to the probe so a
         // conflicting force=true cannot silently undo them in the real build.
         let (target, memory) = if target.is_some() {
-            let (t, m) = resolve(None, target, memory)?;
+            let (t, m) = resolve(HOST_TARGET, target, memory)?;
             (Some(t.to_owned()), Some(m.to_owned()))
         } else {
             (input(TARGET)?, memory.map(str::to_owned).or(input(MEMORY)?))
@@ -125,7 +130,7 @@ impl Selection {
     }
 
     fn new(target: Option<&str>, memory: Option<&str>, laa: Option<bool>) -> Result<Self> {
-        let (target, memory) = resolve(None, target, memory)?;
+        let (target, memory) = resolve(HOST_TARGET, target, memory)?;
         let laa = match (target, memory, laa) {
             ("wow64" | "dual", "mixed", value) => value.unwrap_or(true),
             ("wow64" | "dual", "low31", Some(true)) | ("wow64" | "dual", "low32", Some(false)) => {
@@ -162,6 +167,17 @@ impl Selection {
         }
     }
 
+    pub fn rust_triple(self) -> &'static str {
+        #[cfg(target_os = "macos")]
+        {
+            "x86_64-apple-darwin"
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.arch().triple()
+        }
+    }
+
     pub fn base(self) -> Option<u64> {
         match self.memory {
             "low31" => Some(0x3100_0000),
@@ -184,13 +200,30 @@ impl Selection {
 
     pub fn check_symbols(self, file: &Path, dynamic: bool, linked: bool) -> Result<bool> {
         let mut cmd = Command::new("nm");
+        #[cfg(not(target_os = "macos"))]
         if dynamic {
             cmd.arg("-D");
         }
+        #[cfg(target_os = "macos")]
+        let _ = dynamic;
         let symbols =
             String::from_utf8(output(cmd.args(["-g", "-j", "--defined-only"]).arg(file))?)?;
-        let markers: Vec<_> = symbols
+        let lines: Vec<&str> = symbols
             .lines()
+            .map(|line| {
+                #[cfg(target_os = "macos")]
+                {
+                    line.strip_prefix('_').unwrap_or(line)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    line
+                }
+            })
+            .collect();
+        let markers: Vec<_> = lines
+            .iter()
+            .copied()
             .filter(|name| {
                 name.strip_prefix("__winelib_v")
                     .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
@@ -200,20 +233,20 @@ impl Selection {
         if !(markers.is_empty() && self.memory == "native") && markers != [self.marker()] {
             return Err(format!("Winelib artifact mismatch: expected {}, found {markers:?}; rebuild with #[winelib::main]", self.marker()).into());
         }
-        if self.has_wow64() && !symbols.lines().any(|s| s == "__wine_unix_call_wow64_funcs") {
+        if self.has_wow64() && !lines.contains(&"__wine_unix_call_wow64_funcs") {
             return Err("missing WoW64 Unix table; use #[winelib::main]".into());
         }
         if self.is_dual() {
-            if !symbols.lines().any(|s| s == "winelib_dual_select") {
+            if !lines.contains(&"winelib_dual_select") {
                 return Err("missing dual selection entry; use #[winelib::main]".into());
             }
             let rust_entry = if linked { "winelib_rust_main" } else { "main" };
-            if !symbols.lines().any(|s| s == rust_entry) {
+            if !lines.contains(&rust_entry) {
                 return Err(
                     format!("missing dual Rust entry {rust_entry}; use #[winelib::main]").into(),
                 );
             }
-        } else if self.target != "wow64" && !symbols.lines().any(|s| s == "main") {
+        } else if self.target != "wow64" && !lines.contains(&"main") {
             return Err("missing native main; use #[winelib::main]".into());
         }
         Ok(!markers.is_empty())
