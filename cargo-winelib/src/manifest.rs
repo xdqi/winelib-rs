@@ -21,7 +21,120 @@ fn section<'a>(data: &'a [u8], sh: &[u8]) -> Result<&'a [u8]> {
     range(data, wide(sh, 24), wide(sh, 32))
 }
 
-fn discover(elf: &[u8]) -> Result<Vec<Descriptor>> {
+fn discover(image: &[u8]) -> Result<Vec<Descriptor>> {
+    if image.starts_with(b"\x7fELF") {
+        discover_elf(image)
+    } else if image.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {
+        discover_macho(image)
+    } else {
+        Err("expected a linked x86-64 ELF or Mach-O image".into())
+    }
+}
+
+fn macho_name(field: &[u8]) -> &[u8] {
+    match field.iter().position(|&b| b == 0) {
+        Some(end) => &field[..end],
+        None => field,
+    }
+}
+
+fn discover_macho(macho: &[u8]) -> Result<Vec<Descriptor>> {
+    if macho.len() < 32
+        || word(macho, 0) != 0xfeed_facf
+        || word(macho, 4) != 0x0100_0007
+        || !matches!(word(macho, 12), 2 | 6)
+    {
+        return Err("expected a linked x86-64 Mach-O image".into());
+    }
+    let ncmds = word(macho, 16) as usize;
+    let sizeofcmds = u64::from(word(macho, 20));
+    let cmds = range(macho, 32, sizeofcmds)?;
+
+    let mut descriptors = None;
+    let mut adapters = None;
+    let mut cursor = 0usize;
+    for _ in 0..ncmds {
+        if cmds.len() - cursor < 8 {
+            return Err("truncated Mach-O load command".into());
+        }
+        let cmd = word(cmds, cursor);
+        let cmdsize = word(cmds, cursor + 4) as usize;
+        if cmdsize < 8 || !cmdsize.is_multiple_of(4) || cmdsize > cmds.len() - cursor {
+            return Err("malformed Mach-O load command".into());
+        }
+        let seg = &cmds[cursor..cursor + cmdsize];
+        if cmd == 0x19 {
+            if cmdsize < 72 {
+                return Err("truncated Mach-O segment command".into());
+            }
+            let nsects = word(seg, 64) as usize;
+            if nsects
+                .checked_mul(80)
+                .and_then(|bytes| bytes.checked_add(72))
+                != Some(cmdsize)
+            {
+                return Err("malformed Mach-O segment section table".into());
+            }
+            let seg_name = macho_name(&seg[8..24]);
+            let vmaddr = wide(seg, 24);
+            let vmsize = wide(seg, 32);
+            let fileoff = wide(seg, 40);
+            let filesize = wide(seg, 48);
+            let initprot = word(seg, 60);
+            let flags = word(seg, 68);
+            let vm_end = vmaddr
+                .checked_add(vmsize)
+                .ok_or("Mach-O segment address overflow")?;
+            if filesize > vmsize {
+                return Err("Mach-O segment filesize exceeds vmsize".into());
+            }
+            range(macho, fileoff, filesize)?;
+            let file_end = fileoff + filesize;
+
+            let (sections, _) = seg[72..].as_chunks::<80>();
+            for s in sections {
+                let sectname = macho_name(&s[0..16]);
+                let sect_segname = macho_name(&s[16..32]);
+                let addr = wide(s, 32);
+                let size = wide(s, 40);
+                let offset = u64::from(word(s, 48));
+                let align = word(s, 52);
+
+                let (slot, expected_seg, writable) = match (sect_segname, sectname) {
+                    (b"__DATA_CONST", b"__winelib_cb") => (&mut descriptors, b"__DATA_CONST".as_slice(), false),
+                    (b"__DATA", b"__winelib_ad") => (&mut adapters, b"__DATA".as_slice(), true),
+                    _ => continue,
+                };
+                let prot_ok = if writable {
+                    initprot & 4 == 0 && initprot & 2 != 0
+                } else {
+                    initprot & 4 == 0 && (initprot & 2 == 0 || flags & 0x10 != 0)
+                };
+                if slot.is_some()
+                    || seg_name != expected_seg
+                    || !prot_ok
+                    || align != 3
+                    || !addr.is_multiple_of(8)
+                    || !offset.is_multiple_of(8)
+                    || addr < vmaddr
+                    || !addr.checked_add(size).is_some_and(|e| e <= vm_end)
+                    || offset < fileoff
+                    || !offset.checked_add(size).is_some_and(|e| e <= file_end)
+                {
+                    return Err("duplicate, malformed or incorrectly mapped callback section".into());
+                }
+                *slot = Some(range(macho, offset, size)?);
+            }
+        }
+        cursor += cmdsize;
+    }
+
+    let data = descriptors.ok_or("missing __winelib_cb section")?;
+    let routes = adapters.ok_or("missing __winelib_ad section")?;
+    decode(data, routes)
+}
+
+fn discover_elf(elf: &[u8]) -> Result<Vec<Descriptor>> {
     let programs: Vec<_> = loads(elf)?.collect();
     if half(elf, 58) != 64 || half(elf, 60) >= 0xff00 {
         return Err("invalid ELF section table".into());
@@ -347,5 +460,133 @@ mod tests {
             invalid[index] = bad;
             assert!(!Descriptor(invalid).valid(), "accepted byte {index}={bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod macho_tests {
+    use super::*;
+
+    fn put_u32(buf: &mut [u8], at: usize, value: u32) {
+        buf[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u64(buf: &mut [u8], at: usize, value: u64) {
+        buf[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_name(buf: &mut [u8], at: usize, name: &[u8]) {
+        buf[at..at + 16].fill(0);
+        buf[at..at + name.len()].copy_from_slice(name);
+    }
+
+    fn sample_macho() -> (Vec<u8>, Descriptor) {
+        let mut record = [0u8; wire::SIZE];
+        record[..4].copy_from_slice(&wire::VERSION.to_le_bytes());
+        record[5] = 1;
+        record[8] = kind::HANDLE;
+        record[32] = 7;
+        record[40] = 8;
+
+        let mut macho = vec![0u8; 0x3000];
+        // mach_header_64 (32 bytes)
+        put_u32(&mut macho, 0, 0xfeed_facf);
+        put_u32(&mut macho, 4, 0x0100_0007); // CPU_TYPE_X86_64
+        put_u32(&mut macho, 12, 6); // MH_DYLIB
+        put_u32(&mut macho, 16, 2); // ncmds
+        put_u32(&mut macho, 20, 304); // sizeofcmds = 2 * (72 + 80)
+
+        // LC_SEGMENT_64 #0: __DATA_CONST at offset 32 (72 + 80 = 152 bytes)
+        put_u32(&mut macho, 32, 0x19);
+        put_u32(&mut macho, 36, 152);
+        put_name(&mut macho, 40, b"__DATA_CONST");
+        put_u64(&mut macho, 56, 0x1000); // vmaddr
+        put_u64(&mut macho, 64, 0x1000); // vmsize
+        put_u64(&mut macho, 72, 0x1000); // fileoff
+        put_u64(&mut macho, 80, 0x1000); // filesize
+        put_u32(&mut macho, 88, 3); // maxprot
+        put_u32(&mut macho, 92, 3); // initprot (RW before dyld reloc)
+        put_u32(&mut macho, 96, 1); // nsects
+        put_u32(&mut macho, 100, 0x10); // SG_READ_ONLY
+
+        // section_64 #0: __winelib_cb at offset 104
+        put_name(&mut macho, 104, b"__winelib_cb");
+        put_name(&mut macho, 120, b"__DATA_CONST");
+        put_u64(&mut macho, 136, 0x1000); // addr
+        put_u64(&mut macho, 144, (wire::SIZE * 2) as u64); // size
+        put_u32(&mut macho, 152, 0x1000); // offset
+        put_u32(&mut macho, 156, 3); // log2 align = 8 bytes
+
+        // LC_SEGMENT_64 #1: __DATA at offset 184 (152 bytes)
+        put_u32(&mut macho, 184, 0x19);
+        put_u32(&mut macho, 188, 152);
+        put_name(&mut macho, 192, b"__DATA");
+        put_u64(&mut macho, 208, 0x2000); // vmaddr
+        put_u64(&mut macho, 216, 0x1000); // vmsize
+        put_u64(&mut macho, 224, 0x2000); // fileoff
+        put_u64(&mut macho, 232, 0x1000); // filesize
+        put_u32(&mut macho, 240, 3); // maxprot
+        put_u32(&mut macho, 244, 3); // initprot (RW)
+        put_u32(&mut macho, 248, 1); // nsects
+        put_u32(&mut macho, 252, 0); // flags
+
+        // section_64 #1: __winelib_ad at offset 256
+        put_name(&mut macho, 256, b"__winelib_ad");
+        put_name(&mut macho, 272, b"__DATA");
+        put_u64(&mut macho, 288, 0x2000); // addr
+        put_u64(&mut macho, 296, ((wire::SIZE + 16) * 2) as u64); // size
+        put_u32(&mut macho, 304, 0x2000); // offset
+        put_u32(&mut macho, 308, 3); // log2 align = 8 bytes
+
+        // Payload for __winelib_cb
+        macho[0x1000..0x1000 + wire::SIZE].copy_from_slice(&record);
+        macho[0x1000 + wire::SIZE..0x1000 + 2 * wire::SIZE].copy_from_slice(&Descriptor::ANCHOR.0);
+
+        // Payload for __winelib_ad (pointer + descriptor + pointer)
+        let stride = wire::SIZE + 16;
+        macho[0x2000 + 8..0x2000 + 8 + wire::SIZE].copy_from_slice(&record);
+        macho[0x2000 + stride + 8..0x2000 + stride + 8 + wire::SIZE]
+            .copy_from_slice(&Descriptor::ANCHOR.0);
+
+        (macho, Descriptor(record))
+    }
+
+    #[test]
+    fn discovers_valid_macho_and_rejects_malformed_segments() {
+        let (mut macho, rec) = sample_macho();
+        assert_eq!(discover(&macho).unwrap(), [rec, Descriptor::ANCHOR]);
+
+        // MH_EXECUTE and strictly read-only __DATA_CONST (initprot=1, flags=0) are valid.
+        put_u32(&mut macho, 12, 2);
+        put_u32(&mut macho, 92, 1);
+        put_u32(&mut macho, 100, 0);
+        assert_eq!(discover(&macho).unwrap(), [rec, Descriptor::ANCHOR]);
+
+        let (base, _) = sample_macho();
+        let reject = |mutate: &dyn Fn(&mut Vec<u8>)| {
+            let mut bad = base.clone();
+            mutate(&mut bad);
+            assert!(discover(&bad).is_err());
+        };
+
+        reject(&|b| b.truncate(31));
+        reject(&|b| put_u32(b, 4, 0x0000_0007)); // non-x86_64 cputype
+        reject(&|b| put_u32(b, 12, 1)); // MH_OBJECT
+        reject(&|b| put_u32(b, 20, 0x1000_0000)); // sizeofcmds out of range
+        reject(&|b| put_u32(b, 36, 150)); // cmdsize not multiple of 4
+        reject(&|b| put_u32(b, 96, 2)); // nsects mismatch with cmdsize
+        reject(&|b| put_u64(b, 80, 0x2000)); // filesize > vmsize
+        reject(&|b| put_u32(b, 100, 0)); // writable __DATA_CONST without SG_READ_ONLY
+        reject(&|b| put_u32(b, 92, 5)); // executable __DATA_CONST
+        reject(&|b| put_name(b, 40, b"__TEXT")); // wrong segment name
+        reject(&|b| put_u32(b, 244, 1)); // read-only __DATA
+        reject(&|b| put_u32(b, 244, 7)); // executable __DATA
+        reject(&|b| put_u32(b, 156, 2)); // align != 3
+        reject(&|b| put_u64(b, 136, 0x1004)); // unaligned addr
+        reject(&|b| put_u32(b, 152, 0x1004)); // unaligned offset
+        reject(&|b| put_u64(b, 136, 0x2000)); // addr past segment vm_end
+        reject(&|b| put_u32(b, 152, 0x2000)); // offset past segment file_end
+        reject(&|b| put_name(b, 104, b"__other")); // missing __winelib_cb
+        reject(&|b| put_name(b, 256, b"__other")); // missing __winelib_ad
     }
 }
