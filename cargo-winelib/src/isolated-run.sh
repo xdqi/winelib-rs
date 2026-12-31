@@ -4,15 +4,41 @@ app=$1; exe=$2; arch=$3; root=$4
 shift 4
 case $arch in win32|win64|wow64|dual) ;; *) exit 2 ;; esac
 opts=()
-# WineHQ 10 ships separate ELF32 wine and ELF64 wine64 loaders. Newer
-# installations use bin/wine for both and select the ABI with WINEARCH.
-loader=$root/bin/wine
-if [[ $arch != win32 && -x $root/bin/wine64 ]]; then
-    loader=$root/bin/wine64
+# Runtime tools live in bin/ (WineHQ, Proton, Arch), bin-wow64/ (Proton 10)
+# or lib/wine/ (Debian multiarch). WineHQ 10 ships separate wine and wine64;
+# newer ones use bin/wine only.
+first_tool() {
+    local name
+    for name in "$@"; do
+        local d
+        for d in "$root/bin" "$root/bin-wow64" "$root/lib/wine"; do
+            if [[ -x $d/$name ]]; then echo "$d/$name"; return 0; fi
+        done
+    done
+    return 1
+}
+if [[ $arch == win32 ]]; then
+    loader=${WINELIB_RUNNER_LOADER:-$(first_tool wine || true)}
+else
+    loader=${WINELIB_RUNNER_LOADER:-$(first_tool wine64 wine || true)}
+fi
+server=${WINELIB_RUNNER_SERVER:-$(first_tool wineserver wineserver64 || true)}
+if [[ -z $loader || -z $server ]]; then
+    echo "Missing Wine loader or wineserver under $root" >&2; exit 2
 fi
 
 # /usr is already mounted. Never expose an entire custom prefix (e.g. $HOME),
 # a directory symlink to unrelated data, or an arbitrary host WINE_LIBDIR.
+real_root=$(realpath -e -- "$root")
+root_prefix=${real_root%/}/
+have_item() {
+    local needle=$1 item
+    shift
+    for item in "$@"; do
+        [[ $item == "$needle" ]] && return 0
+    done
+    return 1
+}
 mount_wine_dir() {
     local src=$1 dst=${2:-$1}
     if [[ ! -d $src || $(realpath -e -- "$src") != "$src" ]]; then
@@ -20,12 +46,64 @@ mount_wine_dir() {
     fi
     if [[ $src != /usr/* || $src != "$dst" ]]; then opts+=(--ro-bind "$src" "$dst"); fi
 }
+
+# The launchers no longer bake a libdir, and bwrap resets PATH, so every
+# target needs WINE_LIBDIR. main.rs may pass the discovered runtime files.
+unix= pe32= unix32= real_want=
+want=${WINELIB_RUNNER_LIBDIR-${WINE_LIBDIR:-}}
+lib_candidates=()
+if [[ -n $want ]]; then
+    if [[ ! -d $want ]]; then
+        echo "Missing or redirected Wine directory: $want" >&2; exit 2
+    fi
+    real_want=$(realpath -e -- "$want")
+    if [[ $real_want != "$root_prefix"* ]]; then
+        echo "Missing or redirected Wine directory: $want" >&2; exit 2
+    fi
+    lib_candidates+=("$real_want")
+fi
+lib_candidates+=("$root"/lib{,64,32}/wine "$root"/lib/*-linux-gnu/wine)
+
+seen_libs=()
+for lib in "${lib_candidates[@]}"; do
+    [[ -d $lib ]] || continue
+    real_lib=$(realpath -e -- "$lib")
+    if [[ $real_lib != "$root_prefix"* ]]; then
+        echo "Missing or redirected Wine directory: $lib" >&2; exit 2
+    fi
+    if have_item "$real_lib" "${seen_libs[@]}"; then continue; fi
+    seen_libs+=("$real_lib")
+    if [[ -z $unix && -f $real_lib/x86_64-unix/ntdll.so && ( -z $real_want || $real_lib == "$real_want" ) ]]; then
+        unix=$real_lib
+    fi
+    if [[ -z $unix32 && -f $real_lib/i386-unix/ntdll.so && ( -z $real_want || $real_lib == "$real_want" ) ]]; then
+        unix32=$real_lib
+    fi
+    if [[ -f $real_lib/i386-windows/ntdll.dll && ( -z $pe32 || $real_lib == "$unix" ) ]]; then pe32=$real_lib; fi
+    if [[ $arch != wow64 && $arch != dual ]]; then mount_wine_dir "$real_lib"; fi
+done
+
 if [[ $root != /usr && $root != /usr/* ]]; then
-    loaders=("$root/bin/wine" "$root/bin/wine64")
+    loaders=("$root/bin/wine" "$root/bin/wine64" "$root/bin-wow64/wine" "$root/lib/wine/wine" "$root/lib/wine/wine64" "$loader")
     if [[ $arch == wow64 || $arch == dual ]]; then loaders=("$loader"); fi
-    for p in "${loaders[@]}" "${loaders[@]/%/-preloader}" "$root"/bin/{wineboot,wineserver,wineserver64}; do
+    seen_tools=()
+    for p in "${loaders[@]}" "${loaders[@]/%/-preloader}" \
+             "$root"/bin/{wineserver,wineserver64} "$root"/lib/wine/{wineserver,wineserver64} "$server"; do
         [[ -e $p ]] || continue
-        if [[ ! -f $p || $(realpath -e -- "$p") != "$root/bin/"* ]]; then
+        if have_item "$p" "${seen_tools[@]}"; then continue; fi
+        seen_tools+=("$p")
+        # Wine 12's lib/wine/<arch>-unix/{wine,wine-preloader} are mounted
+        # with their directory; everything else must stay under the prefix.
+        real_p=$(realpath -e -- "$p")
+        if [[ ! -f $p || (
+            $real_p != "$root_prefix"bin/* &&
+            $real_p != "$root_prefix"bin-wow64/* &&
+            $real_p != "$root_prefix"lib/wine/* &&
+            $real_p != "$root_prefix"lib64/wine/* &&
+            $real_p != "$root_prefix"lib32/wine/* &&
+            $real_p != "$root_prefix"lib/*-linux-gnu/wine/* &&
+            ( -z $real_want || $real_p != "${real_want%/}/"* )
+        ) ]]; then
             echo "Unexpected Wine tool: $p" >&2; exit 2
         fi
         opts+=(--ro-bind "$p" "$p")
@@ -38,16 +116,14 @@ if [[ -d $root/share/wine ]]; then
     opts+=(--symlink "$root/share/wine" /share/wine)
 fi
 
-unix= pe32=
-for lib in "$root"/lib{,64,32}/wine "$root"/lib/*-linux-gnu/wine; do
-    [[ -d $lib ]] || continue
-    if [[ -z $unix && -f $lib/x86_64-unix/ntdll.so && ( ! -v WINE_LIBDIR || $lib -ef $WINE_LIBDIR ) ]]; then
-        unix=$lib
-    fi
-    if [[ -f $lib/i386-windows/ntdll.dll && ( -z $pe32 || $lib == "$unix" ) ]]; then pe32=$lib; fi
-    if [[ $arch != wow64 && $arch != dual ]]; then mount_wine_dir "$lib"; fi
-done
-if [[ $arch != win32 && -n $unix ]]; then opts+=(--setenv WINE_LIBDIR "$unix"); fi
+if [[ $arch == win32 ]]; then
+    # Native i386 loads i386-unix/ntdll.so from its own libdir.
+    [[ -n $unix32 ]] || { echo "Missing Wine i386-unix runtime under $root" >&2; exit 2; }
+    opts+=(--setenv WINE_LIBDIR "$unix32")
+else
+    [[ -n $unix ]] || { echo "Missing Wine x86_64-unix runtime under $root" >&2; exit 2; }
+    opts+=(--setenv WINE_LIBDIR "$unix")
+fi
 if [[ $arch == wow64 || $arch == dual ]]; then
     [[ -n $unix && -n $pe32 ]] || { echo 'Missing Wine x86_64-unix or i386-windows runtime' >&2; exit 2; }
     # Wine 10 needs PE32 modules beside its ELF64 runtime, even when the
@@ -71,7 +147,8 @@ timeout -k 3s 60s bwrap --unshare-all --die-with-parent --new-session --clearenv
     --dir /home/test --dir /run --tmpfs /test "${opts[@]}" --ro-bind "$app" /app \
     --setenv HOME /home/test --setenv USER test --setenv WINEPREFIX /test/prefix --setenv WINEARCH "$wine_arch" \
     --setenv PATH /usr/bin --setenv WINEDEBUG -all \
-    --setenv WINELOADER "$loader" --setenv WINESERVER "$root/bin/wineserver" \
+    --setenv WINELOADER "$loader" --setenv WINESERVER "$server" \
+    --setenv WINELIB_WINE_ROOT "$root" \
     --setenv WINEDLLOVERRIDES 'mscoree,mshtml,winemenubuilder.exe,winedbg.exe=d' \
     --chdir /tmp -- bash -euc '
     exe=$1; arch=$2; shift 2
@@ -94,7 +171,7 @@ timeout -k 3s 60s bwrap --unshare-all --die-with-parent --new-session --clearenv
             *) echo "Unknown WoW64 callback protocol" >&2; exit 6 ;;
         esac
     fi
-    "${WINELOADER%/*}/wineboot" -u; timeout 8s "$WINESERVER" -w
+    "$WINELOADER" wineboot -u; timeout 8s "$WINESERVER" -w
     status=0
     if [[ $arch == dual ]]; then
         timeout 15s "/app/$exe" "$@" || status=$?

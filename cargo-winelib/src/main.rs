@@ -29,8 +29,10 @@
 //! - `--memory` selects `native` (native targets), `mixed` (WoW64), or
 //!   `low31` / `low32` (x86-64 Rust only). `--single-elf` embeds the bootstrap,
 //!   not Wine or additional DLLs.
-//! - Set `WINELIB_WINE_ROOT` to the Wine installation prefix, not the Wine
-//!   user prefix. See the [setup and linking guide](https://github.com/xdqi/winelib-rs/blob/v0.2.0/docs/guide.md#quick-start).
+//! - Building needs only the host toolchain; no Wine installation is used.
+//!   `run` discovers a runtime Wine and honors `WINELIB_WINE_ROOT` (the Wine
+//!   installation prefix, not the Wine user prefix). See the
+//!   [setup and linking guide](https://github.com/xdqi/winelib-rs/blob/v0.2.0/docs/guide.md#quick-start).
 mod dual;
 mod image;
 mod link;
@@ -156,8 +158,13 @@ fn run() -> Result<()> {
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return Err("unsupported crate name".into());
     }
-    let wine = wine::Wine::discover(launch, has_wow64)?;
-    eprintln!("Wine: {}", wine.root.display());
+    // Building needs no Wine installation; only `run` discovers a runtime.
+    let wine = launch
+        .then(|| wine::Wine::discover_runtime(selection.target))
+        .transpose()?;
+    if let Some(wine) = &wine {
+        eprintln!("Wine: {}", wine.root.display());
+    }
     let root = Path::new(
         info["target_directory"]
             .as_str()
@@ -320,7 +327,7 @@ fn run() -> Result<()> {
         (exe, arch.wine_arch())
     };
     println!("Winelib: {}", app.join(&launcher).display());
-    if launch {
+    if let Some(wine) = &wine {
         // Never run under a user's desktop or prefix. Only mount the built app directory.
         let mut runner = Command::new("bash");
         runner
@@ -329,6 +336,9 @@ fn run() -> Result<()> {
             .arg(launcher)
             .arg(wine_arch)
             .arg(&wine.root)
+            .env("WINELIB_RUNNER_LOADER", &wine.loader)
+            .env("WINELIB_RUNNER_SERVER", &wine.server)
+            .env("WINELIB_RUNNER_LIBDIR", &wine.unix_libdir)
             .args(&app_args);
         // Preserve the application's exit code on both execution backends.
         use std::os::unix::process::CommandExt;
