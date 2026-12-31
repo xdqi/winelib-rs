@@ -1,8 +1,12 @@
 //! Static WoW64 callback identities, adapters and process-wide PE32 entries.
 //! The caller of `dispatch` owns the current thread's live stack pair. Nothing
 //! in the published table points into that pair or a registration frame.
-use super::{ConstPtr32, Handle, Handle32, Ptr32};
-use crate::{abi_at, fatal, Abi};
+use super::Handle;
+#[cfg(not(all(target_os = "macos", winelib_target = "x86_64")))]
+use super::{ConstPtr32, Handle32, Ptr32};
+#[cfg(not(all(target_os = "macos", winelib_target = "x86_64")))]
+use crate::abi_at;
+use crate::{fatal, Abi};
 use core::{ffi::c_void, marker::PhantomData, ops::RangeInclusive, ptr};
 use std::sync::OnceLock;
 
@@ -41,6 +45,35 @@ impl<F> Default for Callback32<F> {
     }
 }
 
+/// A signature-specific PE64 code address, not a callable Rust function.
+/// A guest may write any bits into this slot, including zero.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct Callback64<F>(u64, PhantomData<fn(F) -> F>);
+
+impl<F> Callback64<F> {
+    /// Preserve a PE64 code address. Does not validate or register the entry.
+    pub const fn from_addr(address: u64) -> Self {
+        Self(address, PhantomData)
+    }
+
+    /// The stored PE64 code address, not an ELF/Mach-O function pointer.
+    pub const fn addr(self) -> u64 {
+        self.0
+    }
+
+    /// Whether the slot contains zero. Nonzero does not establish callability.
+    pub const fn is_null(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl<F> Default for Callback64<F> {
+    fn default() -> Self {
+        Self::from_addr(0)
+    }
+}
+
 /// A linked `#[winelib::callback]` function. Invariant in the complete native
 /// signature; the function itself is invoked only by its typed adapter.
 #[derive(Copy, Clone)]
@@ -53,23 +86,41 @@ impl<F> Token<F> {
     pub const unsafe fn __new(adapter: &'static __CallbackAdapter) -> Self {
         Self(adapter, PhantomData)
     }
+
+    fn resolve_addr(self, field: &str) -> u64 {
+        let entry = self.0.index().and_then(|i| TABLE.get()?.get(i));
+        match entry {
+            Some(e) if e.info == self.0.expected && e.address != 0 => e.address,
+            _ => fatal(format_args!("{field}: no matching WoW64 callback entry")),
+        }
+    }
 }
 
 impl<F> Abi<Callback32<F>> for Token<F> {
     fn convert(self, field: &str) -> Callback32<F> {
-        let entry = self.0.index().and_then(|i| TABLE.get()?.get(i));
-        match entry {
-            Some(e) if e.info == self.0.expected && e.address != 0 => {
-                Callback32::from_addr(e.address)
-            }
-            _ => fatal(format_args!("{field}: no matching WoW64 callback entry")),
-        }
+        let address = self.resolve_addr(field);
+        let Ok(address) = u32::try_from(address) else {
+            fatal(format_args!("{field}: callback entry {address:#x} exceeds u32"));
+        };
+        Callback32::from_addr(address)
     }
 }
 
 impl<F> Abi<Callback32<F>> for Option<Token<F>> {
     fn convert(self, field: &str) -> Callback32<F> {
         self.map_or_else(Callback32::default, |t| t.convert(field))
+    }
+}
+
+impl<F> Abi<Callback64<F>> for Token<F> {
+    fn convert(self, field: &str) -> Callback64<F> {
+        Callback64::from_addr(self.resolve_addr(field))
+    }
+}
+
+impl<F> Abi<Callback64<F>> for Option<Token<F>> {
+    fn convert(self, field: &str) -> Callback64<F> {
+        self.map_or_else(Callback64::default, |t| t.convert(field))
     }
 }
 
@@ -131,40 +182,80 @@ word!(
 );
 word!(f64, F64, |b| Some(f64::from_bits(b)), |v, _f| v.to_bits());
 word!((), VOID, |_b| None, |_v, _f| 0);
-word!(usize, USIZE, |b| Some(u32::decode(b)? as usize), |v, f| {
-    u64::from(abi_at::<u32, _>(v, f))
-});
-word!(
-    isize,
-    ISIZE,
-    |b| Some(i32::decode(b)? as isize),
-    |v, f| abi_at::<i32, _>(v, f) as u32 as u64
-);
-word!(
-    Handle,
-    HANDLE,
-    |b| Some(Handle(usize::decode(b)?)),
-    |v, f| u64::from(abi_at::<Handle32, _>(v, f).0)
-);
+#[cfg(all(target_os = "macos", winelib_target = "x86_64"))]
+mod word64 {
+    use super::*;
 
-impl<T> sealed::Word for *mut T {}
-impl<T> __CallbackWord for *mut T {
-    const KIND: u8 = kind::MUT;
-    fn decode(bits: u64) -> Option<Self> {
-        Some(ptr::with_exposed_provenance_mut(usize::decode(bits)?))
+    word!(usize, USIZE, |b| Some(b as usize), |v, _f| v as u64);
+    word!(isize, ISIZE, |b| Some(b as isize), |v, _f| v as u64);
+    word!(
+        Handle,
+        HANDLE,
+        |b| Some(Handle(b as usize)),
+        |v, _f| v.0 as u64
+    );
+
+    impl<T> sealed::Word for *mut T {}
+    impl<T> __CallbackWord for *mut T {
+        const KIND: u8 = kind::MUT;
+        fn decode(bits: u64) -> Option<Self> {
+            Some(ptr::with_exposed_provenance_mut(bits as usize))
+        }
+        fn encode(self, _field: &str) -> u64 {
+            self.addr() as u64
+        }
     }
-    fn encode(self, field: &str) -> u64 {
-        u64::from(abi_at::<Ptr32<T>, _>(self, field).addr())
+    impl<T> sealed::Word for *const T {}
+    impl<T> __CallbackWord for *const T {
+        const KIND: u8 = kind::CONST;
+        fn decode(bits: u64) -> Option<Self> {
+            Some(ptr::with_exposed_provenance(bits as usize))
+        }
+        fn encode(self, _field: &str) -> u64 {
+            self.addr() as u64
+        }
     }
 }
-impl<T> sealed::Word for *const T {}
-impl<T> __CallbackWord for *const T {
-    const KIND: u8 = kind::CONST;
-    fn decode(bits: u64) -> Option<Self> {
-        Some(ptr::with_exposed_provenance(usize::decode(bits)?))
+
+#[cfg(not(all(target_os = "macos", winelib_target = "x86_64")))]
+mod word32 {
+    use super::*;
+
+    word!(usize, USIZE, |b| Some(u32::decode(b)? as usize), |v, f| {
+        u64::from(abi_at::<u32, _>(v, f))
+    });
+    word!(
+        isize,
+        ISIZE,
+        |b| Some(i32::decode(b)? as isize),
+        |v, f| abi_at::<i32, _>(v, f) as u32 as u64
+    );
+    word!(
+        Handle,
+        HANDLE,
+        |b| Some(Handle(usize::decode(b)?)),
+        |v, f| u64::from(abi_at::<Handle32, _>(v, f).0)
+    );
+
+    impl<T> sealed::Word for *mut T {}
+    impl<T> __CallbackWord for *mut T {
+        const KIND: u8 = kind::MUT;
+        fn decode(bits: u64) -> Option<Self> {
+            Some(ptr::with_exposed_provenance_mut(usize::decode(bits)?))
+        }
+        fn encode(self, field: &str) -> u64 {
+            u64::from(abi_at::<Ptr32<T>, _>(self, field).addr())
+        }
     }
-    fn encode(self, field: &str) -> u64 {
-        u64::from(abi_at::<ConstPtr32<T>, _>(self, field).addr())
+    impl<T> sealed::Word for *const T {}
+    impl<T> __CallbackWord for *const T {
+        const KIND: u8 = kind::CONST;
+        fn decode(bits: u64) -> Option<Self> {
+            Some(ptr::with_exposed_provenance(usize::decode(bits)?))
+        }
+        fn encode(self, field: &str) -> u64 {
+            u64::from(abi_at::<ConstPtr32<T>, _>(self, field).addr())
+        }
     }
 }
 
@@ -238,7 +329,7 @@ impl __CallbackAdapter {
         }
     }
 
-    fn matches(&self, info: &Descriptor, address: u32) -> bool {
+    fn matches(&self, info: &Descriptor, address: u64) -> bool {
         if self.expected != *info {
             return false;
         }
@@ -300,7 +391,7 @@ core::arch::global_asm!(
 
 struct Entry {
     info: Descriptor,
-    address: u32,
+    address: u64,
     adapter: Option<&'static __CallbackAdapter>,
 }
 static TABLE: OnceLock<Vec<Entry>> = OnceLock::new();
@@ -333,6 +424,28 @@ unsafe fn linked<T>(start: *const u8, i: usize) -> &'static T {
     unsafe { &*ptr::with_exposed_provenance(start.addr() + i * size_of::<T>()) }
 }
 
+fn bind_adapters(mut entries: Vec<Entry>, n: usize) -> Option<Vec<Entry>> {
+    if !entries.iter().any(|e| e.info == Descriptor::ANCHOR) {
+        return None;
+    }
+    // A bijection, not a parallel-order assumption. The duplicate record is
+    // part of the adapter so a stale descriptor or misdirected relocation fails.
+    for i in 0..n {
+        let a = unsafe { linked::<__CallbackAdapter>(&raw const __start_winelib_ad, i) };
+        let e = entries.get_mut(a.index()?)?;
+        if e.adapter.is_some() || !a.matches(&e.info, e.address) {
+            return None;
+        }
+        e.adapter = Some(a);
+    }
+    Some(entries)
+}
+
+#[cfg(any(
+    winelib_target = "wow64",
+    winelib_target = "dual",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 fn validate(manifest: &[u8], n: usize, guest: RangeInclusive<usize>) -> Option<Vec<Entry>> {
     let mut entries = Vec::<Entry>::new();
     entries.try_reserve_exact(n).ok()?;
@@ -343,7 +456,7 @@ fn validate(manifest: &[u8], n: usize, guest: RangeInclusive<usize>) -> Option<V
     let (rows, _) = rows.as_chunks::<{ wire::SIZE + 4 }>();
     for (i, row) in rows.iter().enumerate() {
         let info = unsafe { *linked::<Descriptor>(&raw const __start_winelib_cb, i) };
-        let address = u32::from_le_bytes(row[wire::SIZE..].try_into().ok()?);
+        let address = u64::from(u32::from_le_bytes(row[wire::SIZE..].try_into().ok()?));
         if !info.valid()
             || info.0 != row[..wire::SIZE]
             || row[wire::SIZE..] != addresses[4 * i..4 * i + 4]
@@ -361,49 +474,113 @@ fn validate(manifest: &[u8], n: usize, guest: RangeInclusive<usize>) -> Option<V
             adapter: None,
         });
     }
-    if !entries.iter().any(|e| e.info == Descriptor::ANCHOR) {
+    bind_adapters(entries, n)
+}
+
+fn validate_pe64(manifest: &[u8], n: usize, guest: RangeInclusive<usize>) -> Option<Vec<Entry>> {
+    let mut entries = Vec::<Entry>::new();
+    entries.try_reserve_exact(n).ok()?;
+    let (rows, addresses) = manifest.split_at_checked(n * (wire::SIZE + 8))?;
+    if addresses.len() != n * 8 {
         return None;
     }
-    // A bijection, not a parallel-order assumption. The duplicate record is
-    // part of the adapter so a stale descriptor or misdirected relocation fails.
-    for i in 0..n {
-        let a = unsafe { linked::<__CallbackAdapter>(&raw const __start_winelib_ad, i) };
-        let e = entries.get_mut(a.index()?)?;
-        if e.adapter.is_some() || !a.matches(&e.info, e.address) {
+    let (rows, _) = rows.as_chunks::<{ wire::SIZE + 8 }>();
+    for (i, row) in rows.iter().enumerate() {
+        let info = unsafe { *linked::<Descriptor>(&raw const __start_winelib_cb, i) };
+        let address = u64::from_le_bytes(row[wire::SIZE..].try_into().ok()?);
+        if !info.valid()
+            || info.0 != row[..wire::SIZE]
+            || row[wire::SIZE..] != addresses[8 * i..8 * i + 8]
+            || (info == Descriptor::ANCHOR) != (address == 0)
+            || (address != 0 && !usize::try_from(address).is_ok_and(|a| guest.contains(&a)))
+            || entries
+                .iter()
+                .any(|e| e.info.id() == info.id() || e.address == address)
+        {
             return None;
         }
-        e.adapter = Some(a);
+        entries.push(Entry {
+            info,
+            address,
+            adapter: None,
+        });
     }
-    Some(entries)
+    bind_adapters(entries, n)
+}
+
+unsafe fn init_with(
+    address: u64,
+    align: u64,
+    expected: [u32; 4],
+    n: usize,
+    lowest: usize,
+    highest: usize,
+    check: fn(&[u8], usize, RangeInclusive<usize>) -> Option<Vec<Entry>>,
+) -> bool {
+    let guest = lowest..=highest;
+    let Ok(start) = usize::try_from(address) else {
+        return false;
+    };
+    if TABLE.get().is_some()
+        || address == 0
+        || !address.is_multiple_of(align)
+        || !guest.contains(&start)
+        || start
+            .checked_add(expected[1] as usize - 1)
+            .is_none_or(|end| end > highest)
+    {
+        return false;
+    }
+    let base = ptr::with_exposed_provenance::<u8>(start);
+    if unsafe { base.cast::<[u32; 4]>().read() } != expected {
+        return false;
+    }
+    let data = unsafe { core::slice::from_raw_parts(base.add(16), expected[1] as usize - 16) };
+    check(data, n, guest).is_some_and(|entries| TABLE.set(entries).is_ok())
 }
 
 /// SAFETY: the paired PE supplies its checked, read-only static manifest.
 /// Validate the exact size against this ELF before reading the tail. Startup
 /// has not published the process instance yet; use the queried limits directly.
+#[cfg(any(
+    winelib_target = "wow64",
+    winelib_target = "dual",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 pub(super) unsafe fn init(address: u32, lowest: usize, highest: usize) -> bool {
     let Some(n) = count() else { return false };
-    let expected = wire::header(n);
-    let guest = lowest..=highest;
-    if TABLE.get().is_some()
-        || address == 0
-        || !address.is_multiple_of(4)
-        || !guest.contains(&(address as usize))
-        || address
-            .checked_add(expected[1] - 1)
-            .is_none_or(|end| end as usize > highest)
-    {
-        return false;
+    unsafe {
+        init_with(
+            u64::from(address),
+            4,
+            wire::header(n),
+            n,
+            lowest,
+            highest,
+            validate,
+        )
     }
-    let base = ptr::with_exposed_provenance::<u8>(address as usize);
-    if unsafe { base.cast::<[u32; 4]>().read() } != expected {
-        return false;
+}
+
+/// SAFETY: the paired PE64 bridge supplies its checked, read-only static manifest.
+/// Validate the exact size against this Mach-O before reading the tail.
+pub(super) unsafe fn init_pe64(address: u64, lowest: usize, highest: usize) -> bool {
+    let Some(n) = count() else { return false };
+    unsafe {
+        init_with(
+            address,
+            8,
+            wire::header_64(n),
+            n,
+            lowest,
+            highest,
+            validate_pe64,
+        )
     }
-    let data = unsafe { core::slice::from_raw_parts(base.add(16), expected[1] as usize - 16) };
-    validate(data, n, guest).is_some_and(|entries| TABLE.set(entries).is_ok())
 }
 
 /// SAFETY: the current Wine thread has resumed its live app stack. `data`
-/// points to the matching entry's writable, synchronous PE32 packet.
+/// points to the matching entry's writable, synchronous PE packet.
 pub(super) unsafe fn dispatch(data: *mut c_void) -> i32 {
     const INVALID: i32 = 0xc000000d_u32 as i32;
     let Some(instance) = super::INSTANCE.get() else {
@@ -429,10 +606,15 @@ pub(super) unsafe fn dispatch(data: *mut c_void) -> i32 {
         return INVALID;
     };
     let n = entry.info.0[5] as usize;
-    if tag != wire::packet(index, n)
+    let expected_packet = if cfg!(all(target_os = "macos", winelib_target = "x86_64")) {
+        wire::packet_64(index, n)
+    } else {
+        wire::packet(index, n)
+    };
+    if tag != expected_packet
         || !in_range(n + 4)
         || unsafe { words.add(1).read_unaligned() } != entry.info.id()
-        || unsafe { words.add(2).read_unaligned() } != u64::from(entry.address)
+        || unsafe { words.add(2).read_unaligned() } != entry.address
         || unsafe { words.add(3).read_unaligned() } != 0
     {
         return INVALID;
@@ -446,11 +628,14 @@ pub(super) unsafe fn dispatch(data: *mut c_void) -> i32 {
         Ok(None) => return INVALID,
         Err(_) => fatal(format_args!("WoW64 callback {index} panicked")),
     };
+    let ack = if cfg!(all(target_os = "macos", winelib_target = "x86_64")) {
+        wire::ACK ^ entry.address
+    } else {
+        wire::ACK | entry.address
+    };
     unsafe {
         words.add(3).write_unaligned(result);
-        words
-            .add(2)
-            .write_unaligned(wire::ACK | u64::from(entry.address));
+        words.add(2).write_unaligned(ack);
     }
     0
 }
@@ -489,5 +674,86 @@ mod tests {
         assert_eq!(CALLS.load(Relaxed), 0);
         assert_eq!(unsafe { a.invoke.unwrap()(a.info, Some(&[])) }, Some(42));
         assert_eq!(CALLS.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn callback64_preserves_full_64bit_addresses() {
+        let null = Callback64::<fn(u32) -> u32>::default();
+        assert!(null.is_null());
+        assert_eq!(null.addr(), 0);
+
+        let high = 0x1234_5678_9abc_def0_u64;
+        let cb = Callback64::<fn(u32) -> u32>::from_addr(high);
+        assert!(!cb.is_null());
+        assert_eq!(cb.addr(), high);
+    }
+
+    #[cfg(all(target_os = "macos", winelib_target = "x86_64"))]
+    #[test]
+    fn pe64_callback_word_round_trips_above_4gib() {
+        let u_val = 0x1_2345_6789_abcd_usize;
+        assert_eq!(usize::decode(usize::encode(u_val, "u")), Some(u_val));
+        assert_eq!(
+            usize::decode(usize::encode(usize::MAX, "u_max")),
+            Some(usize::MAX)
+        );
+
+        let i_val = -0x1_2345_6789_abcd_isize;
+        assert_eq!(isize::decode(isize::encode(i_val, "i")), Some(i_val));
+        assert_eq!(
+            isize::decode(isize::encode(isize::MIN, "i_min")),
+            Some(isize::MIN)
+        );
+        assert_eq!(
+            isize::decode(isize::encode(isize::MAX, "i_max")),
+            Some(isize::MAX)
+        );
+
+        let handle = Handle(0x1_fedc_ba98_7654);
+        assert_eq!(Handle::decode(Handle::encode(handle, "h")), Some(handle));
+
+        let high_addr = 0x7fff_1234_5678_u64;
+        let raw_const = ptr::with_exposed_provenance::<u64>(high_addr as usize);
+        let raw_mut = ptr::with_exposed_provenance_mut::<u64>(high_addr as usize);
+        assert_eq!(
+            <*const u64 as __CallbackWord>::decode(raw_const.encode("cp"))
+                .unwrap()
+                .addr(),
+            high_addr as usize
+        );
+        assert_eq!(
+            <*mut u64 as __CallbackWord>::decode(raw_mut.encode("mp"))
+                .unwrap()
+                .addr(),
+            high_addr as usize
+        );
+
+        #[winelib_macros::wow64_callback]
+        unsafe fn wide_echo(
+            u: usize,
+            i: isize,
+            ro: *const u64,
+            rw: *mut u64,
+        ) -> *mut u64 {
+            unsafe {
+                *rw = (*ro).wrapping_add(u as u64).wrapping_add(i as u64);
+            }
+            rw
+        }
+
+        let input: u64 = 100;
+        let mut output: u64 = 0;
+        let ro_ptr: *const u64 = &input;
+        let rw_ptr: *mut u64 = &mut output;
+        let words = [
+            usize::encode(u_val, "u"),
+            isize::encode(i_val, "i"),
+            ro_ptr.encode("ro"),
+            rw_ptr.encode("rw"),
+        ];
+        let adapter = wide_echo.0;
+        let ret = unsafe { adapter.invoke.unwrap()(adapter.info, Some(&words)) };
+        assert_eq!(ret, Some(rw_ptr.addr() as u64));
+        assert_eq!(output, 100);
     }
 }

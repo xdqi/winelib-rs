@@ -6,7 +6,14 @@
 #![cfg_attr(winelib_allocator_ext, feature(allocator_ext))]
 
 include!(concat!(env!("OUT_DIR"), "/marker.rs"));
-#[cfg(all(test, any(winelib_target = "wow64", winelib_target = "dual")))]
+#[cfg(all(
+    test,
+    any(
+        winelib_target = "wow64",
+        winelib_target = "dual",
+        all(target_os = "macos", winelib_target = "x86_64")
+    )
+))]
 extern crate self as winelib;
 mod abi;
 #[doc(hidden)]
@@ -40,19 +47,27 @@ mod memory;
 #[cfg(any(
     winelib_target = "wow64",
     winelib_target = "dual",
+    all(target_os = "macos", winelib_target = "x86_64"),
     all(doc, not(doctest), feature = "wow64", target_arch = "x86_64"),
     winelib_memory = "low31",
     winelib_memory = "low32"
 ))]
 // The native low stack never switches back for individual calls, and only
 // mixed and the standalone probes need the mmap-backed entry.
-#[cfg_attr(not(winelib_memory = "mixed"), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        winelib_memory = "mixed",
+        all(target_os = "macos", winelib_target = "x86_64", winelib_memory = "native")
+    )),
+    allow(dead_code)
+)]
 #[path = "wow64/stack.rs"]
 mod stack;
 pub mod thread;
 #[cfg(any(
     winelib_target = "wow64",
     winelib_target = "dual",
+    all(target_os = "macos", winelib_target = "x86_64"),
     all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
 ))]
 pub mod wow64;
@@ -78,12 +93,29 @@ pub use winelib_macros::for_win64 as for_abi;
 #[cfg(any(
     winelib_target = "wow64",
     winelib_target = "dual",
-    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+    all(
+        doc,
+        not(doctest),
+        feature = "wow64",
+        target_arch = "x86_64",
+        not(all(target_os = "macos", winelib_target = "x86_64"))
+    )
 ))]
 pub use winelib_macros::wow64_callback;
-pub use winelib_macros::{abi, implement, native_callback, w};
-#[cfg(not(any(winelib_target = "wow64", winelib_target = "dual")))]
-pub use winelib_macros::{native_callback as callback, native_main as main};
+pub use winelib_macros::{abi, implement, w};
+#[cfg(any(winelib_target = "wow64", winelib_target = "dual"))]
+pub use winelib_macros::native_callback;
+#[cfg(all(target_os = "macos", winelib_target = "x86_64"))]
+pub use winelib_macros::{
+    pe64_main as main, wow64_callback, wow64_callback as callback,
+    wow64_callback as native_callback,
+};
+#[cfg(not(any(
+    winelib_target = "wow64",
+    winelib_target = "dual",
+    all(target_os = "macos", winelib_target = "x86_64")
+)))]
+pub use winelib_macros::{native_callback, native_callback as callback, native_main as main};
 #[cfg(winelib_target = "wow64")]
 pub use winelib_macros::{wow64_callback as callback, wow64_main as main};
 #[cfg(any(

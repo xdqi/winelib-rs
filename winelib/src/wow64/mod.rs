@@ -51,6 +51,11 @@
 //! the whole range. Never construct a slice to validate an unknown address or
 //! truncate a pointer first. Neither check proves a mapping or lifetime.
 mod callback;
+#[cfg(any(
+    winelib_target = "wow64",
+    winelib_target = "dual",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 mod guest {
     fn guest_range() -> (usize, usize) {
         super::INSTANCE
@@ -65,8 +70,18 @@ use crate::{error as winelib_error, stack, thread, Error, MainResult, NtStatus, 
 use stack::STATUS_UNSUCCESSFUL;
 use std::{ffi::c_void, sync::OnceLock};
 
+#[cfg(any(
+    winelib_target = "wow64",
+    winelib_target = "dual",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 pub use crate::memory::wow64::*;
 pub use callback::*;
+#[cfg(any(
+    winelib_target = "wow64",
+    winelib_target = "dual",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 pub use guest::{ConstPtr32, Ptr32};
 #[doc(hidden)]
 pub use reply::Wow64Reply as Reply;
@@ -86,9 +101,19 @@ impl Handle {
     }
 }
 /// Four-byte storage for a [`Handle`] in a PE32 record. Does not own the resource.
+#[cfg(any(
+    winelib_target = "wow64",
+    winelib_target = "dual",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct Handle32(pub u32);
+#[cfg(any(
+    winelib_target = "wow64",
+    winelib_target = "dual",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 impl Handle32 {
     /// Raw token bits, not a dereferenceable data address.
     pub const fn addr(self) -> u32 {
@@ -100,6 +125,11 @@ impl Handle32 {
     }
 }
 
+#[cfg(any(
+    winelib_target = "wow64",
+    winelib_target = "dual",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 impl<T> Ptr32<T> {
     /// Construct a writable slot from checked PE32 data bits, not a handle.
     ///
@@ -114,6 +144,11 @@ impl<T> Ptr32<T> {
         )
     }
 }
+#[cfg(any(
+    winelib_target = "wow64",
+    winelib_target = "dual",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 impl<T> ConstPtr32<T> {
     /// Construct a read-only slot from checked PE32 data bits, not a handle.
     ///
@@ -133,16 +168,22 @@ impl<T> ConstPtr32<T> {
 // job number only, never another set of dispatchers or an application entry.
 struct Instance {
     tag: u32,
-    control: u32,
-    dispatchers: std::vec::Vec<u32>,
+    control: u64,
+    dispatchers: std::vec::Vec<u64>,
     lowest: usize,
     highest: usize,
 }
 static INSTANCE: OnceLock<Instance> = OnceLock::new();
 const INVALID: i32 = 0xc000000d_u32 as i32;
 const VERSION: u32 = 3;
+const VERSION_PE64: u32 = 4;
 const CREATE: u32 = 0x574c_0003;
 
+#[cfg(any(
+    winelib_target = "wow64",
+    winelib_target = "dual",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 #[repr(C)]
 struct Startup {
     version: u32,
@@ -154,7 +195,25 @@ struct Startup {
     callbacks: u32,
     laa: u32,
 }
+#[cfg(any(
+    winelib_target = "wow64",
+    winelib_target = "dual",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 const _: () = assert!(size_of::<Startup>() == 32);
+
+#[repr(C)]
+struct Startup64 {
+    version: u32,
+    tag: u32,
+    count: u32,
+    windows_tid: u32,
+    exit_code: i32,
+    reserved: u32,
+    control: u64,
+    callbacks: u64,
+}
+const _: () = assert!(size_of::<Startup64>() == 40);
 
 // Unix ntdll always uses the native layout, including the emulation query.
 #[repr(C)]
@@ -219,6 +278,11 @@ fn check_tid(tid: u32) -> bool {
     let teb = unsafe { (nt.current_teb)() };
     tid != 0 && !teb.is_null() && unsafe { teb.add(0x48).cast::<usize>().read() } == tid as usize
 }
+#[cfg(any(
+    winelib_target = "wow64",
+    winelib_target = "dual",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 fn limits(laa: u32) -> Option<(usize, usize)> {
     let nt = ntdll()?;
     let mut info = BasicInfo::default();
@@ -243,8 +307,30 @@ fn limits(laa: u32) -> Option<(usize, usize)> {
     Some((info.lowest, info.highest))
 }
 
+fn limits_pe64() -> Option<(usize, usize)> {
+    let nt = ntdll()?;
+    let mut info = BasicInfo::default();
+    let status = unsafe {
+        (nt.query_system_info)(
+            0,
+            &mut info,
+            size_of::<BasicInfo>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 || info.lowest == 0 || info.highest < info.lowest {
+        return None;
+    }
+    Some((info.lowest, info.highest))
+}
+
 /// # Safety
 /// Called only by Wine with a live startup packet from the matching PE32 bridge.
+#[cfg(any(
+    winelib_target = "wow64",
+    winelib_target = "dual",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 #[doc(hidden)]
 pub unsafe fn start<T: MainResult>(
     data: *mut c_void,
@@ -255,6 +341,11 @@ pub unsafe fn start<T: MainResult>(
     unsafe { start_closure(data, tag, count, main) }
 }
 
+#[cfg(any(
+    winelib_target = "wow64",
+    winelib_target = "dual",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 pub(crate) unsafe fn start_closure<T: MainResult>(
     data: *mut c_void,
     tag: u32,
@@ -285,7 +376,7 @@ pub(crate) unsafe fn start_closure<T: MainResult>(
     }
     let table = args.add(1).cast::<u32>();
     let dispatchers: std::vec::Vec<_> = (0..count as usize)
-        .map(|i| table.add(i).read_unaligned())
+        .map(|i| u64::from(table.add(i).read_unaligned()))
         .collect();
     if dispatchers
         .iter()
@@ -297,6 +388,80 @@ pub(crate) unsafe fn start_closure<T: MainResult>(
     }
     if let Err(error) = crate::low::init(lowest, highest) {
         eprintln!("winelib: WoW64 allocation initialization: {error}");
+        return STATUS_UNSUCCESSFUL;
+    }
+    if INSTANCE
+        .set(Instance {
+            dispatchers,
+            tag,
+            control: h.control.into(),
+            lowest,
+            highest,
+        })
+        .is_err()
+    {
+        return INVALID;
+    }
+    let Some(code) = thread::application(main) else {
+        return STATUS_UNSUCCESSFUL;
+    };
+    (&raw mut (*args).exit_code).write_unaligned(code);
+    0
+}
+
+/// # Safety
+/// Called only by Wine with a live startup packet from the matching PE64 bridge.
+#[doc(hidden)]
+pub unsafe fn start_pe64<T: MainResult>(
+    data: *mut c_void,
+    tag: u32,
+    count: u32,
+    main: fn() -> T,
+) -> i32 {
+    let args = data.cast::<Startup64>();
+    if args.is_null() || data.cast::<u32>().read_unaligned() != VERSION_PE64 {
+        return INVALID;
+    }
+    let h = args.read_unaligned();
+    if h.tag != tag
+        || h.count != count
+        || count == 0
+        || h.control == 0
+        || !check_tid(h.windows_tid)
+        || !thread::begin(h.windows_tid)
+    {
+        return INVALID;
+    }
+    let Some((lowest, highest)) = limits_pe64() else {
+        return INVALID;
+    };
+    #[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
+    let limit = {
+        let limit = if cfg!(winelib_memory = "low31") {
+            i32::MAX as usize
+        } else {
+            u32::MAX as usize
+        };
+        if !crate::image::verify(limit) {
+            return INVALID;
+        }
+        limit
+    };
+    let table = args.add(1).cast::<u64>();
+    let dispatchers: std::vec::Vec<_> = (0..count as usize)
+        .map(|i| table.add(i).read_unaligned())
+        .collect();
+    if dispatchers
+        .iter()
+        .any(|&p| !usize::try_from(p).is_ok_and(|a| (lowest..=highest).contains(&a)))
+        || !usize::try_from(h.control).is_ok_and(|a| (lowest..=highest).contains(&a))
+        || !callback::init_pe64(h.callbacks, lowest, highest)
+    {
+        return INVALID;
+    }
+    #[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
+    if let Err(error) = crate::low::init(0x10000, limit) {
+        eprintln!("winelib: PE64 allocation initialization: {error}");
         return STATUS_UNSUCCESSFUL;
     }
     if INSTANCE
@@ -329,10 +494,15 @@ pub unsafe extern "C" fn callback(data: *mut c_void) -> i32 {
 }
 
 /// # Safety
-/// Only the dedicated v3 PE32 worker slot may supply this packet.
+/// Only the dedicated bridge worker slot may supply this packet.
 #[doc(hidden)]
 pub unsafe extern "C" fn worker(data: *mut c_void) -> i32 {
-    if data.is_null() || data.cast::<u32>().read_unaligned() != VERSION {
+    let expected = if cfg!(all(target_os = "macos", winelib_target = "x86_64")) {
+        VERSION_PE64
+    } else {
+        VERSION
+    };
+    if data.is_null() || data.cast::<u32>().read_unaligned() != expected {
         return INVALID;
     }
     let [_, tag, tid, id] = data.cast::<[u32; 4]>().read_unaligned();
@@ -367,14 +537,14 @@ pub unsafe fn exchange(slot: usize, tag: u32, words: &mut [u64]) -> Result<Reply
         .ok_or(Error::ProtocolMismatch)?;
     send(*dispatch, tag, words)
 }
-unsafe fn send(dispatch: u32, tag: u32, words: &mut [u64]) -> Result<Reply> {
+unsafe fn send(dispatch: u64, tag: u32, words: &mut [u64]) -> Result<Reply> {
     if !thread::active_wow64() {
         return Err(Error::WrongThread(NtStatus(INVALID)));
     }
     if words.len() < 2 {
         return Err(Error::ProtocolMismatch);
     }
-    words[0] = dispatch.into();
+    words[0] = dispatch;
     words[1] = (u64::from(tag) << 32) | u64::from(thread::current());
     let reply: Reply = transport::invoke(words).map_err(|s| Error::Transport(NtStatus(s)))?;
     reply.checked(tag, false)
