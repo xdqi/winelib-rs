@@ -1,5 +1,41 @@
 //! Use the public CLI and a Rust-only consumer, not the standalone C probe.
-use std::{env, fs, path::Path, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+// Builds need no Wine tools; locate a runtime Wine for the isolated runner.
+fn runtime_wine() -> PathBuf {
+    if let Some(root) = env::var_os("WINELIB_WINE_ROOT") {
+        return PathBuf::from(root);
+    }
+    let loader = env::split_paths(&env::var_os("PATH").unwrap())
+        .flat_map(|dir| [dir.join("wine64"), dir.join("wine")])
+        .chain([
+            Path::new("/opt/wine-devel/bin/wine").to_path_buf(),
+            Path::new("/opt/wine-staging/bin/wine").to_path_buf(),
+            Path::new("/opt/wine-stable/bin/wine").to_path_buf(),
+        ])
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| Path::new("/usr/lib/wine/wine64").to_path_buf())
+        .canonicalize()
+        .unwrap();
+    // WineHQ: <root>/bin/wine or <root>/lib(w64)/wine/<arch>-unix/wine.
+    // Debian: /usr/bin/wine64 (wrapper) or /usr/lib/wine/wine64 -> /usr.
+    let mut dir = loader.parent();
+    while let Some(current) = dir {
+        if current.join("bin").is_dir()
+            || current.join("lib/wine").is_dir()
+            || current.join("lib64/wine").is_dir()
+            || current == Path::new("/usr")
+        {
+            return current.to_path_buf();
+        }
+        dir = current.parent();
+    }
+    loader
+}
 
 #[test]
 #[ignore = "requires new WoW64, MinGW, Windows i686 Rust std and the isolated runner"]
@@ -202,21 +238,7 @@ fn main() -> i32 {
         .status()
         .unwrap()
         .success());
-    let wine_root = env::var_os("WINELIB_WINE_ROOT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            env::split_paths(&env::var_os("PATH").unwrap())
-                .map(|p| p.join("winebuild"))
-                .find(|p| p.is_file())
-                .unwrap()
-                .canonicalize()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .to_owned()
-        });
+    let wine_root = runtime_wine();
     // Each case has a private read-only marker and a fresh prefix. Do not
     // share a mutable switch between concurrently running processes.
     let run = |case: &str, exe: &str, trace: bool| {

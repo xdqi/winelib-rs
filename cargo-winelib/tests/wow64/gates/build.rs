@@ -3,7 +3,7 @@ use winelib_bindgen::{builder, wow64_app};
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=contract.rs");
-    println!("cargo::rustc-link-arg=-Wl,--wrap=KeUserModeCallback");
+    println!("cargo::rustc-link-arg=-Wl,--wrap=dlsym");
     wow64_app()
         .bindings(
             "win",

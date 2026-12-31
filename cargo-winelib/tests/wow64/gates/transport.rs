@@ -1,6 +1,10 @@
 //! Interpose at the link boundary of this fixture only. The PE dispatcher,
 //! live TID checks, pinning, reply decoder and generated owners are unchanged.
-use std::{cell::Cell, ffi::c_void};
+use std::{
+    cell::Cell,
+    ffi::{c_char, c_void, CStr},
+    sync::atomic::{AtomicPtr, Ordering},
+};
 use winelib::{wow64, Error, Execution};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -14,6 +18,7 @@ thread_local! {
     static FAULT: Cell<Fault> = const { Cell::new(Fault::None) };
     static LAST: Cell<(usize, u32, u64)> = const { Cell::new((0, 0, 0)) };
 }
+static REAL_CALLBACK: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 pub fn arm(fault: Fault) {
     FAULT.set(fault);
@@ -23,23 +28,31 @@ pub fn last() -> (usize, u32, u64) {
     LAST.get()
 }
 
+type CallbackFn = unsafe extern "C" fn(u32, *const c_void, u32, *mut *const c_void, *mut u32) -> i32;
+
 #[no_mangle]
-unsafe extern "C" fn __wrap_KeUserModeCallback(
+unsafe extern "C" fn __wrap_dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
+    unsafe extern "C" {
+        fn __real_dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+    let addr = __real_dlsym(handle, symbol);
+    if !addr.is_null() && !symbol.is_null() && CStr::from_ptr(symbol) == c"KeUserModeCallback" {
+        REAL_CALLBACK.store(addr, Ordering::Release);
+        return intercept_ke_user_mode_callback as *const () as *mut c_void;
+    }
+    addr
+}
+
+unsafe extern "C" fn intercept_ke_user_mode_callback(
     index: u32,
     args: *const c_void,
     len: u32,
     reply: *mut *const c_void,
     reply_len: *mut u32,
 ) -> i32 {
-    unsafe extern "C" {
-        fn __real_KeUserModeCallback(
-            index: u32,
-            args: *const c_void,
-            len: u32,
-            reply: *mut *const c_void,
-            reply_len: *mut u32,
-        ) -> i32;
-    }
+    let real = REAL_CALLBACK.load(Ordering::Acquire);
+    assert!(!real.is_null(), "missing real KeUserModeCallback");
+    let real: CallbackFn = std::mem::transmute(real);
     let fault = FAULT.replace(Fault::None);
     let mut copy;
     let mut input = args;
@@ -51,7 +64,7 @@ unsafe extern "C" fn __wrap_KeUserModeCallback(
             input = (&raw const copy).cast();
         }
     }
-    let status = __real_KeUserModeCallback(index, input, len, reply, reply_len);
+    let status = real(index, input, len, reply, reply_len);
     if status == 0 {
         match fault {
             Fault::Lost => return 0xc0000001u32 as i32,

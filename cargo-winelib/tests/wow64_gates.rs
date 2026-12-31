@@ -12,6 +12,38 @@ impl Drop for Temp {
     }
 }
 
+// Builds need no Wine tools; locate a runtime Wine for the isolated runner.
+fn runtime_wine() -> PathBuf {
+    if let Some(root) = env::var_os("WINELIB_WINE_ROOT") {
+        return PathBuf::from(root);
+    }
+    let loader = env::split_paths(&env::var_os("PATH").unwrap())
+        .flat_map(|dir| [dir.join("wine64"), dir.join("wine")])
+        .chain([
+            Path::new("/opt/wine-devel/bin/wine").to_path_buf(),
+            Path::new("/opt/wine-staging/bin/wine").to_path_buf(),
+            Path::new("/opt/wine-stable/bin/wine").to_path_buf(),
+        ])
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| Path::new("/usr/lib/wine/wine64").to_path_buf())
+        .canonicalize()
+        .unwrap();
+    // WineHQ: <root>/bin/wine or <root>/lib(w64)/wine/<arch>-unix/wine.
+    // Debian: /usr/bin/wine64 (wrapper) or /usr/lib/wine/wine64 -> /usr.
+    let mut dir = loader.parent();
+    while let Some(current) = dir {
+        if current.join("bin").is_dir()
+            || current.join("lib/wine").is_dir()
+            || current.join("lib64/wine").is_dir()
+            || current == Path::new("/usr")
+        {
+            return current.to_path_buf();
+        }
+        dir = current.parent();
+    }
+    loader
+}
+
 #[test]
 #[ignore = "requires MinGW, Wine WoW64 and the isolated runner"]
 fn release_ownership_and_callback_boundaries() {
@@ -54,17 +86,7 @@ winelib-bindgen = {{ path = {:?} }}
         .status()
         .unwrap()
         .success());
-    let wine = env::var_os("WINELIB_WINE_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let tool = env::split_paths(&env::var_os("PATH").unwrap())
-                .map(|d| d.join("winebuild"))
-                .find(|p| p.is_file())
-                .unwrap()
-                .canonicalize()
-                .unwrap();
-            tool.parent().unwrap().parent().unwrap().to_owned()
-        });
+    let wine = runtime_wine();
     let mixed = env::var_os("WINELIB_TEST_MIXED_SOURCE");
     let mut cases = Vec::new();
     for laa in [false, true] {

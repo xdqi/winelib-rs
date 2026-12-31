@@ -1,14 +1,14 @@
 use std::{fs, path::Path, process::Command};
 
-// Run with `cargo test -p cargo-winelib --test imports -- --ignored` on a Wine host.
+// Run with `cargo test -p cargo-winelib --test imports -- --ignored` on a host with a runtime Wine installation.
 #[test]
-#[ignore = "requires winegcc, Wine Unix import libraries and the isolated runner"]
+#[ignore = "requires a runtime Wine loader and the isolated runner"]
 fn unix_and_winsock_share_a_process() {
     check("x86_64", 64);
 }
 
 #[test]
-#[ignore = "requires i686 Rust std, multilib and 32-bit Unix Wine"]
+#[ignore = "requires i686 Rust std, multilib and a 32-bit runtime Wine loader"]
 fn i386_unix_and_winsock_share_a_process() {
     check("i386", 32);
 }

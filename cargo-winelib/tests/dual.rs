@@ -18,17 +18,34 @@ impl Drop for Temp {
 type Job = (&'static str, Box<dyn FnOnce() + Send>);
 
 fn wine_root() -> PathBuf {
-    env::var_os("WINELIB_WINE_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let tool = env::split_paths(&env::var_os("PATH").unwrap())
-                .map(|d| d.join("winebuild"))
-                .find(|p| p.is_file())
-                .unwrap()
-                .canonicalize()
-                .unwrap();
-            tool.parent().unwrap().parent().unwrap().to_owned()
-        })
+    if let Some(root) = env::var_os("WINELIB_WINE_ROOT") {
+        return PathBuf::from(root);
+    }
+    let loader = env::split_paths(&env::var_os("PATH").unwrap())
+        .flat_map(|dir| [dir.join("wine64"), dir.join("wine")])
+        .chain([
+            Path::new("/opt/wine-devel/bin/wine").to_path_buf(),
+            Path::new("/opt/wine-staging/bin/wine").to_path_buf(),
+            Path::new("/opt/wine-stable/bin/wine").to_path_buf(),
+        ])
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| Path::new("/usr/lib/wine/wine64").to_path_buf())
+        .canonicalize()
+        .unwrap();
+    // WineHQ: <root>/bin/wine or <root>/lib(w64)/wine/<arch>-unix/wine.
+    // Debian: /usr/bin/wine64 (wrapper) or /usr/lib/wine/wine64 -> /usr.
+    let mut dir = loader.parent();
+    while let Some(current) = dir {
+        if current.join("bin").is_dir()
+            || current.join("lib/wine").is_dir()
+            || current.join("lib64/wine").is_dir()
+            || current == Path::new("/usr")
+        {
+            return current.to_path_buf();
+        }
+        dir = current.parent();
+    }
+    loader
 }
 
 fn checked(cmd: &mut Command) -> String {

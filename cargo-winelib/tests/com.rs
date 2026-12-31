@@ -2,7 +2,7 @@
 use std::{fs, io::Read, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 #[test]
-#[ignore = "requires Wine, winegcc and the isolated runner"]
+#[ignore = "requires runtime Wine and the isolated runner"]
 fn native_x64() {
     run("x86_64", "native", &[]);
 }

@@ -61,6 +61,10 @@ fn cargo_defaults_cli_overrides_and_rejections_from_outside_the_project() {
     fs::write(project.join("src/lib.rs"), "").unwrap();
     let config = dir.join("workspace/.cargo/config.toml");
     let cli = |args: &[&str], vars: &[(&str, &str)], expected: &str| {
+        // `build` no longer needs Wine, so it would run cargo/rustc and fail
+        // on the fixture's missing `i686` std instead of stopping quickly.
+        // `run` discovers a runtime only after printing the selection, and
+        // WINELIB_WINE_ROOT points at a missing prefix: discovery fails there.
         let output = Command::new(env!("CARGO_BIN_EXE_cargo-winelib"))
             .current_dir(&dir)
             .env_remove("WINELIB_TARGET")
@@ -70,7 +74,7 @@ fn cargo_defaults_cli_overrides_and_rejections_from_outside_the_project() {
             .envs(vars.iter().copied())
             .args([
                 "winelib",
-                "build",
+                "run",
                 "--manifest-path",
                 "workspace/app/Cargo.toml",
             ])
