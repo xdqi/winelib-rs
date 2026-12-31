@@ -22,6 +22,7 @@ pub(super) fn package(
     }
     // host.c locates the runtime Wine's ntdll.so itself; nothing is linked
     // against a build-time Wine.
+    #[cfg(not(target_os = "macos"))]
     let link = |out: &Path, offset: usize| -> Result<()> {
         let mut cmd = Command::new("cc");
         cmd.current_dir(stage)
@@ -49,6 +50,64 @@ pub(super) fn package(
             cmd.args(["host.c", "guest.S"])
                 .arg(archive)
                 .args(["-ldl", "-lpthread", "-lm", "-lrt", "-lutil", "-o"])
+                .arg(out),
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let link = |out: &Path, offset: usize| -> Result<()> {
+        let mut cmd = Command::new("cc");
+        cmd.current_dir(stage)
+            .args([
+                "-arch",
+                "x86_64",
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wl,-no_pie",
+                "-Wl,-pagezero_size,0x1000",
+                "-Wl,-data_const",
+            ])
+            .arg(format!("-DTICKET_OFFSET={offset}u"));
+        match selection.base() {
+            None => {
+                cmd.args([
+                    "-Wl,-segaddr,__TEXT,0x200000000",
+                    "-Wl,-segaddr,WINE_RESERVE,0x1000",
+                    "-Wl,-segaddr,WINE_TOP_DOWN,0x7ff000000000",
+                ]);
+            }
+            Some(0x3100_0000) => {
+                cmd.args([
+                    "-DCONSTRAINED",
+                    "-DWINELIB_LOW31",
+                    "-Wl,-segaddr,__TEXT,0x31000000",
+                    "-Wl,-segaddr,WINE_RES_LO,0x1000",
+                    "-Wl,-segaddr,WINE_RES_HI,0x38000000",
+                    "-Wl,-segaddr,WINE_TOP_DOWN,0x7ff000000000",
+                    "verify.c",
+                ]);
+            }
+            Some(0xb100_0000) => {
+                cmd.args([
+                    "-DCONSTRAINED",
+                    "-DWINELIB_LOW32",
+                    "-Wl,-segaddr,__TEXT,0xb1000000",
+                    "-Wl,-segaddr,WINE_RES_LO,0x1000",
+                    "-Wl,-segaddr,WINE_RES_HI,0xb8000000",
+                    "-Wl,-segaddr,WINE_TOP_DOWN,0x7ff000000000",
+                    "verify.c",
+                ]);
+            }
+            Some(other) => {
+                return Err(format!("unsupported constrained base address {other:#x}").into());
+            }
+        }
+        check(
+            cmd.args(["host.c", "guest.S"])
+                .arg(archive)
+                .args(["-lpthread", "-lm", "-o"])
                 .arg(out),
         )
     };

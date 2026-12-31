@@ -1,3 +1,338 @@
+#ifdef __APPLE__
+/* Constrained Mach-O x86-64 startup verification for single-executable images. */
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#include <CommonCrypto/CommonDigest.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach/vm_region.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+struct artifact {
+    const char *name;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH]
+#if defined(__has_attribute)
+#if __has_attribute(nonstring)
+        __attribute__((nonstring))
+#endif
+#endif
+        ;
+    char *path;
+    dev_t dev;
+    ino_t ino;
+};
+#include "launch.h"
+
+#ifndef SINGLE_ELF
+#error "macOS constrained mode requires SINGLE_ELF"
+#endif
+
+#if defined(WINELIB_LOW31)
+#define WINELIB_WINDOW_END 0x38000000ULL
+#elif defined(WINELIB_LOW32)
+#define WINELIB_WINDOW_END 0xb8000000ULL
+#else
+#error "macOS constrained mode requires WINELIB_LOW31 or WINELIB_LOW32"
+#endif
+
+static int ready;
+#ifdef DUAL
+static int wine_started;
+#endif
+
+static char *self_realpath(void)
+{
+    uint32_t sz = PATH_MAX;
+    char *raw = malloc(sz);
+    if (!raw) return NULL;
+    if (_NSGetExecutablePath(raw, &sz) != 0) {
+        if (!sz) {
+            free(raw);
+            return NULL;
+        }
+        char *grown = realloc(raw, sz);
+        if (!grown) {
+            free(raw);
+            return NULL;
+        }
+        raw = grown;
+        if (_NSGetExecutablePath(raw, &sz) != 0) {
+            free(raw);
+            return NULL;
+        }
+    }
+    char *resolved = realpath(raw, NULL);
+    free(raw);
+    return resolved;
+}
+
+static int sha256_bytes(const void *data, size_t len, unsigned char out[CC_SHA256_DIGEST_LENGTH])
+{
+    CC_SHA256_CTX ctx;
+    if (!CC_SHA256_Init(&ctx)) return 0;
+    const unsigned char *p = data;
+    while (len) {
+        CC_LONG chunk = len > (size_t)UINT32_MAX ? (CC_LONG)UINT32_MAX : (CC_LONG)len;
+        if (!CC_SHA256_Update(&ctx, p, chunk)) return 0;
+        p += chunk;
+        len -= (size_t)chunk;
+    }
+    return CC_SHA256_Final(out, &ctx) != 0;
+}
+
+/* Pin the executable and all staged DLLs on startup, and re-verify file
+ * identity and contents on every subsequent verification check. */
+static int check_files(const char *dir)
+{
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+        struct artifact *f = &files[i];
+        if (dir && f->name && asprintf(&f->path, "%s/%s", dir, f->name) < 0) return 0;
+        if (!f->path) return 0;
+        int fd = open(f->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) return 0;
+        struct stat st;
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+            (uintmax_t)st.st_size > (uintmax_t)SIZE_MAX) {
+            close(fd);
+            return 0;
+        }
+        size_t map_len = (size_t)st.st_size;
+        void *data = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (data == MAP_FAILED) return 0;
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        int ok = sha256_bytes(data, map_len, digest);
+        munmap(data, map_len);
+        if (dir && !i) {
+            char *self_path = self_realpath();
+            struct stat self;
+            int same = self_path && !stat(self_path, &self) &&
+                       st.st_dev == self.st_dev && st.st_ino == self.st_ino;
+            free(self_path);
+            if (!same || !ok) return 0;
+            memcpy(f->digest, digest, sizeof(digest));
+        }
+        if (!ok || memcmp(digest, f->digest, sizeof(digest)) ||
+            (!dir && (st.st_dev != f->dev || st.st_ino != f->ino)))
+            return 0;
+        if (dir) {
+            f->dev = st.st_dev;
+            f->ino = st.st_ino;
+        }
+    }
+    return 1;
+}
+
+static int segname_eq(const struct segment_command_64 *seg, const char *name)
+{
+    size_t n = strlen(name);
+    if (n > sizeof(seg->segname)) return 0;
+    if (memcmp(seg->segname, name, n) != 0) return 0;
+    return n == sizeof(seg->segname) || seg->segname[n] == '\0';
+}
+
+/* Classify link-time zero-fill reservation segments, tracking each unique slot
+ * so missing, duplicated, or non-empty reservation segments are rejected. */
+static int match_reserved_segment(const struct segment_command_64 *seg,
+                                  int *saw_pz, int *saw_lo, int *saw_hi, int *saw_td)
+{
+    if (segname_eq(seg, "__PAGEZERO")) {
+        if (*saw_pz || seg->vmaddr != 0 || seg->vmsize != 0x1000ULL ||
+            seg->filesize != 0 || seg->initprot != 0)
+            return -1;
+        *saw_pz = 1;
+        return 1;
+    }
+#if defined(WINELIB_LOW31)
+    if (segname_eq(seg, "WINE_RES_LO")) {
+        if (*saw_lo || seg->vmaddr != 0x1000ULL || seg->vmsize != 0x30fff000ULL || seg->filesize != 0)
+            return -1;
+        *saw_lo = 1;
+        return 1;
+    }
+    if (segname_eq(seg, "WINE_RES_HI")) {
+        if (*saw_hi || seg->vmaddr != 0x38000000ULL || seg->vmsize != 0x1c8000000ULL || seg->filesize != 0)
+            return -1;
+        *saw_hi = 1;
+        return 1;
+    }
+#elif defined(WINELIB_LOW32)
+    if (segname_eq(seg, "WINE_RES_LO")) {
+        if (*saw_lo || seg->vmaddr != 0x1000ULL || seg->vmsize != 0xb0fff000ULL || seg->filesize != 0)
+            return -1;
+        *saw_lo = 1;
+        return 1;
+    }
+    if (segname_eq(seg, "WINE_RES_HI")) {
+        if (*saw_hi || seg->vmaddr != 0xb8000000ULL || seg->vmsize != 0x148000000ULL || seg->filesize != 0)
+            return -1;
+        *saw_hi = 1;
+        return 1;
+    }
+#endif
+    if (segname_eq(seg, "WINE_TOP_DOWN")) {
+        if (*saw_td || seg->vmaddr != 0x7ff000000000ULL || seg->vmsize != 0x1ff0000ULL || seg->filesize != 0)
+            return -1;
+        *saw_td = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int mapped_macho(const struct segment_command_64 *seg)
+{
+    vm_prot_t expect = (seg->flags & SG_READ_ONLY)
+        ? VM_PROT_READ
+        : (vm_prot_t)(seg->initprot & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE));
+    if ((expect & (VM_PROT_WRITE | VM_PROT_EXECUTE)) == (VM_PROT_WRITE | VM_PROT_EXECUTE))
+        return 0;
+    uint64_t end;
+    if (__builtin_add_overflow(seg->vmaddr, seg->vmsize, &end)) return 0;
+    uint64_t cursor = seg->vmaddr;
+    while (cursor < end) {
+        mach_vm_address_t r_addr = (mach_vm_address_t)cursor;
+        mach_vm_size_t r_size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = mach_vm_region(mach_task_self(), &r_addr, &r_size,
+                                          VM_REGION_BASIC_INFO_64,
+                                          (vm_region_info_t)&info, &count, &obj);
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        if (kr != KERN_SUCCESS || !r_size) return 0;
+        uint64_t r_end;
+        if (__builtin_add_overflow((uint64_t)r_addr, (uint64_t)r_size, &r_end)) return 0;
+        if ((uint64_t)r_addr > cursor || r_end <= cursor) return 0;
+        if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) != expect)
+            return 0;
+        cursor = r_end < end ? r_end : end;
+    }
+    return 1;
+}
+
+static int check_image(const void *anchor, uintptr_t limit)
+{
+    const struct mach_header_64 *hdr =
+        (const struct mach_header_64 *)_dyld_get_image_header(0);
+    if (!hdr || hdr->magic != MH_MAGIC_64 || hdr->cputype != CPU_TYPE_X86_64 ||
+        hdr->filetype != MH_EXECUTE || (hdr->flags & MH_PIE) ||
+        _dyld_get_image_vmaddr_slide(0) != 0 || (uintptr_t)hdr != IMAGE_BASE)
+        return 0;
+    if (anchor) {
+        Dl_info info;
+        if (!dladdr(anchor, &info) || info.dli_fbase != (const void *)hdr) return 0;
+    }
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || (page & (page - 1))) return 0;
+    if (limit > IMAGE_LIMIT) limit = IMAGE_LIMIT;
+
+    const uint8_t *cmds = (const uint8_t *)(hdr + 1);
+    const uint8_t *endcmds = cmds + hdr->sizeofcmds;
+    if ((uintptr_t)endcmds < (uintptr_t)cmds) return 0;
+    const uint8_t *p = cmds;
+    int loaded = 0;
+    int saw_pz = 0, saw_lo = 0, saw_hi = 0, saw_td = 0;
+    int anchor_ok = anchor == NULL;
+    uintptr_t a = (uintptr_t)anchor;
+
+    for (uint32_t i = 0; i < hdr->ncmds; ++i) {
+        if ((size_t)(endcmds - p) < sizeof(struct load_command)) return 0;
+        const struct load_command *lc = (const struct load_command *)p;
+        if (lc->cmdsize < sizeof(*lc) || (lc->cmdsize % 4) != 0 ||
+            (size_t)(endcmds - p) < lc->cmdsize)
+            return 0;
+        if (lc->cmd == LC_SEGMENT_64) {
+            if (lc->cmdsize < sizeof(struct segment_command_64)) return 0;
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            if ((uint64_t)seg->nsects * sizeof(struct section_64) +
+                    sizeof(struct segment_command_64) !=
+                lc->cmdsize)
+                return 0;
+            int res = match_reserved_segment(seg, &saw_pz, &saw_lo, &saw_hi, &saw_td);
+            if (res < 0) return 0;
+            if (!res) {
+                if (!loaded && (!segname_eq(seg, "__TEXT") || seg->vmaddr != IMAGE_BASE))
+                    return 0;
+                uint64_t last_u64;
+                if (seg->vmaddr > (uint64_t)UINTPTR_MAX || seg->vmaddr < IMAGE_BASE ||
+                    seg->vmaddr > limit || !seg->vmsize || seg->filesize > seg->vmsize ||
+                    __builtin_add_overflow(seg->vmaddr, seg->vmsize - 1, &last_u64) ||
+                    last_u64 > (uint64_t)UINTPTR_MAX ||
+                    ((uintptr_t)last_u64 | (uintptr_t)(page - 1)) > limit ||
+                    ((uintptr_t)last_u64 | (uintptr_t)(page - 1)) >= WINELIB_WINDOW_END ||
+                    (seg->initprot & (VM_PROT_WRITE | VM_PROT_EXECUTE)) ==
+                        (VM_PROT_WRITE | VM_PROT_EXECUTE) ||
+                    !mapped_macho(seg))
+                    return 0;
+                if (anchor && a >= (uintptr_t)seg->vmaddr && a <= (uintptr_t)last_u64)
+                    anchor_ok = 1;
+                loaded = 1;
+            }
+        }
+        p += lc->cmdsize;
+    }
+    if (p != endcmds) return 0;
+    return loaded && saw_pz && saw_lo && saw_hi && saw_td && anchor_ok && check_files(NULL);
+}
+
+/* Only the main executable exports this symbol; re-entry from another Mach-O
+ * image cannot reuse this binary's startup approval. */
+__attribute__((used, visibility("default")))
+int winelib_verify_image_v3(const void *anchor, uintptr_t limit)
+{
+#ifdef DUAL
+    return ready && wine_started && anchor && check_image(anchor, limit);
+#else
+    return ready && anchor && check_image(anchor, limit);
+#endif
+}
+
+int winelib_prepare_image(void)
+{
+    free(files[0].path);
+    files[0].path = self_realpath();
+    if (!files[0].path) return 0;
+    char *dir = strdup(files[0].path);
+    if (!dir) return 0;
+    char *slash = strrchr(dir, '/');
+    if (!slash) {
+        free(dir);
+        return 0;
+    }
+    if (slash == dir) slash[1] = 0;
+    else *slash = 0;
+    ready = check_files(dir) && check_image(NULL, IMAGE_LIMIT);
+    free(dir);
+    if (!ready)
+        fprintf(stderr, "winelib: invalid main Mach-O placement or application artifact\n");
+    return ready;
+}
+
+#ifdef DUAL
+int winelib_recheck_image(void)
+{
+    return ready && !wine_started && check_image(NULL, IMAGE_LIMIT);
+}
+
+void winelib_enter_wine(int wow64)
+{
+    (void)wow64;
+    wine_started = 1;
+}
+#endif
+#else
 /* Constrained ELF64 startup. Use glibc for the actual application, including
  * dependencies, TLS, relocations and protections. Never replace a mapping. */
 #define _GNU_SOURCE
@@ -364,5 +699,6 @@ int main(int argc, char **argv)
     fprintf(stderr, "winelib: Wine startup unexpectedly returned\n");
     return 1;
 }
+#endif
 #endif
 #endif

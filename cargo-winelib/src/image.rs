@@ -78,9 +78,222 @@ pub fn check_single(file: &Path, selection: Selection) -> Result<()> {
     validate(file, selection, true)
 }
 
+struct MachSegment {
+    name: String,
+    vmaddr: u64,
+    vmsize: u64,
+    vm_end: u64,
+    filesize: u64,
+    initprot: u32,
+}
+
+fn validate_macho(file: &Path, selection: Selection, single: bool) -> Result<()> {
+    if selection.target == "i386" {
+        return Err("i386 Mach-O images are not supported".into());
+    }
+    let macho = fs::read(file)?;
+    if macho.len() < 32
+        || word(&macho, 0) != 0xfeed_facf
+        || word(&macho, 4) != 0x0100_0007
+        || word(&macho, 12) != if single { 2 } else { 6 }
+    {
+        return Err(format!("expected a matching x86-64 Mach-O image: {}", file.display()).into());
+    }
+    if single && (word(&macho, 24) & 0x0020_0000) != 0 {
+        return Err(format!(
+            "Mach-O executable unexpectedly has MH_PIE set: {}",
+            file.display()
+        )
+        .into());
+    }
+    let ncmds = word(&macho, 16) as usize;
+    let sizeofcmds = u64::from(word(&macho, 20));
+    let cmds = range(&macho, 32, sizeofcmds)?;
+
+    let mut off = 0usize;
+    let mut segs = Vec::new();
+    for _ in 0..ncmds {
+        if cmds.len() - off < 8 {
+            return Err("truncated Mach-O load command".into());
+        }
+        let cmd = word(cmds, off);
+        let cmdsize = word(cmds, off + 4) as usize;
+        if cmdsize < 8 || !cmdsize.is_multiple_of(4) || cmdsize > cmds.len() - off {
+            return Err("malformed Mach-O load command".into());
+        }
+        let lc = &cmds[off..off + cmdsize];
+        off += cmdsize;
+        if cmd == 0x19 {
+            if cmdsize < 72 {
+                return Err("truncated Mach-O LC_SEGMENT_64".into());
+            }
+            let nsects = word(lc, 64) as usize;
+            if nsects
+                .checked_mul(80)
+                .and_then(|bytes| bytes.checked_add(72))
+                != Some(cmdsize)
+            {
+                return Err("malformed Mach-O segment section table".into());
+            }
+            let name_bytes = &lc[8..24];
+            let name_len = name_bytes.iter().position(|&b| b == 0).unwrap_or(16);
+            let name = std::str::from_utf8(&name_bytes[..name_len])
+                .map_err(|_| "non-UTF8 Mach-O segment name")?
+                .to_owned();
+            let vmaddr = wide(lc, 24);
+            let vmsize = wide(lc, 32);
+            let fileoff = wide(lc, 40);
+            let filesize = wide(lc, 48);
+            let initprot = word(lc, 60);
+            let vm_end = vmaddr
+                .checked_add(vmsize)
+                .ok_or("Mach-O segment address overflow")?;
+            if (vmsize == 0 && filesize != 0) || filesize > vmsize {
+                return Err(format!("invalid Mach-O segment {name} sizes").into());
+            }
+            range(&macho, fileoff, filesize)?;
+            if initprot & 6 == 6 {
+                return Err(format!("Mach-O segment {name} is W+X").into());
+            }
+            segs.push(MachSegment {
+                name,
+                vmaddr,
+                vmsize,
+                vm_end,
+                filesize,
+                initprot,
+            });
+        }
+    }
+    if off != cmds.len() {
+        return Err("trailing bytes in Mach-O load commands".into());
+    }
+
+    let is_reserved_name = |name: &str| {
+        matches!(
+            name,
+            "__PAGEZERO" | "WINE_RESERVE" | "WINE_RES_LO" | "WINE_RES_HI" | "WINE_TOP_DOWN"
+        )
+    };
+    let mut reserved = Vec::new();
+    let mut real = Vec::new();
+    for seg in &segs {
+        if is_reserved_name(&seg.name) {
+            if seg.filesize != 0 {
+                return Err(format!("Mach-O reservation segment {} must have filesize 0", seg.name).into());
+            }
+            if seg.name == "__PAGEZERO" && (seg.vmaddr != 0 || seg.initprot != 0) {
+                return Err("invalid Mach-O __PAGEZERO segment".into());
+            }
+            reserved.push(seg);
+        } else {
+            real.push(seg);
+        }
+    }
+
+    selection.check_symbols(file, !single && selection.has_wow64(), true)?;
+
+    let require_seg = |list: &[&MachSegment], name: &str, vmaddr: u64, vmsize: u64| -> Result<()> {
+        let mut matches = list.iter().filter(|s| s.name == name);
+        let seg = matches
+            .next()
+            .ok_or_else(|| format!("missing Mach-O segment {name}"))?;
+        if matches.next().is_some() || seg.vmaddr != vmaddr || seg.vmsize != vmsize {
+            return Err(format!(
+                "Mach-O segment {name} mismatch: expected {vmaddr:#x}+{vmsize:#x}, got {:#x}+{:#x}",
+                seg.vmaddr, seg.vmsize
+            )
+            .into());
+        }
+        Ok(())
+    };
+
+    if let Some(base) = selection.base() {
+        if !single {
+            return Err("constrained Mach-O images require --single-elf".into());
+        }
+        let ceiling = if selection.memory == "low31" {
+            1u64 << 31
+        } else {
+            1u64 << 32
+        };
+        let window_end = base + 0x0700_0000;
+        let text = real
+            .iter()
+            .find(|s| s.name == "__TEXT")
+            .ok_or("missing Mach-O __TEXT segment")?;
+        if text.vmaddr != base || text.vmsize == 0 {
+            return Err(format!(
+                "Mach-O __TEXT at {:#x} does not match requested base {base:#x}",
+                text.vmaddr
+            )
+            .into());
+        }
+        for seg in &real {
+            if seg.vmsize == 0
+                || seg.vmaddr < base
+                || seg.vm_end > ceiling
+                || seg.vm_end > window_end
+            {
+                return Err(format!(
+                    "Mach-O segment {} ({:#x}..{:#x}) outside constrained window {base:#x}..{:#x}",
+                    seg.name,
+                    seg.vmaddr,
+                    seg.vm_end,
+                    ceiling.min(window_end)
+                )
+                .into());
+            }
+        }
+        if reserved.iter().any(|s| s.name == "WINE_RESERVE") {
+            return Err("unexpected WINE_RESERVE in constrained Mach-O image".into());
+        }
+        require_seg(&reserved, "__PAGEZERO", 0, 0x1000)?;
+        require_seg(&reserved, "WINE_RES_LO", 0x1000, base - 0x1000)?;
+        require_seg(&reserved, "WINE_RES_HI", window_end, 0x2_0000_0000 - window_end)?;
+        require_seg(&reserved, "WINE_TOP_DOWN", 0x7ff0_0000_0000, 0x01ff_0000)?;
+    } else if single {
+        let text = real
+            .iter()
+            .find(|s| s.name == "__TEXT")
+            .ok_or("missing Mach-O __TEXT segment")?;
+        if text.vmaddr != 0x2_0000_0000 || text.vmsize == 0 {
+            return Err(format!(
+                "Mach-O __TEXT at {:#x} does not match expected mixed base 0x200000000",
+                text.vmaddr
+            )
+            .into());
+        }
+        for seg in &real {
+            if seg.vmsize == 0 || seg.vmaddr < 0x2_0000_0000 || seg.vm_end > 0x7ff0_0000_0000 {
+                return Err(format!(
+                    "Mach-O segment {} ({:#x}..{:#x}) overlaps Wine reservation ranges",
+                    seg.name, seg.vmaddr, seg.vm_end
+                )
+                .into());
+            }
+        }
+        if reserved
+            .iter()
+            .any(|s| matches!(s.name.as_str(), "WINE_RES_LO" | "WINE_RES_HI"))
+        {
+            return Err("unexpected constrained reservation segment in mixed Mach-O image".into());
+        }
+        require_seg(&reserved, "__PAGEZERO", 0, 0x1000)?;
+        require_seg(&reserved, "WINE_RESERVE", 0x1000, 0x1_ffff_f000)?;
+        require_seg(&reserved, "WINE_TOP_DOWN", 0x7ff0_0000_0000, 0x01ff_0000)?;
+    } else if real.is_empty() || !reserved.is_empty() {
+        return Err(format!("invalid Mach-O dynamic library layout: {}", file.display()).into());
+    }
+    Ok(())
+}
+
 fn validate(file: &Path, selection: Selection, single: bool) -> Result<()> {
     let mut header = [0; 64];
     fs::File::open(file)?.read_exact(&mut header)?;
+    if &header[..4] == &[0xcf, 0xfa, 0xed, 0xfe] {
+        return validate_macho(file, selection, single);
+    }
     let (class, machine) = if selection.target == "i386" {
         (1, 3)
     } else {
@@ -238,6 +451,9 @@ fn write_config(
         config.push_str("    { .name = NULL },\n");
     }
     for file in files {
+        #[cfg(target_os = "macos")]
+        let digest = output(Command::new("shasum").args(["-a", "256"]).arg(app.join(&file)))?;
+        #[cfg(not(target_os = "macos"))]
         let digest = output(Command::new("sha256sum").arg("--zero").arg(app.join(&file)))?;
         let hex = digest.get(..64).ok_or("missing SHA-256 digest")?;
         let (pairs, _) = hex.as_chunks::<2>();
