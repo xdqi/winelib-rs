@@ -44,8 +44,8 @@ fn discover(elf: &[u8]) -> Result<Vec<Descriptor>> {
             .position(|&b| b == 0)
             .ok_or("unterminated section name")?];
         let (slot, flags) = match name {
-            b"winelib_callbacks" => (&mut descriptors, 2),
-            b"winelib_adapters" => (&mut adapters, 3),
+            b"winelib_cb" => (&mut descriptors, 2),
+            b"winelib_ad" => (&mut adapters, 3),
             _ => continue,
         };
         let va = wide(sh, 16);
@@ -75,8 +75,8 @@ fn discover(elf: &[u8]) -> Result<Vec<Descriptor>> {
         }
         *slot = Some(section(elf, sh)?);
     }
-    let data = descriptors.ok_or("missing winelib_callbacks section")?;
-    let routes = adapters.ok_or("missing winelib_adapters section")?;
+    let data = descriptors.ok_or("missing winelib_cb section")?;
+    let routes = adapters.ok_or("missing winelib_ad section")?;
     decode(data, routes)
 }
 
@@ -256,9 +256,9 @@ mod tests {
     // without needing Wine or a PE cross-compiler for the malformed ELF cases.
     #[repr(C)]
     struct Adapter(&'static Descriptor, Descriptor, Option<fn()>);
-    #[unsafe(link_section = "winelib_callbacks")]
+    #[unsafe(link_section = "winelib_cb")]
     static ANCHOR: Descriptor = Descriptor::ANCHOR;
-    #[unsafe(link_section = "winelib_adapters")]
+    #[unsafe(link_section = "winelib_ad")]
     static EMPTY: Adapter = Adapter(&ANCHOR, Descriptor::ANCHOR, None);
 
     #[test]
@@ -274,8 +274,8 @@ mod tests {
                 .find(|&at| strings[word(&elf, at) as usize..].starts_with(name))
                 .unwrap()
         };
-        let info = find(b"winelib_callbacks\0");
-        let routes = find(b"winelib_adapters\0");
+        let info = find(b"winelib_cb\0");
+        let routes = find(b"winelib_ad\0");
         let va = wide(&elf, info + 16);
         let load = loads(&elf)
             .unwrap()

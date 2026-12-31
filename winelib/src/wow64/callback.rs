@@ -252,34 +252,35 @@ impl __CallbackAdapter {
     fn index(&self) -> Option<usize> {
         let offset = ptr::from_ref(self.info)
             .addr()
-            .checked_sub((&raw const __start_winelib_callbacks).addr())?;
+            .checked_sub((&raw const __start_winelib_cb).addr())?;
         offset
             .is_multiple_of(wire::SIZE)
             .then_some(offset / wire::SIZE)
     }
 }
 
-// Both sections must exist even for a program with no callbacks. Keep the
-// linker boundary symbols local to this image in the presence of other DSOs.
+// Both sections must exist even for a program with no callbacks. Keep section
+// names short (<= 16 bytes, valid C identifiers) and linker boundary symbols
+// local to this image in the presence of other DSOs.
 #[used]
-#[unsafe(link_section = "winelib_callbacks")]
+#[unsafe(link_section = "winelib_cb")]
 static ANCHOR: Descriptor = Descriptor::ANCHOR;
 #[used]
-#[unsafe(link_section = "winelib_adapters")]
+#[unsafe(link_section = "winelib_ad")]
 static EMPTY: __CallbackAdapter = __CallbackAdapter {
     info: &ANCHOR,
     expected: Descriptor::ANCHOR,
     invoke: None,
 };
 unsafe extern "C" {
-    static __start_winelib_callbacks: u8;
-    static __stop_winelib_callbacks: u8;
-    static __start_winelib_adapters: u8;
-    static __stop_winelib_adapters: u8;
+    static __start_winelib_cb: u8;
+    static __stop_winelib_cb: u8;
+    static __start_winelib_ad: u8;
+    static __stop_winelib_ad: u8;
 }
 core::arch::global_asm!(
-    ".hidden __start_winelib_callbacks, __stop_winelib_callbacks",
-    ".hidden __start_winelib_adapters, __stop_winelib_adapters",
+    ".hidden __start_winelib_cb, __stop_winelib_cb",
+    ".hidden __start_winelib_ad, __stop_winelib_ad",
 );
 
 struct Entry {
@@ -290,19 +291,19 @@ struct Entry {
 static TABLE: OnceLock<Vec<Entry>> = OnceLock::new();
 
 fn count() -> Option<usize> {
-    let bytes = (&raw const __stop_winelib_callbacks)
+    let bytes = (&raw const __stop_winelib_cb)
         .addr()
-        .checked_sub((&raw const __start_winelib_callbacks).addr())?;
-    let adapters = (&raw const __stop_winelib_adapters)
+        .checked_sub((&raw const __start_winelib_cb).addr())?;
+    let adapters = (&raw const __stop_winelib_ad)
         .addr()
-        .checked_sub((&raw const __start_winelib_adapters).addr())?;
+        .checked_sub((&raw const __start_winelib_ad).addr())?;
     let n = bytes / wire::SIZE;
     (n > 0
         && n <= wire::LIMIT
-        && (&raw const __start_winelib_callbacks)
+        && (&raw const __start_winelib_cb)
             .cast::<Descriptor>()
             .is_aligned()
-        && (&raw const __start_winelib_adapters)
+        && (&raw const __start_winelib_ad)
             .cast::<__CallbackAdapter>()
             .is_aligned()
         && n * wire::SIZE == bytes
@@ -326,7 +327,7 @@ fn validate(manifest: &[u8], n: usize, guest: RangeInclusive<usize>) -> Option<V
     }
     let (rows, _) = rows.as_chunks::<{ wire::SIZE + 4 }>();
     for (i, row) in rows.iter().enumerate() {
-        let info = unsafe { *linked::<Descriptor>(&raw const __start_winelib_callbacks, i) };
+        let info = unsafe { *linked::<Descriptor>(&raw const __start_winelib_cb, i) };
         let address = u32::from_le_bytes(row[wire::SIZE..].try_into().ok()?);
         if !info.valid()
             || info.0 != row[..wire::SIZE]
@@ -351,7 +352,7 @@ fn validate(manifest: &[u8], n: usize, guest: RangeInclusive<usize>) -> Option<V
     // A bijection, not a parallel-order assumption. The duplicate record is
     // part of the adapter so a stale descriptor or misdirected relocation fails.
     for i in 0..n {
-        let a = unsafe { linked::<__CallbackAdapter>(&raw const __start_winelib_adapters, i) };
+        let a = unsafe { linked::<__CallbackAdapter>(&raw const __start_winelib_ad, i) };
         let e = entries.get_mut(a.index()?)?;
         if e.adapter.is_some() || !a.matches(&e.info, e.address) {
             return None;

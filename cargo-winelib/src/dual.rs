@@ -381,7 +381,7 @@ mod tests {
         // Simulate three separate CGUs inside one staticlib archive:
         //   cgu0: entry symbols (main, winelib_dual_select, __wine_unix_call_wow64_funcs)
         //         referencing callback anchor in cgu1 and a user callback in cgu2.
-        //   cgu1: callback anchor in winelib_callbacks / winelib_adapters (SHF_GNU_RETAIN).
+        //   cgu1: callback anchor in winelib_cb / winelib_ad (SHF_GNU_RETAIN).
         //   cgu2: user callback descriptor + adapter in a separate CGU.
         //   cgu3: __winelib_v3_dual_mixed marker in yet another CGU.
         fs::write(
@@ -415,11 +415,11 @@ __wine_unix_call_wow64_funcs:
         fs::write(
             dir.join("cgu1.s"),
             r#"
-.section winelib_callbacks,"aR",@progbits
+.section winelib_cb,"aR",@progbits
 .balign 8
 anchor_info:
     .space 48, 0
-.section winelib_adapters,"awR",@progbits
+.section winelib_ad,"awR",@progbits
 .balign 8
 .globl anchor_empty
 .hidden anchor_empty
@@ -436,7 +436,7 @@ anchor_empty:
 cb_invoke:
     xor %eax, %eax
     ret
-.section winelib_callbacks,"aR",@progbits
+.section winelib_cb,"aR",@progbits
 .balign 8
 cb_info:
     .ascii "WCB\x01"
@@ -445,7 +445,7 @@ cb_info:
     .space 16, 0
     .quad 0x1122334455667788
     .quad 0x8877665544332211
-.section winelib_adapters,"awR",@progbits
+.section winelib_ad,"awR",@progbits
 .balign 8
 .globl cb_token
 .hidden cb_token
