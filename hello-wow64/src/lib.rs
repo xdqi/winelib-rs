@@ -156,8 +156,27 @@ fn exercise(dll: &sample::Sample, barrier: &Barrier) -> winelib::Result<u32> {
     Ok(tid)
 }
 
+fn sample_dll_path() -> Option<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(paths) = std::env::var_os("WINEDLLPATH") {
+        dirs.extend(std::env::split_paths(&paths));
+    }
+    dirs.push(std::path::PathBuf::from("/app"));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    dirs.into_iter()
+        .map(|dir| dir.join("i386-windows/sample_provider.dll"))
+        .find(|path| path.is_file())
+}
+
 fn load_sample() -> winelib::Result<sample::Sample> {
-    unsafe { sample::Sample::load(r"Z:\app\i386-windows\sample_provider.dll") }
+    let path = sample_dll_path().expect("staged sample_provider.dll");
+    let unix = path.to_str().expect("UTF-8 sample_provider.dll path");
+    let win = format!("Z:{}", unix.replace('/', "\\"));
+    unsafe { sample::Sample::load(&win) }
 }
 
 #[winelib::main]
@@ -191,7 +210,7 @@ fn main() -> winelib::Result<()> {
         );
     }
     println!("WoW64 system calls passed");
-    if !std::path::Path::new("/app/i386-windows/sample_provider.dll").is_file() {
+    if sample_dll_path().is_none() {
         return Ok(());
     }
     let dll = Arc::new(load_sample()?);

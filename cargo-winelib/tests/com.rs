@@ -60,7 +60,12 @@ fn run(backend: &str, memory: &str, flags: &[&str]) {
     let expected = format!(
         "COM PASS backend={backend} memory={memory} slot={bytes} apartments=2 nested=32 written=8 destroyed=2 bstr=ok"
     );
-    for single in [false, true] {
+    let formats: &[bool] = if cfg!(target_os = "macos") && memory != "mixed" {
+        &[true]
+    } else {
+        &[false, true]
+    };
+    for &single in formats {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_cargo-winelib"));
         cmd.args([
             "winelib",
@@ -124,6 +129,10 @@ fn check_elf(path: &Path, backend: &str) {
         .unwrap()
         .read_exact(&mut header)
         .unwrap();
-    assert_eq!(&header[..4], b"\x7fELF");
-    assert_eq!(header[4], if backend == "i386" { 1 } else { 2 });
+    if cfg!(target_os = "macos") {
+        assert_eq!(&header[..4], &0xfeed_facfu32.to_le_bytes());
+    } else {
+        assert_eq!(&header[..4], b"\x7fELF");
+        assert_eq!(header[4], if backend == "i386" { 1 } else { 2 });
+    }
 }
