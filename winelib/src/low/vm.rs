@@ -12,8 +12,38 @@ const MEM_RESERVE: u32 = 0x2000;
 const MEM_RELEASE: u32 = 0x8000;
 const MEM_TOP_DOWN: u32 = 0x100000;
 const PAGE_READWRITE: u32 = 4;
+const MEM_EXTENDED_PARAMETER_ADDRESS_REQUIREMENTS: u64 = 1;
 
-type Allocate = unsafe extern "C" fn(isize, *mut *mut u8, usize, *mut usize, u32, u32) -> i32;
+#[repr(C)]
+pub(super) struct MemAddressRequirements {
+    pub(super) lowest: *mut c_void,
+    pub(super) highest: *mut c_void,
+    pub(super) alignment: usize,
+}
+
+#[repr(C)]
+pub(super) struct MemExtendedParameter {
+    pub(super) kind: u64,
+    pub(super) pointer: *mut c_void,
+}
+
+const _: () = {
+    assert!(size_of::<MemAddressRequirements>() == 3 * size_of::<usize>());
+    assert!(size_of::<MemExtendedParameter>() == 16);
+    assert!(align_of::<MemExtendedParameter>() == 8);
+    assert!(core::mem::offset_of!(MemExtendedParameter, kind) == 0);
+    assert!(core::mem::offset_of!(MemExtendedParameter, pointer) == 8);
+};
+
+type Allocate = unsafe extern "C" fn(
+    isize,
+    *mut *mut u8,
+    *mut usize,
+    u32,
+    u32,
+    *mut MemExtendedParameter,
+    u32,
+) -> i32;
 type Free = unsafe extern "C" fn(isize, *mut *mut u8, *mut usize, u32) -> i32;
 type CurrentTeb = unsafe extern "C" fn() -> *mut u8;
 
@@ -26,7 +56,9 @@ pub(super) struct Vm {
 }
 
 pub(super) fn checked_limit(limit: usize) -> Result<usize> {
-    if !(GRANULARITY..=u32::MAX as usize).contains(&limit) {
+    if !(GRANULARITY..=u32::MAX as usize).contains(&limit)
+        || !(limit + 1).is_multiple_of(GRANULARITY)
+    {
         return Err(Error::InvalidPointer);
     }
     Ok(if cfg!(winelib_memory = "low31") {
@@ -38,6 +70,13 @@ pub(super) fn checked_limit(limit: usize) -> Result<usize> {
 
 impl Vm {
     pub(super) fn load(lowest: usize, limit: usize) -> Result<Self> {
+        let lowest = lowest
+            .max(GRANULARITY)
+            .checked_next_multiple_of(GRANULARITY)
+            .ok_or(Error::InvalidPointer)?;
+        if lowest >= limit {
+            return Err(Error::InvalidPointer);
+        }
         // SAFETY: resolve against the already loaded Unix module only. Keep
         // this reference for the lifetime of the process, including late frees.
         unsafe {
@@ -55,9 +94,9 @@ impl Vm {
                 }};
             }
             Ok(Self {
-                lowest: lowest.max(GRANULARITY),
+                lowest,
                 limit,
-                alloc: symbol!(c"NtAllocateVirtualMemory", Allocate),
+                alloc: symbol!(c"NtAllocateVirtualMemoryEx", Allocate),
                 free: symbol!(c"NtFreeVirtualMemory", Free),
                 teb: symbol!(c"NtCurrentTeb", CurrentTeb),
             })
@@ -76,16 +115,28 @@ impl Vm {
         }
         let mut base = ptr::null_mut();
         let mut size = bytes;
-        // Top-down placement exercises bit 31 when permitted. ZeroBits is a
-        // mask, not the inclusive ceiling; validate the actual result below.
+        let mut requirements = MemAddressRequirements {
+            lowest: ptr::without_provenance_mut(self.lowest),
+            highest: ptr::without_provenance_mut(self.limit),
+            alignment: GRANULARITY,
+        };
+        let mut parameter = MemExtendedParameter {
+            kind: MEM_EXTENDED_PARAMETER_ADDRESS_REQUIREMENTS,
+            pointer: ptr::from_mut(&mut requirements).cast(),
+        };
+        // Top-down placement exercises bit 31 when permitted. Pass the exact
+        // inclusive ceiling via MEM_ADDRESS_REQUIREMENTS (ZeroBits masks round
+        // up to 0x7fffffff/0xffffffff and can overshoot HighestUserAddress on
+        // Wine 10/11), and still validate the actual result below.
         let status = unsafe {
             (self.alloc)(
                 CURRENT_PROCESS,
                 &mut base,
-                self.limit | 0x7fff_ffff,
                 &mut size,
                 MEM_TOP_DOWN | MEM_RESERVE | MEM_COMMIT,
                 PAGE_READWRITE,
+                &mut parameter,
+                1,
             )
         };
         MAPPING.set(false);

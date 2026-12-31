@@ -16,14 +16,21 @@ unsafe extern "C" fn teb() -> *mut u8 {
 unsafe extern "C" fn reserve(
     process: isize,
     base: *mut *mut u8,
-    mask: usize,
     bytes: *mut usize,
     flags: u32,
     protect: u32,
+    params: *mut vm::MemExtendedParameter,
+    count: u32,
 ) -> i32 {
+    assert_eq!((process, flags, protect, count), (-1, 0x103000, 4, 1));
+    assert!(!params.is_null());
+    let param = unsafe { &*params };
+    assert_eq!(param.kind, 1);
+    assert!(!param.pointer.is_null());
+    let req = unsafe { &*param.pointer.cast::<vm::MemAddressRequirements>() };
     assert_eq!(
-        (process, mask, flags, protect),
-        (-1, 0x7fff_ffff, 0x103000, 4)
+        (req.lowest.addr(), req.highest.addr(), req.alignment),
+        (vm::GRANULARITY, 0x7fff_ffff, vm::GRANULARITY)
     );
     assert!(unsafe { *base }.is_null());
     if FAIL.load(SeqCst) {
@@ -139,4 +146,95 @@ fn resident_heap_transfer_refill_growth_and_uncertain_release() {
         assert_eq!(RELEASES.load(SeqCst), releases + 2);
     }
     assert!(map(1usize << 32).is_err());
+}
+
+#[test]
+fn address_requirements_preserve_exact_ceiling_and_reject_oob() {
+    use std::sync::Mutex;
+
+    assert!(vm::checked_limit(0).is_err());
+    assert!(vm::checked_limit(vm::GRANULARITY).is_err());
+    assert!(vm::checked_limit(0x7ffe_1234).is_err());
+    assert!(vm::checked_limit(1usize << 32).is_err());
+    assert_eq!(vm::checked_limit(0x7ffe_ffff).unwrap(), 0x7ffe_ffff);
+    assert_eq!(vm::checked_limit(0x7fff_ffff).unwrap(), 0x7fff_ffff);
+    if cfg!(winelib_memory = "low31") {
+        assert_eq!(vm::checked_limit(0xfffe_ffff).unwrap(), 0x7fff_ffff);
+        assert_eq!(vm::checked_limit(0xffff_ffff).unwrap(), 0x7fff_ffff);
+    } else {
+        assert_eq!(vm::checked_limit(0xfffe_ffff).unwrap(), 0xfffe_ffff);
+        assert_eq!(vm::checked_limit(0xffff_ffff).unwrap(), 0xffff_ffff);
+    }
+
+    static SEEN: Mutex<Option<(usize, usize, usize)>> = Mutex::new(None);
+    static FREED: Mutex<Option<usize>> = Mutex::new(None);
+    static REPLY: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn stub_alloc(
+        process: isize,
+        base: *mut *mut u8,
+        bytes: *mut usize,
+        flags: u32,
+        protect: u32,
+        params: *mut vm::MemExtendedParameter,
+        count: u32,
+    ) -> i32 {
+        assert_eq!((process, flags, protect, count), (-1, 0x103000, 4, 1));
+        let param = unsafe { &*params };
+        assert_eq!(param.kind, 1);
+        let req = unsafe { &*param.pointer.cast::<vm::MemAddressRequirements>() };
+        *SEEN.lock().unwrap() = Some((req.lowest.addr(), req.highest.addr(), req.alignment));
+        unsafe {
+            *base = ptr::without_provenance_mut(REPLY.load(SeqCst));
+            *bytes = (*bytes).next_multiple_of(4096);
+        }
+        0
+    }
+    unsafe extern "C" fn stub_free(
+        _process: isize,
+        base: *mut *mut u8,
+        _size: *mut usize,
+        _flags: u32,
+    ) -> i32 {
+        *FREED.lock().unwrap() = Some(unsafe { *base }.addr());
+        0
+    }
+
+    let non_laa = Vm {
+        lowest: vm::GRANULARITY,
+        limit: 0x7ffe_ffff,
+        alloc: stub_alloc,
+        free: stub_free,
+        teb,
+    };
+    // Simulate the macOS/Wine-11 OOB address 0x7fff0000: must be released and rejected.
+    REPLY.store(0x7fff_0000, SeqCst);
+    *FREED.lock().unwrap() = None;
+    assert!(matches!(non_laa.map(0x10000), Err(Error::InvalidPointer)));
+    assert_eq!(
+        *SEEN.lock().unwrap(),
+        Some((vm::GRANULARITY, 0x7ffe_ffff, vm::GRANULARITY))
+    );
+    assert_eq!(*FREED.lock().unwrap(), Some(0x7fff_0000));
+
+    // A region ending at 0x7ffe_ffff is accepted without release.
+    REPLY.store(0x7ffe_0000, SeqCst);
+    *FREED.lock().unwrap() = None;
+    assert_eq!(non_laa.map(0x10000).unwrap().addr(), 0x7ffe_0000);
+    assert_eq!(*FREED.lock().unwrap(), None);
+
+    // LAA passes exact 0xfffe_ffff rather than 0xffff_ffff.
+    let laa = Vm {
+        lowest: vm::GRANULARITY,
+        limit: 0xfffe_ffff,
+        alloc: stub_alloc,
+        free: stub_free,
+        teb,
+    };
+    REPLY.store(0xfffe_0000, SeqCst);
+    assert_eq!(laa.map(0x10000).unwrap().addr(), 0xfffe_0000);
+    assert_eq!(
+        *SEEN.lock().unwrap(),
+        Some((vm::GRANULARITY, 0xfffe_ffff, vm::GRANULARITY))
+    );
 }
