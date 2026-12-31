@@ -263,21 +263,36 @@ impl __CallbackAdapter {
 // names short (<= 16 bytes, valid C identifiers) and linker boundary symbols
 // local to this image in the presence of other DSOs.
 #[used]
-#[unsafe(link_section = "winelib_cb")]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA_CONST,__winelib_cb"))]
+#[cfg_attr(not(target_os = "macos"), unsafe(link_section = "winelib_cb"))]
 static ANCHOR: Descriptor = Descriptor::ANCHOR;
 #[used]
-#[unsafe(link_section = "winelib_ad")]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__winelib_ad"))]
+#[cfg_attr(not(target_os = "macos"), unsafe(link_section = "winelib_ad"))]
 static EMPTY: __CallbackAdapter = __CallbackAdapter {
     info: &ANCHOR,
     expected: Descriptor::ANCHOR,
     invoke: None,
 };
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    #[link_name = "\x01section$start$__DATA_CONST$__winelib_cb"]
+    static __start_winelib_cb: u8;
+    #[link_name = "\x01section$end$__DATA_CONST$__winelib_cb"]
+    static __stop_winelib_cb: u8;
+    #[link_name = "\x01section$start$__DATA$__winelib_ad"]
+    static __start_winelib_ad: u8;
+    #[link_name = "\x01section$end$__DATA$__winelib_ad"]
+    static __stop_winelib_ad: u8;
+}
+#[cfg(not(target_os = "macos"))]
 unsafe extern "C" {
     static __start_winelib_cb: u8;
     static __stop_winelib_cb: u8;
     static __start_winelib_ad: u8;
     static __stop_winelib_ad: u8;
 }
+#[cfg(not(target_os = "macos"))]
 core::arch::global_asm!(
     ".hidden __start_winelib_cb, __stop_winelib_cb",
     ".hidden __start_winelib_ad, __stop_winelib_ad",

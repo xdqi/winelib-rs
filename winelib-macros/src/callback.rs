@@ -67,7 +67,8 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                     <#ret as #word>::KIND, &[#(<#types as #word>::KIND),*],
                 );
             #[cfg_attr(not(test), used)]
-            #[unsafe(link_section = "winelib_cb")]
+            #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA_CONST,__winelib_cb"))]
+            #[cfg_attr(not(target_os = "macos"), unsafe(link_section = "winelib_cb"))]
             static __INFO: ::winelib::wow64::__CallbackDescriptor = __RECORD;
 
             unsafe fn __winelib_invoke(
@@ -93,7 +94,8 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             // Keep relocations out of the read-only descriptor section. Linkers
             // need not give these two sections the same relative order.
             #[cfg_attr(not(test), used)]
-            #[unsafe(link_section = "winelib_ad")]
+            #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__winelib_ad"))]
+            #[cfg_attr(not(target_os = "macos"), unsafe(link_section = "winelib_ad"))]
             static __ADAPTER: ::winelib::wow64::__CallbackAdapter = unsafe {
                 ::winelib::wow64::__CallbackAdapter::new(&__INFO, __RECORD, __winelib_invoke)
             };

@@ -11,6 +11,14 @@ pub(crate) fn verify(limit: usize) -> bool {
     // every PT_LOAD and staged file, not just its earlier placement result.
     unsafe {
         let entry = libc::dlsym(libc::RTLD_DEFAULT, c"winelib_verify_image_v3".as_ptr());
+        #[cfg(target_os = "macos")]
+        let phdr = {
+            unsafe extern "C" {
+                fn _dyld_get_image_header(image_index: u32) -> *const c_void;
+            }
+            _dyld_get_image_header(0)
+        };
+        #[cfg(not(target_os = "macos"))]
         let phdr = libc::getauxval(libc::AT_PHDR) as *const c_void;
         let mut owner: libc::Dl_info = core::mem::zeroed();
         let mut main: libc::Dl_info = core::mem::zeroed();

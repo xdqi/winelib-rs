@@ -22,11 +22,16 @@
 #[cfg(winelib_target = "dual")]
 use crate::Backend;
 use crate::{fatal, Error, MainResult};
+#[cfg(target_os = "macos")]
+use core::ffi::c_void;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicBool;
 #[cfg(winelib_target = "dual")]
 use std::sync::atomic::AtomicU8;
 use std::{
     cell::Cell,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -229,7 +234,7 @@ struct Worker {
     id: u32,
     job: Mutex<Option<Job>>,
     exit: Mutex<Exit>,
-    fd: std::sync::OnceLock<OwnedFd>,
+    exit_watch: std::sync::OnceLock<ThreadExit>,
     ready: Condvar,
 }
 
@@ -240,26 +245,235 @@ enum Exit {
     Failed,
 }
 
-// PIDFD_THREAD was added in Linux 6.9; it is O_EXCL in the Linux UAPI.
-const PIDFD_THREAD: libc::c_int = libc::O_EXCL;
-fn exited(fd: &OwnedFd, timeout: i32) -> bool {
-    let mut pfd = libc::pollfd {
-        fd: fd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    loop {
-        let n = unsafe { libc::poll(&mut pfd, 1, timeout) };
-        if n == 1 && pfd.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct ThreadExit(OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl ThreadExit {
+    // PIDFD_THREAD was added in Linux 6.9; it is O_EXCL in the Linux UAPI.
+    const PIDFD_THREAD: libc::c_int = libc::O_EXCL;
+
+    fn current() -> Option<Self> {
+        // Linux 6.9+ PIDFD_THREAD. Open from the running task before user code.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::gettid(), Self::PIDFD_THREAD) };
+        if fd < 0 {
+            return None;
+        }
+        Some(Self(unsafe { OwnedFd::from_raw_fd(fd as i32) }))
+    }
+
+    fn exited(&self, timeout: i32) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let n = unsafe { libc::poll(&mut pfd, 1, timeout) };
+            if n == 1 && pfd.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                return true;
+            }
+            if n == 0 {
+                return false;
+            }
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            fatal(format_args!("cannot synchronize with Wine worker exit"));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mach {
+    use super::*;
+
+    pub const MACH_PORT_RIGHT_RECEIVE: u32 = 1;
+    pub const MACH_MSG_TYPE_MAKE_SEND_ONCE: u32 = 21;
+    pub const MACH_NOTIFY_DEAD_NAME: i32 = 72;
+    pub const MACH_RCV_MSG: i32 = 0x0000_0002;
+    pub const MACH_RCV_TIMEOUT: i32 = 0x0000_0100;
+    pub const MACH_RCV_TIMED_OUT: i32 = 0x1000_4003;
+    pub const MACH_RCV_INTERRUPTED: i32 = 0x1000_4005;
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    pub struct MachMsgHeader {
+        pub bits: u32,
+        pub size: u32,
+        pub remote: u32,
+        pub local: u32,
+        pub voucher: u32,
+        pub id: i32,
+    }
+    const _: () = assert!(size_of::<MachMsgHeader>() == 24);
+
+    #[allow(dead_code)]
+    #[repr(C, align(8))]
+    pub struct DeadNameMsg {
+        pub hdr: MachMsgHeader,
+        pub ndr: [u8; 8],
+        pub name: u32,
+        pub _trailer: [u8; 92],
+    }
+
+    unsafe extern "C" {
+        pub static mach_task_self_: u32;
+        pub fn mach_thread_self() -> u32;
+        pub fn mach_port_allocate(task: u32, right: u32, name: *mut u32) -> i32;
+        pub fn mach_port_request_notification(
+            task: u32,
+            name: u32,
+            msgid: i32,
+            sync: u32,
+            notify: u32,
+            notify_poly: u32,
+            previous: *mut u32,
+        ) -> i32;
+        pub fn mach_msg(
+            msg: *mut c_void,
+            option: i32,
+            send_size: u32,
+            rcv_size: u32,
+            rcv_name: u32,
+            timeout: u32,
+            notify: u32,
+        ) -> i32;
+        pub fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        pub fn mach_port_destruct(task: u32, name: u32, srdelta: i32, guard: u64) -> i32;
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct ThreadExit {
+    notify_port: u32,
+    thread_port: u32,
+    dead: AtomicBool,
+    // Serialize Mach receives across concurrent waiters (e.g., JoinHandle::join
+    // vs shutdown) since MACH_NOTIFY_DEAD_NAME delivers a single send-once message.
+    wait_lock: Mutex<()>,
+}
+
+#[cfg(target_os = "macos")]
+impl ThreadExit {
+    fn current() -> Option<Self> {
+        let task = unsafe { mach::mach_task_self_ };
+        let thread_port = unsafe { mach::mach_thread_self() };
+        if thread_port == 0 {
+            return None;
+        }
+        let mut notify_port = 0u32;
+        let kr = unsafe {
+            mach::mach_port_allocate(task, mach::MACH_PORT_RIGHT_RECEIVE, &mut notify_port)
+        };
+        if kr != 0 || notify_port == 0 {
+            unsafe { mach::mach_port_deallocate(task, thread_port) };
+            return None;
+        }
+        let mut prev = 0u32;
+        let kr = unsafe {
+            mach::mach_port_request_notification(
+                task,
+                thread_port,
+                mach::MACH_NOTIFY_DEAD_NAME,
+                0,
+                notify_port,
+                mach::MACH_MSG_TYPE_MAKE_SEND_ONCE,
+                &mut prev,
+            )
+        };
+        if prev != 0 {
+            unsafe { mach::mach_port_deallocate(task, prev) };
+        }
+        if kr != 0 {
+            unsafe {
+                mach::mach_port_destruct(task, notify_port, 0, 0);
+                mach::mach_port_deallocate(task, thread_port);
+            }
+            return None;
+        }
+        Some(Self {
+            notify_port,
+            thread_port,
+            dead: AtomicBool::new(false),
+            wait_lock: Mutex::new(()),
+        })
+    }
+
+    fn exited(&self, timeout_ms: i32) -> bool {
+        if self.dead.load(Ordering::Acquire) {
             return true;
         }
-        if n == 0 {
-            return false;
+        let _guard = if timeout_ms == 0 {
+            let Ok(guard) = self.wait_lock.try_lock() else {
+                return false;
+            };
+            guard
+        } else {
+            self.wait_lock.lock().unwrap()
+        };
+        if self.dead.load(Ordering::Acquire) {
+            return true;
         }
-        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            continue;
+        let deadline = (timeout_ms > 0).then(|| {
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64)
+        });
+        let mut msg: mach::DeadNameMsg = unsafe { std::mem::zeroed() };
+        loop {
+            let (options, timeout) = if timeout_ms < 0 {
+                (mach::MACH_RCV_MSG, 0u32)
+            } else if timeout_ms == 0 {
+                (mach::MACH_RCV_MSG | mach::MACH_RCV_TIMEOUT, 0u32)
+            } else {
+                let remaining = deadline
+                    .unwrap()
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis()
+                    .min(u128::from(u32::MAX)) as u32;
+                (mach::MACH_RCV_MSG | mach::MACH_RCV_TIMEOUT, remaining)
+            };
+            let kr = unsafe {
+                mach::mach_msg(
+                    (&raw mut msg).cast(),
+                    options,
+                    0,
+                    size_of::<mach::DeadNameMsg>() as u32,
+                    self.notify_port,
+                    timeout,
+                    0,
+                )
+            };
+            if kr == 0 {
+                if msg.hdr.id == mach::MACH_NOTIFY_DEAD_NAME {
+                    self.dead.store(true, Ordering::Release);
+                    return true;
+                }
+                continue;
+            }
+            if kr == mach::MACH_RCV_TIMED_OUT {
+                return false;
+            }
+            if kr == mach::MACH_RCV_INTERRUPTED {
+                continue;
+            }
+            fatal(format_args!(
+                "cannot synchronize with Wine worker exit (mach_msg={kr:#x})"
+            ));
         }
-        fatal(format_args!("cannot synchronize with Wine worker exit"));
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ThreadExit {
+    fn drop(&mut self) {
+        let task = unsafe { mach::mach_task_self_ };
+        unsafe {
+            mach::mach_port_destruct(task, self.notify_port, 0, 0);
+            mach::mach_port_deallocate(task, self.thread_port);
+        }
     }
 }
 
@@ -285,11 +499,12 @@ impl Worker {
     }
     fn wait(&self) {
         // Wine can signal the Windows handle before pthread TLS destructors.
-        // A thread pidfd pins this specific Linux task (no TID-reuse race).
-        // The state becomes immutable on publication; keep no worker lock
-        // across poll: another worker may still be returning from spawn().
+        // Pin this specific OS thread (pidfd on Linux, Mach dead-name
+        // notification on macOS). The state becomes immutable on publication;
+        // keep no worker lock across waiting: another worker may still be
+        // returning from spawn().
         if self.started() {
-            exited(self.fd.get().unwrap(), -1);
+            self.exit_watch.get().unwrap().exited(-1);
         }
         self.forget();
     }
@@ -316,16 +531,13 @@ pub(crate) fn run_worker(id: u32, tid: u32) -> bool {
         }
         *state = Exit::Entering;
     }
-    // Linux 6.9+ PIDFD_THREAD. Open from the running task before user code.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::gettid(), PIDFD_THREAD) };
-    if fd < 0 {
+    let Some(exit_watch) = ThreadExit::current() else {
         worker.publish(Exit::Failed);
         return true;
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    };
     if !scope(tid, || {
         let job = worker.job.lock().unwrap().take().unwrap();
-        worker.fd.set(fd).unwrap();
+        worker.exit_watch.set(exit_watch).unwrap();
         worker.publish(Exit::Running);
         job();
     }) {
@@ -403,14 +615,15 @@ where
             id,
             job: Mutex::new(Some(job)),
             exit: Mutex::new(Exit::Starting),
-            fd: std::sync::OnceLock::new(),
+            exit_watch: std::sync::OnceLock::new(),
             ready: Condvar::new(),
         });
-        // Detached jobs have no joiner to release their pidfd. Reap completed
-        // jobs before adding more, without blocking or touching Wine pthreads.
+        // Detached jobs have no joiner to release their exit watcher. Reap
+        // completed jobs before adding more, without blocking or touching Wine
+        // pthreads.
         registry
             .workers
-            .retain(|w| !w.fd.get().is_some_and(|fd| exited(fd, 0)));
+            .retain(|w| !w.exit_watch.get().is_some_and(|e| e.exited(0)));
         registry.workers.push(worker.clone());
         worker
     };
@@ -560,7 +773,7 @@ mod tests {
                 panic!("invalid thread entry ran the job");
             }))),
             exit: Mutex::new(Exit::Starting),
-            fd: std::sync::OnceLock::new(),
+            exit_watch: std::sync::OnceLock::new(),
             ready: Condvar::new(),
         });
         REGISTRY.lock().unwrap().workers.push(worker.clone());
@@ -577,5 +790,43 @@ mod tests {
         worker.forget();
         drop(worker);
         assert_eq!(rx.recv().unwrap(), std::thread::current().id());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn thread_exit_waits_for_tls_destructors_and_supports_repeat_checks() {
+        struct TlsFlag(Arc<AtomicBool>);
+        impl Drop for TlsFlag {
+            fn drop(&mut self) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        thread_local! {
+            static FLAG: std::cell::RefCell<Option<TlsFlag>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
+        let dtor_done = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+
+        let dtor_thread = dtor_done.clone();
+        let handle = std::thread::spawn(move || {
+            FLAG.with(|slot| *slot.borrow_mut() = Some(TlsFlag(dtor_thread)));
+            let watcher = ThreadExit::current().expect("ThreadExit::current");
+            tx.send(watcher).unwrap();
+            go_rx.recv().unwrap();
+        });
+
+        let watcher = rx.recv().unwrap();
+        assert!(!watcher.exited(0));
+        go_tx.send(()).unwrap();
+
+        assert!(watcher.exited(-1));
+        assert!(dtor_done.load(Ordering::Acquire));
+        assert!(watcher.exited(0));
+        assert!(watcher.exited(-1));
+        handle.join().unwrap();
     }
 }

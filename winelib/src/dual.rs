@@ -99,21 +99,36 @@ mod runtime {
     const SELECT_WIN64: i32 = 1;
     const SELECT_WOW64: i32 = 2;
 
+    #[cfg(target_os = "linux")]
+    type Tid = libc::pid_t;
+    #[cfg(target_os = "macos")]
+    type Tid = u64;
+
     struct Pending {
-        tid: libc::pid_t,
+        tid: Tid,
         backend: Backend,
         run: Box<dyn FnOnce() -> i32 + 'static>,
     }
 
     // SAFETY: `Pending` is only ever taken and executed after checking that
-    // `libc::gettid() == pending.tid` on the single startup thread.
+    // `current_tid() == pending.tid` on the single startup thread.
     unsafe impl Send for Pending {}
 
     static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
     static SELECTED: AtomicU8 = AtomicU8::new(0);
 
-    fn current_tid() -> libc::pid_t {
+    #[cfg(target_os = "linux")]
+    fn current_tid() -> Tid {
         unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn current_tid() -> Tid {
+        let mut tid = 0u64;
+        if unsafe { libc::pthread_threadid_np(0, &mut tid) } != 0 {
+            crate::fatal(format_args!("cannot determine current thread ID"));
+        }
+        tid
     }
 
     /// # Safety

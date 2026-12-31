@@ -10,7 +10,10 @@ const STACK: usize = 8 * 1024 * 1024;
 pub(crate) const MAPPING: usize = STACK + 2 * PAGE;
 const PROT_NONE: i32 = 0;
 const PROT_READ_WRITE: i32 = 3;
-const MAP_PRIVATE_ANONYMOUS: i32 = 0x02 | 0x20;
+#[cfg(target_os = "macos")]
+const MAP_PRIVATE_ANONYMOUS: libc::c_int = libc::MAP_PRIVATE | libc::MAP_ANON;
+#[cfg(not(target_os = "macos"))]
+const MAP_PRIVATE_ANONYMOUS: libc::c_int = 0x02 | 0x20;
 pub(super) const STATUS_NO_MEMORY: i32 = 0xc0000017_u32 as i32;
 
 unsafe extern "C" {

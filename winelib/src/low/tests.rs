@@ -3,6 +3,11 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
+#[cfg(target_os = "macos")]
+const TEST_LIMIT: usize = (1usize << 47) - 1;
+#[cfg(not(target_os = "macos"))]
+const TEST_LIMIT: usize = 0x7fff_ffff;
+
 static MAPS: AtomicUsize = AtomicUsize::new(0);
 static RELEASES: AtomicUsize = AtomicUsize::new(0);
 static FAIL: AtomicBool = AtomicBool::new(false);
@@ -30,7 +35,7 @@ unsafe extern "C" fn reserve(
     let req = unsafe { &*param.pointer.cast::<vm::MemAddressRequirements>() };
     assert_eq!(
         (req.lowest.addr(), req.highest.addr(), req.alignment),
-        (vm::GRANULARITY, 0x7fff_ffff, vm::GRANULARITY)
+        (vm::GRANULARITY, TEST_LIMIT, vm::GRANULARITY)
     );
     assert!(unsafe { *base }.is_null());
     if FAIL.load(SeqCst) {
@@ -42,16 +47,11 @@ unsafe extern "C" fn reserve(
     }
     let size = unsafe { *bytes }.next_multiple_of(4096);
     let total = size + vm::GRANULARITY;
-    let raw = unsafe {
-        libc::mmap(
-            ptr::null_mut(),
-            total,
-            3,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_32BIT,
-            -1,
-            0,
-        )
-    };
+    #[cfg(target_os = "macos")]
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+    #[cfg(not(target_os = "macos"))]
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_32BIT;
+    let raw = unsafe { libc::mmap(ptr::null_mut(), total, 3, flags, -1, 0) };
     if raw == libc::MAP_FAILED {
         return -1;
     }
@@ -86,7 +86,7 @@ unsafe extern "C" fn free(process: isize, base: *mut *mut u8, size: *mut usize, 
 fn resident_heap_transfer_refill_growth_and_uncertain_release() {
     install(Vm {
         lowest: vm::GRANULARITY,
-        limit: 0x7fff_ffff,
+        limit: TEST_LIMIT,
         alloc: reserve,
         free,
         teb,
@@ -110,13 +110,13 @@ fn resident_heap_transfer_refill_growth_and_uncertain_release() {
         FAIL.store(false, SeqCst);
         assert_eq!(*first.add(63), 71);
         let p = Global.realloc(first, small, DIRECT);
-        assert!(!p.is_null() && p.addr() < 1 << 31);
+        assert!(!p.is_null() && p.addr() <= TEST_LIMIT);
         let mut blocks = Vec::new();
         let layout = Layout::from_size_align(DIRECT - 1, 16).unwrap();
         let before = MAPS.load(SeqCst);
         for _ in 0..36 {
             let block = allocate(layout, false);
-            assert!(!block.is_null() && block.addr() < 1 << 31);
+            assert!(!block.is_null() && block.addr() <= TEST_LIMIT);
             blocks.push(block);
         }
         assert!(MAPS.load(SeqCst) > before);
@@ -130,7 +130,7 @@ fn resident_heap_transfer_refill_growth_and_uncertain_release() {
     unsafe {
         let large = Layout::from_size_align(DIRECT, 64).unwrap();
         let p = Global.realloc(ptr::with_exposed_provenance_mut(grown), large, 64);
-        assert!(!p.is_null() && p.addr() < 1 << 31);
+        assert!(!p.is_null() && p.addr() <= TEST_LIMIT);
         assert_eq!(*p.add(63), 71);
         deallocate(p, small);
         let over = Layout::from_size_align(128, 1 << 18).unwrap();
@@ -145,6 +145,9 @@ fn resident_heap_transfer_refill_growth_and_uncertain_release() {
         deallocate(next, over);
         assert_eq!(RELEASES.load(SeqCst), releases + 2);
     }
+    #[cfg(target_os = "macos")]
+    assert!(map(TEST_LIMIT + 1).is_err());
+    #[cfg(not(target_os = "macos"))]
     assert!(map(1usize << 32).is_err());
 }
 

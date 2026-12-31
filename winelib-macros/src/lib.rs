@@ -88,11 +88,22 @@ fn expand(function: ItemFn) -> syn::Result<TokenStream> {
     .map(|name| format_ident!("{name}"));
 
     Ok(quote! {
-        #[cfg(not(all(target_os = "linux", target_env = "gnu", any(
-            all(target_arch = "x86_64", target_pointer_width = "64"),
-            all(target_arch = "x86", target_pointer_width = "32"),
-        ))))]
-        ::core::compile_error!("Winelib callbacks require x86-64 or i686 GNU/Linux");
+        #[cfg(not(any(
+            all(
+                target_os = "linux",
+                target_env = "gnu",
+                any(
+                    all(target_arch = "x86_64", target_pointer_width = "64"),
+                    all(target_arch = "x86", target_pointer_width = "32"),
+                ),
+            ),
+            all(
+                target_os = "macos",
+                target_arch = "x86_64",
+                target_pointer_width = "64",
+            ),
+        )))]
+        ::core::compile_error!("Winelib callbacks require x86-64 or i686 GNU/Linux, or x86-64 macOS");
 
         #[cfg(target_arch = "x86_64")]
         #(#attrs)*
