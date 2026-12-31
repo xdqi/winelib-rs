@@ -280,12 +280,24 @@ fn lower_native(raw: &str, target: Target, app: bool) -> Result<Output, String> 
 }
 
 fn render(mut file: syn::File, target: Target) -> String {
-    let arch = target.arch();
-    let width = target.width();
-    let message = format!("these Winelib bindings require {}", target.triple());
-    let header: Item = parse_quote! {
-        #[cfg(not(all(target_os="linux", target_env="gnu", target_arch=#arch, target_pointer_width=#width)))]
-        compile_error!(#message);
+    let header: Item = match target {
+        Target::X86_64 => parse_quote! {
+            #[cfg(not(all(
+                any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"),
+                target_arch = "x86_64",
+                target_pointer_width = "64",
+            )))]
+            compile_error!("these Winelib bindings require x86_64-unknown-linux-gnu or x86_64-apple-darwin");
+        },
+        Target::I386 => {
+            let arch = target.arch();
+            let width = target.width();
+            let message = format!("these Winelib bindings require {}", target.triple());
+            parse_quote! {
+                #[cfg(not(all(target_os="linux", target_env="gnu", target_arch=#arch, target_pointer_width=#width)))]
+                compile_error!(#message);
+            }
+        }
     };
     file.items.insert(0, header);
     format!(
@@ -394,5 +406,16 @@ mod tests {
         ] {
             assert!(lower(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn accepts_macos_x86_64_target_and_renders_platform_gates() {
+        assert_eq!("x86_64-apple-darwin".parse::<Target>(), Ok(Target::X86_64));
+        let x64 = super::lower("", Target::X86_64).unwrap().code;
+        assert!(x64.contains(r#"target_os = "macos""#));
+        assert!(x64.contains("x86_64-unknown-linux-gnu or x86_64-apple-darwin"));
+        let i386 = super::lower("", Target::I386).unwrap().code;
+        assert!(!i386.contains(r#"target_os = "macos""#));
+        assert!(i386.contains("these Winelib bindings require i686-unknown-linux-gnu"));
     }
 }

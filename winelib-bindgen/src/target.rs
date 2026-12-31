@@ -16,10 +16,10 @@ impl FromStr for Target {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
-            "x86_64" | "x86_64-unknown-linux-gnu" => Ok(Self::X86_64),
+            "x86_64" | "x86_64-unknown-linux-gnu" | "x86_64-apple-darwin" => Ok(Self::X86_64),
             "i386" | "i686" | "i686-unknown-linux-gnu" => Ok(Self::I386),
             _ => Err(format!(
-                "unsupported target {value}; expected x86_64 or i386 (Linux GNU)"
+                "unsupported target {value}; expected x86_64 (Linux GNU / macOS) or i386 (Linux GNU)"
             )),
         }
     }
