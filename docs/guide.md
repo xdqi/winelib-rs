@@ -21,7 +21,7 @@ cargo check --locked --manifest-path hello-wine/Cargo.toml
 cargo build --locked --manifest-path hello-wine/Cargo.toml
 ```
 
-To link a runnable application, install GNU binutils and Wine with its development tools and Unix import libraries. The optional `run` command also expects a merged-/usr layout, Bash, coreutils, iproute2, bubblewrap, an available UTF-8 locale and permission to create unprivileged namespaces. From a trusted checkout:
+To link a runnable application, install a C compiler and GNU binutils — no Wine installation or Wine development packages are needed at build time. Running an application requires a runtime-only Wine installation. The optional `run` command also expects a merged-/usr layout, Bash, coreutils, iproute2, bubblewrap, an available UTF-8 locale and permission to create unprivileged namespaces. From a trusted checkout:
 
 ```sh
 cargo build --locked --workspace
@@ -34,15 +34,17 @@ The example prints a Linux process ID, a Windows thread ID and the year returned
 
 ### Selecting an installed Wine
 
-For native targets, `cargo winelib` follows the first executable `winegcc` on `PATH`, including links to another installation's `bin/winegcc`. To choose a different installation, set its **installation prefix**, not its `bin` directory or a `WINEPREFIX`:
+`cargo winelib build` does not probe Wine or bake Wine paths into built artifacts. Wine is resolved only at runtime — both by `cargo winelib run` and by built launchers or `--single-elf` executables.
+
+Explicit overrides are fail-closed (no fallback on an empty or invalid path) in the order `WINE_LIBDIR` > `WINELIB_WINE_ROOT` > `WINELOADER`. To choose a specific installation prefix (not its `bin` directory or a `WINEPREFIX`):
 
 ```sh
 WINELIB_WINE_ROOT=/opt/wine-staging cargo winelib run --manifest-path hello-wine/Cargo.toml --frozen
 ```
 
-The command prints the selected prefix. It uses `bin/winegcc` and `bin/winebuild` there. `WINEBUILD` can override the latter with an absolute path inside the same installation or a name relative to its `bin` directory. `winegcc` chooses the target's Unix archives; a `libwinecrt0.a` outside the installation's `lib`, `lib32` or `lib64` tree is rejected rather than mixing installations.
+Without an override, runtime discovery checks `PATH` (`wine64`, then `wine`, per directory), then `/opt/wine-devel`, `/opt/wine-staging`, `/opt/wine-stable`, and finally the distribution library directories (`/usr/lib/<arch>-linux-gnu/wine`, `/usr/lib64/wine` or `/usr/lib32/wine`, `/usr/lib/wine`).
 
-`run` also requires `wine`, `wineboot` and `wineserver` in that `bin` directory. The sandbox uses the selected runtime, not the host's usual Wine prefix. For installations outside `/usr`, it mounts the Wine executables, Wine library directories and `share/wine` read-only, not the whole prefix. Uninstalled Wine build trees are not supported.
+No `winegcc`, `winebuild`, `libwinecrt0.a`, Unix `lib<dll>.a` import libraries or host `bin/wineboot` script is needed. `run` initializes isolated prefixes through `"$WINELOADER" wineboot -u` and requires only the runtime loader, `wineserver`, `<arch>-unix/ntdll.so` and PE modules. The sandbox uses the selected runtime, not the host's usual Wine prefix. For installations outside `/usr`, it mounts the Wine executables, Wine library directories and `share/wine` read-only, not the whole prefix. Uninstalled Wine build trees are not supported.
 
 ### Selecting the ABI and memory policy
 
@@ -127,9 +129,9 @@ prefix. Use `cargo winelib run --single-elf` for the disposable sandbox.
   test uses the isolated runner's `Z:\app` layout.
 - All supported memory selections apply, including fixed-address `low31` and
   `low32` with the [extra checks](#wow64-runtime) and OpenSSL development
-  files. This is not a self-contained Wine distribution. Build with the
-  intended Wine installation; the WoW64 executable has an ELF runpath to
-  its Unix library directory. Tested on WineHQ Staging 12.0-rc3 only.
+  files. This is not a self-contained Wine distribution, and no Wine path or
+  ELF runpath is baked into the executable; the Wine runtime is resolved at
+  launch. Tested on WineHQ Staging 12.0-rc3 only.
 
 ## WoW64 runtime
 
@@ -138,11 +140,12 @@ enters Rust, which owns the loop and calls PE32 synchronously on the same thread
 including nested calls. No i686 Linux userspace or Windows Rust target is needed
 for the caller. `mixed` does **not** select simultaneous PE32 and PE64 loading.
 
-Packaging requires GNU binutils, `i686-w64-mingw32-gcc`, `winebuild` and the
-matching new WoW64 installation. `WINE_LIBDIR` selects the Unix Wine library
-root. The default is `<prefix>/lib/wine`, with `<prefix>/lib64/wine` for split
-installations such as WineHQ 10. Both `i386-windows/libwinecrt0.a` and
-`x86_64-unix/ntdll.so` must be available from that installation for paired packaging. `--single-elf` does not use the PE32 `libwinecrt0.a`. For Wine 10
+Packaging requires a host C compiler, GNU binutils and `i686-w64-mingw32-gcc`
+(no Wine installation, `winebuild` or `libwinecrt0.a` at build time). Running
+requires a Wine runtime with new WoW64 (`x86_64-unix/ntdll.so` and
+`i386-windows` PE modules), located at launch via the same override and
+discovery order (`WINE_LIBDIR` > `WINELIB_WINE_ROOT` > `WINELOADER`, then
+`PATH`, `/opt/wine-{devel,staging,stable}` and system directories). For Wine 10
 the isolated runner uses the 64-bit loader with `WINEARCH=win64` and presents
 PE32 modules alongside the ELF64 runtime, without a 32-bit Linux loader.
 Use the [isolated runner prerequisites](#quick-start) for `run`.
@@ -371,7 +374,7 @@ mod windows {
 
 The builder selects Cargo's `TARGET` (not the build host). Standard Cargo commands take full target triples, e.g. `cargo check --target i686-unknown-linux-gnu`. Use `#[winelib::main]` on a parameterless Rust function for the Wine CRT, as in the [example source](../hello-wine/src/lib.rs). Run `cargo fetch` to prepare the application's full dependency graph before using `cargo winelib`, which resolves dependencies offline. `--frozen` requires an up-to-date lockfile. Specify the package manifest, not a virtual workspace manifest.
 
-The build script runs **before** the static library exists. Once Cargo produces the archive, `cargo winelib` extracts `main` and its dependencies into a relocatable object with `ld -r` and invokes `winegcc`. The resulting launcher and `.exe.so` live together under the target directory in `winelib/<profile>/<crate>/app/` (x86-64) or `winelib/i386/<profile>/<crate>/app/` (32-bit).
+The build script runs **before** the static library exists. Once Cargo produces the archive, `cargo winelib` extracts `main` and its dependencies into a relocatable object with `ld -r`, emits the native PE/Wine spec and minimal console CRT directly, links the `.exe.so` with the host C compiler, and patches its constructor dynamic tags in place. The resulting launcher and `.exe.so` live together under the target directory in `winelib/<profile>/<crate>/app/` (x86-64) or `winelib/i386/<profile>/<crate>/app/` (32-bit).
 
 For standalone generation:
 
@@ -465,9 +468,9 @@ For affected structures, prefer `Default::default()` followed by field assignmen
 
 ### Keeping Unix and Windows symbols separate
 
-For example, `windows::socket` has the ELF link name `__winelib_ws2_32$socket`, while Rust's Unix sockets still reference `socket`. The `__winelib_` prefix is reserved. The [link adapter](../cargo-winelib/src/link.rs) uses `winegcc --winebuild` to scan only the qualified references in the Rust object and Wine's own startup code. It extracts imports from the matching Unix archives next to `libwinecrt0.a`, then renames the generated ELF thunks without changing the Windows import table. Wine still loads the DLLs at startup; there is no runtime symbol lookup in Rust.
+For example, `windows::socket` has the ELF link name `__winelib_ws2_32$socket`, while Rust's Unix sockets still reference `socket`. The `__winelib_` prefix is reserved. The [link adapter](../cargo-winelib/src/link.rs) inspects the qualified undefined references in the Rust object, emits hidden direct-call thunks and a PE import directory directly in assembly alongside a minimal Wine console CRT, and defers ELF constructors until the Wine entry point runs. Wine still resolves the DLL imports at load time; there is no build-time Wine export-table check and no runtime symbol lookup in Rust.
 
-This requires a [matching Wine toolchain](#selecting-an-installed-wine) plus GNU `ld`, `nm` and `objcopy`. The adapter targets Wine's x86 and x86-64 Unix console CRTs and rejects references to the same export name from multiple DLLs rather than guessing which DLL should supply it.
+This requires only a host C compiler plus GNU `ld` and `nm` (no Wine toolchain at build time). The adapter targets Wine's x86 and x86-64 Unix console entries and rejects references to the same export name from multiple DLLs rather than guessing which DLL should supply it.
 
 ## Experimental COM projection
 

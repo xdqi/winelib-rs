@@ -17,8 +17,9 @@ cargo check --locked --manifest-path hello-wine/Cargo.toml
 (cd hello-wow64 && cargo check --locked)
 ```
 
-Install GNU binutils and Wine development tools to build [hello-wine]. It reads
-Windows system time and prints the Windows thread ID on two Wine threads.
+Install a C compiler and GNU binutils to build [hello-wine] (no Wine
+installation is required at build time). It reads Windows system time and prints
+the Windows thread ID on two Wine threads.
 
 ```sh
 cargo build --locked -p cargo-winelib
@@ -27,8 +28,8 @@ cargo winelib build --manifest-path hello-wine/Cargo.toml --release --frozen
 ```
 
 [hello-wow64] also exercises PE32 callbacks and low-address buffers. It needs
-new WoW64 and `i686-w64-mingw32-gcc` to link. See the [application guide]
-for setup and isolated runs.
+`i686-w64-mingw32-gcc` to link and a Wine runtime with new WoW64 to run. See the
+[application guide] for setup and isolated runs.
 
 ## Use in your project
 
