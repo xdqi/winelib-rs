@@ -1,4 +1,7 @@
 /* The same three Wine Unix calls serve both packaging modes. */
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
 #include <winsock2.h>
 #include <windows.h>
 #include <wtypesbase.h>
@@ -60,6 +63,22 @@ static LONG init_paired_unix_call(void)
 #endif
 #include "bridge.h"
 
+#ifdef WINELIB_PE64
+#if !defined(WINELIB_BRIDGE_VERSION) || WINELIB_BRIDGE_VERSION != 4
+#error "PE64 protocol mismatch: rebuild with a matching winelib-bindgen"
+#endif
+#include "callbacks.h"
+
+struct startup {
+    uint32_t version, tag, count, windows_tid;
+    int32_t exit_code;
+    uint32_t reserved;
+    uint64_t control, callbacks;
+    uint64_t dispatchers[WINELIB_COUNT];
+};
+_Static_assert(sizeof(void *) == 8 && sizeof(struct startup) == 40 + 8 * WINELIB_COUNT,
+               "invalid PE64 startup layout");
+#else
 #if !defined(WINELIB_BRIDGE_VERSION) || WINELIB_BRIDGE_VERSION != 3
 #error "WoW64 protocol mismatch: rebuild with a matching winelib-bindgen"
 #endif
@@ -73,6 +92,7 @@ struct startup {
 };
 _Static_assert(sizeof(void *) == 4 && sizeof(struct startup) == 32 + 4 * WINELIB_COUNT,
                "invalid PE32 startup layout");
+#endif
 
 /* An attached DLL can end the thread before worker_entry. The creator waits
  * for either the entry handshake or thread death, not just a Rust notification. */
@@ -142,6 +162,12 @@ int start_rust(void)
         return 1;
     }
 #endif
+#ifdef WINELIB_PE64
+    struct startup args = {
+        WINELIB_BRIDGE_VERSION, WINELIB_TAG, WINELIB_COUNT, GetCurrentThreadId(), 1, 0,
+        (uintptr_t)create_worker, WINELIB_CALLBACKS, { WINELIB_DISPATCHERS }
+    };
+#else
     const BYTE *exe = (const BYTE *)GetModuleHandleW(NULL);
     const IMAGE_NT_HEADERS *nt = (const void *)(exe + ((const IMAGE_DOS_HEADER *)exe)->e_lfanew);
     DWORD laa = !!(nt->FileHeader.Characteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE);
@@ -153,6 +179,7 @@ int start_rust(void)
         WINELIB_BRIDGE_VERSION, WINELIB_TAG, WINELIB_COUNT, GetCurrentThreadId(), 1,
         (uintptr_t)create_worker, WINELIB_CALLBACKS, laa, { WINELIB_DISPATCHERS }
     };
+#endif
     status = __wine_unix_call_dispatcher(__wine_unixlib_handle, 0, &args);
     if (status || GetCurrentThreadId() != args.windows_tid) {
         fprintf(stderr, "WoW64 Rust startup failed: %#lx (check paired bindings and memory policy)\n", (ULONG)status);

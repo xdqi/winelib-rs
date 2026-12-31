@@ -71,7 +71,17 @@ static const struct wine_preload_info preload_table[] = {
 __attribute__((used, visibility("default")))
 const struct wine_preload_info *wine_main_preload_info = preload_table;
 
+#ifdef WINELIB_PE64
+extern int (*const __wine_unix_call_funcs[3])(void *);
+#define WINELIB_HOST_FUNCS __wine_unix_call_funcs
+#define WINELIB_PE_SUBDIR "x86_64-windows"
+#define WINELIB_WINE_ARCH "win64"
+#else
 extern int (*const __wine_unix_call_wow64_funcs[3])(void *);
+#define WINELIB_HOST_FUNCS __wine_unix_call_wow64_funcs
+#define WINELIB_PE_SUBDIR "i386-windows"
+#define WINELIB_WINE_ARCH "wow64"
+#endif
 extern const unsigned char guest_begin[], guest_end[];
 #ifdef CONSTRAINED
 extern int winelib_prepare_image(void);
@@ -95,17 +105,17 @@ static void cleanup_guest(void)
 static int macos_wow64_entry(void *arg)
 {
     cleanup_guest();
-    return __wine_unix_call_wow64_funcs[0](arg);
+    return WINELIB_HOST_FUNCS[0](arg);
 }
 
 static int macos_wow64_cb(void *arg)
 {
-    return __wine_unix_call_wow64_funcs[1](arg);
+    return WINELIB_HOST_FUNCS[1](arg);
 }
 
 static int macos_wow64_worker(void *arg)
 {
-    return __wine_unix_call_wow64_funcs[2](arg);
+    return WINELIB_HOST_FUNCS[2](arg);
 }
 
 static int (*const macos_wow64_funcs[3])(void *) = {
@@ -124,10 +134,10 @@ static const struct ticket *bind_application(void)
 {
     Dl_info owner;
     if (!dladdr((const void *)(uintptr_t)bind_application, &owner) ||
-        !owned(__wine_unix_call_wow64_funcs, owner.dli_fbase))
+        !owned(WINELIB_HOST_FUNCS, owner.dli_fbase))
         return NULL;
     for (int i = 0; i < 3; i++)
-        if (!owned((const void *)(uintptr_t)__wine_unix_call_wow64_funcs[i], owner.dli_fbase))
+        if (!owned((const void *)(uintptr_t)WINELIB_HOST_FUNCS[i], owner.dli_fbase))
             return NULL;
 
     /* Carve the single read-only ticket page inside the 64 KiB gap below
@@ -317,7 +327,7 @@ int main(int argc, char **argv)
         return 1;
     }
     if (prepare_guest(ticket) < 0) {
-        perror("winelib: cannot prepare PE32 guest image");
+        perror("winelib: cannot prepare PE guest image");
         return 1;
     }
     void *nt = winelib_load_ntdll("x86_64-unix");
@@ -379,7 +389,7 @@ int main(int argc, char **argv)
                 char dll_dir[PATH_MAX];
                 struct stat st;
                 const char *dsep = !strcmp(exe_real, "/") ? "" : "/";
-                if (snprintf(dll_dir, sizeof(dll_dir), "%s%si386-windows", exe_real, dsep) < (int)sizeof(dll_dir) &&
+                if (snprintf(dll_dir, sizeof(dll_dir), "%s%s" WINELIB_PE_SUBDIR, exe_real, dsep) < (int)sizeof(dll_dir) &&
                     !stat(dll_dir, &st) && S_ISDIR(st.st_mode)) {
                     if (setenv("WINEDLLPATH", exe_real, 0)) {
                         free(exe_real);
@@ -393,7 +403,7 @@ int main(int argc, char **argv)
     }
 
     char **args = calloc((size_t)argc + 2, sizeof(*args));
-    if (!args || setenv("WINEARCH", "wow64", 0) || setenv("WINELOADERNOEXEC", "1", 1)) {
+    if (!args || setenv("WINEARCH", WINELIB_WINE_ARCH, 0) || setenv("WINELOADERNOEXEC", "1", 1)) {
         free(args);
         cleanup_guest();
         return 1;

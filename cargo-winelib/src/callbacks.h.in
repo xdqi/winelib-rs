@@ -15,7 +15,11 @@ static int winelib_cb_region(const void *p, size_t bytes, DWORD protection)
  * to report a failure. Even void entries require an explicit completion. */
 static void winelib_cb_call(uint64_t *packet, uint64_t maximum)
 {
+#ifdef WINELIB_PE64
+    uint64_t completed = WINELIB_CB_ACK ^ packet[2];
+#else
     uint64_t completed = WINELIB_CB_ACK | packet[2];
+#endif
     LONG status = __wine_unix_call_dispatcher(__wine_unixlib_handle, 1, packet);
     if (status || packet[2] != completed || packet[3] > maximum) {
         char message[] = "winelib: WoW64 callback failed, status 0x00000000\n";

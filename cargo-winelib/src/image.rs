@@ -479,15 +479,18 @@ pub fn single_verifier(stage: &Path, selection: Selection) -> Result<()> {
     let base = selection.base().ok_or("expected a constrained image")?;
     let app = stage.join("app");
     let mut files = Vec::new();
-    if app.join("i386-windows").is_dir() {
-        for entry in fs::read_dir(app.join("i386-windows"))? {
-            files.push(format!(
-                "i386-windows/{}",
-                entry?.file_name().to_str().ok_or("invalid DLL name")?
-            ));
+    for subdir in ["i386-windows", "x86_64-windows"] {
+        let dir = app.join(subdir);
+        if dir.is_dir() {
+            for entry in fs::read_dir(&dir)? {
+                files.push(format!(
+                    "{subdir}/{}",
+                    entry?.file_name().to_str().ok_or("invalid DLL name")?
+                ));
+            }
         }
-        files.sort();
     }
+    files.sort();
     let mut config = format!(
         "#define SINGLE_ELF 1\n#define IMAGE_BASE {base:#x}UL\n#define IMAGE_LIMIT {:#x}UL\n#define WOW64 {}\n",
         if selection.memory == "low31" { 0x7fff_ffffu64 } else { 0xffff_ffff },

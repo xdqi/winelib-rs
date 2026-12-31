@@ -159,6 +159,10 @@ impl Selection {
         matches!(self.target, "wow64" | "dual")
     }
 
+    pub fn is_macos_pe64(self) -> bool {
+        cfg!(target_os = "macos") && self.target == "x86_64"
+    }
+
     pub fn arch(self) -> Target {
         if self.target == "i386" {
             Target::I386
@@ -195,7 +199,7 @@ impl Selection {
     }
 
     pub fn check_artifact(self, file: &Path) -> Result<bool> {
-        self.check_symbols(file, self.target == "wow64", false)
+        self.check_symbols(file, self.target == "wow64" || self.is_macos_pe64(), false)
     }
 
     pub fn check_symbols(self, file: &Path, dynamic: bool, linked: bool) -> Result<bool> {
@@ -236,6 +240,9 @@ impl Selection {
         if self.has_wow64() && !lines.contains(&"__wine_unix_call_wow64_funcs") {
             return Err("missing WoW64 Unix table; use #[winelib::main]".into());
         }
+        if self.is_macos_pe64() && !lines.contains(&"__wine_unix_call_funcs") {
+            return Err("missing PE64 Unix table; use #[winelib::main]".into());
+        }
         if self.is_dual() {
             if !lines.contains(&"winelib_dual_select") {
                 return Err("missing dual selection entry; use #[winelib::main]".into());
@@ -246,7 +253,7 @@ impl Selection {
                     format!("missing dual Rust entry {rust_entry}; use #[winelib::main]").into(),
                 );
             }
-        } else if self.target != "wow64" && !lines.contains(&"main") {
+        } else if self.target != "wow64" && !self.is_macos_pe64() && !lines.contains(&"main") {
             return Err("missing native main; use #[winelib::main]".into());
         }
         Ok(!markers.is_empty())
@@ -283,5 +290,78 @@ impl Selection {
             );
         }
         Ok(count != 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_policy_and_laa_rules() {
+        for memory in ["native", "low31", "low32"] {
+            let sel = Selection::new(Some("x86_64"), Some(memory), None).unwrap();
+            assert_eq!(sel.target, "x86_64");
+            assert_eq!(sel.memory, memory);
+            assert!(!sel.laa);
+            assert!(!sel.has_wow64());
+            assert_eq!(sel.is_macos_pe64(), cfg!(target_os = "macos"));
+            for laa in [false, true] {
+                assert!(Selection::new(Some("x86_64"), Some(memory), Some(laa)).is_err());
+            }
+        }
+        let wow = Selection::new(Some("wow64"), Some("mixed"), Some(false)).unwrap();
+        assert!(wow.has_wow64());
+        assert!(!wow.laa);
+        assert!(!wow.is_macos_pe64());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_pe64_symbol_validation_requires_unix_table_without_main() {
+        let dir = env::temp_dir().join(format!("winelib-sel-sym-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let src = dir.join("bridge.c");
+        let dylib = dir.join("libbridge.dylib");
+
+        let sel = Selection::new(Some("x86_64"), Some("native"), None).unwrap();
+        assert!(sel.is_macos_pe64());
+
+        // Valid PE64 Unix bridge module: marker + __wine_unix_call_funcs, no `main`.
+        let marker = sel.marker();
+        fs::write(
+            &src,
+            format!(
+                "int {marker} = 0;\nvoid *const __wine_unix_call_funcs[3] = {{0}};\n"
+            ),
+        )
+        .unwrap();
+        let status = Command::new("cc")
+            .args(["-arch", "x86_64", "-shared"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&dylib)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(sel.check_artifact(&dylib).unwrap());
+
+        // Missing __wine_unix_call_funcs must be rejected even if `main` exists.
+        fs::write(&src, format!("int {marker} = 0;\nint main(void) {{ return 0; }}\n")).unwrap();
+        let status = Command::new("cc")
+            .args(["-arch", "x86_64", "-shared"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&dylib)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(sel
+            .check_artifact(&dylib)
+            .unwrap_err()
+            .to_string()
+            .contains("missing PE64 Unix table"));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

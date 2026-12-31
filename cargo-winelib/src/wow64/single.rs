@@ -1,6 +1,6 @@
 //! Link the Rust staticlib twice: first discover callbacks, then embed the
 //! matching PE32 and check the final ELF before publishing either artifact.
-use super::{check, check_exe, image, Selection};
+use super::{check, check_exe, check_pe64_exe, image, Selection};
 use crate::{manifest, Result};
 use image::{half, range, word};
 use std::{fs, path::Path, process::Command};
@@ -11,6 +11,7 @@ pub(super) fn package(
     archive: &Path,
     selection: Selection,
     mut guest: Command,
+    pe64: bool,
 ) -> Result<()> {
     fs::write(stage.join("host.c"), include_str!("host.c"))?;
     fs::write(stage.join("ntdll.h"), include_str!("../ntdll.h"))?;
@@ -24,6 +25,9 @@ pub(super) fn package(
     // against a build-time Wine.
     #[cfg(not(target_os = "macos"))]
     let link = |out: &Path, offset: usize| -> Result<()> {
+        if pe64 {
+            return Err("PE64 single packaging is only supported on macOS".into());
+        }
         let mut cmd = Command::new("cc");
         cmd.current_dir(stage)
             .args([
@@ -70,6 +74,9 @@ pub(super) fn package(
                 "-Wl,-data_const",
             ])
             .arg(format!("-DTICKET_OFFSET={offset}u"));
+        if pe64 {
+            cmd.arg("-DWINELIB_PE64");
+        }
         match selection.base() {
             None => {
                 cmd.args([
@@ -115,18 +122,22 @@ pub(super) fn package(
     let first = stage.join("discovery");
     fs::write(&template, [])?;
     link(&first, 0)?;
-    manifest::generate(&first, stage)?;
+    manifest::generate_for(&first, stage, pe64)?;
     check(&mut guest)?;
-    check_exe(&template, selection.laa)?;
+    if pe64 {
+        check_pe64_exe(&template)?;
+    } else {
+        check_exe(&template, selection.laa)?;
+    }
     let offset = ticket_offset(&fs::read(template)?)?;
     let output = stage.join("app").join(format!("{name}.dll"));
     link(&output, offset)?;
     image::check_single(&output, selection)?;
     let final_dir = stage.join("final");
     fs::create_dir(&final_dir)?;
-    manifest::generate(&output, &final_dir)?;
+    manifest::generate_for(&output, &final_dir, pe64)?;
     if fs::read(stage.join("callbacks.h"))? != fs::read(final_dir.join("callbacks.h"))? {
-        return Err("WoW64 callback manifest changed after embedding PE32".into());
+        return Err("Winelib callback manifest changed after embedding PE".into());
     }
     Ok(())
 }

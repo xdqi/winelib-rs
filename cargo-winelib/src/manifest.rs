@@ -10,10 +10,15 @@ use std::{collections::BTreeSet, fmt::Write, fs, path::Path};
 mod wire;
 use wire::{__CallbackDescriptor as Descriptor, kind};
 
-pub(crate) fn generate(so: &Path, stage: &Path) -> Result<()> {
-    let elf = fs::read(so)?;
-    let records = discover(&elf).map_err(|e| format!("{}: WoW64 callbacks: {e}", so.display()))?;
-    fs::write(stage.join("callbacks.h"), render(&records)?)?;
+pub fn generate(so: &Path, stage: &Path) -> Result<()> {
+    generate_for(so, stage, false)
+}
+
+pub fn generate_for(object: &Path, out: &Path, pe64: bool) -> Result<()> {
+    let image = fs::read(object)?;
+    let records =
+        discover(&image).map_err(|e| format!("{}: WoW64 callbacks: {e}", object.display()))?;
+    fs::write(out.join("callbacks.h"), render(&records, pe64)?)?;
     Ok(())
 }
 
@@ -248,7 +253,7 @@ fn c_type(code: u8) -> &'static str {
     }
 }
 
-fn entry(c: &mut String, index: usize, info: Descriptor) -> Result<()> {
+fn entry(c: &mut String, index: usize, info: Descriptor, pe64: bool) -> Result<()> {
     let ret = info.0[4];
     let n = info.0[5] as usize;
     let args = &info.0[8..8 + n];
@@ -263,11 +268,15 @@ fn entry(c: &mut String, index: usize, info: Descriptor) -> Result<()> {
         }
         write!(c, "{} a{i}", c_type(code))?;
     }
+    let packet = if pe64 {
+        wire::packet_64(index, n)
+    } else {
+        wire::packet(index, n)
+    };
     writeln!(
         c,
-        ")\n{{\n    uint64_t p[{}] = {{ {:#x}ULL, {:#x}ULL, (uintptr_t)winelib_cb_{index}, 0 }};",
+        ")\n{{\n    uint64_t p[{}] = {{ {packet:#x}ULL, {:#x}ULL, (uintptr_t)winelib_cb_{index}, 0 }};",
         n + 4,
-        wire::packet(index, n),
         info.id()
     )?;
     for (i, &code) in args.iter().enumerate() {
@@ -278,6 +287,7 @@ fn entry(c: &mut String, index: usize, info: Descriptor) -> Result<()> {
                 continue;
             }
             kind::CONST | kind::MUT | kind::HANDLE => "uintptr_t",
+            kind::USIZE | kind::ISIZE if pe64 => "uintptr_t",
             kind::U8 | kind::I8 | kind::BOOL => "uint8_t",
             kind::U16 | kind::I16 => "uint16_t",
             kind::U64 | kind::I64 => "uint64_t",
@@ -291,6 +301,7 @@ fn entry(c: &mut String, index: usize, info: Descriptor) -> Result<()> {
         kind::U8 | kind::I8 => "UINT8_MAX",
         kind::U16 | kind::I16 => "UINT16_MAX",
         kind::U64 | kind::I64 | kind::F64 => "UINT64_MAX",
+        kind::USIZE | kind::ISIZE | kind::CONST | kind::MUT | kind::HANDLE if pe64 => "UINT64_MAX",
         _ => "UINT32_MAX",
     };
     writeln!(c, "    winelib_cb_call(p, {max});")?;
@@ -304,7 +315,7 @@ fn entry(c: &mut String, index: usize, info: Descriptor) -> Result<()> {
     Ok(())
 }
 
-fn render(records: &[Descriptor]) -> Result<String> {
+fn render(records: &[Descriptor], pe64: bool) -> Result<String> {
     let n = records.len();
     let mut c = String::new();
     if n > 1 {
@@ -318,7 +329,7 @@ fn render(records: &[Descriptor]) -> Result<String> {
         let address = if info == Descriptor::ANCHOR {
             "0".into()
         } else {
-            entry(&mut c, i, info)?;
+            entry(&mut c, i, info, pe64)?;
             format!("(uintptr_t)winelib_cb_{i}")
         };
         let bytes = info.0.map(|b| b.to_string()).join(",");
@@ -326,13 +337,20 @@ fn render(records: &[Descriptor]) -> Result<String> {
         writeln!(entries, "        [{i}] = {address},")?;
         writeln!(checks, "    if (dispatch[{i}] != {address}) return 0;")?;
     }
-    let [version, size, _, stride] = wire::header(n);
+    let [version, size, _, stride] = if pe64 {
+        wire::header_64(n)
+    } else {
+        wire::header(n)
+    };
+    let entry_ty = if pe64 { "uint64_t" } else { "uint32_t" };
+    let ptr_bytes = if pe64 { 8 } else { 4 };
+    let arch_label = if pe64 { "PE64" } else { "PE32" };
     writeln!(
         c,
         r#"static const struct {{
     uint32_t version, bytes, count, stride;
-    struct {{ uint8_t descriptor[{stride}]; uint32_t entry; }} rows[{n}];
-    uint32_t dispatch[{n}];
+    struct {{ uint8_t descriptor[{stride}]; {entry_ty} entry; }} rows[{n}];
+    {entry_ty} dispatch[{n}];
 }} winelib_cb_manifest = {{
     {version}u, {size}u, {n}u, {stride}u,
     {{
@@ -340,16 +358,16 @@ fn render(records: &[Descriptor]) -> Result<String> {
     {{
 {entries}    }}
 }};
-_Static_assert(sizeof(void *) == 4 && sizeof(winelib_cb_manifest) == {size}, "invalid PE32 callback layout");
+_Static_assert(sizeof(void *) == {ptr_bytes} && sizeof(winelib_cb_manifest) == {size}, "invalid {arch_label} callback layout");
 /* Read back the relocated vector. Comparing the two copies alone cannot
  * detect a permutation applied to both. Rust checks each corresponding row. */
-static uint32_t winelib_cb_checked(void)
+static {entry_ty} winelib_cb_checked(void)
 {{
     if (!winelib_cb_region(&winelib_cb_manifest, {size}, PAGE_READONLY)) return 0;
     /* Rust must not infer a longer readable extent from a corrupted header. */
     const volatile uint32_t *bytes = &winelib_cb_manifest.bytes;
     if (*bytes != sizeof(winelib_cb_manifest)) return 0;
-    const volatile uint32_t *dispatch = winelib_cb_manifest.dispatch;
+    const volatile {entry_ty} *dispatch = winelib_cb_manifest.dispatch;
 {checks}    for (unsigned i = 0; i < {n}; ++i) {{
         uintptr_t entry = dispatch[i];
         if (entry && !winelib_cb_region((const void *)entry, 1, PAGE_EXECUTE_READ)) return 0;
@@ -588,5 +606,44 @@ mod macho_tests {
         reject(&|b| put_u32(b, 152, 0x2000)); // offset past segment file_end
         reject(&|b| put_name(b, 104, b"__other")); // missing __winelib_cb
         reject(&|b| put_name(b, 256, b"__other")); // missing __winelib_ad
+    }
+
+    #[test]
+    fn renders_pe64_and_pe32_callback_manifests() {
+        let mut handle_rec = [0u8; wire::SIZE];
+        handle_rec[..4].copy_from_slice(&wire::VERSION.to_le_bytes());
+        handle_rec[4] = kind::HANDLE;
+        handle_rec[5] = 2;
+        handle_rec[8] = kind::ISIZE;
+        handle_rec[9] = kind::CONST;
+        handle_rec[32] = 7;
+        handle_rec[40] = 8;
+        let records = [Descriptor(handle_rec), Descriptor::ANCHOR];
+
+        let pe32 = render(&records, false).unwrap();
+        let [v32, size32, count32, stride32] = wire::header(2);
+        assert!(pe32.contains(&format!("{v32}u, {size32}u, {count32}u, {stride32}u")));
+        assert!(pe32.contains(&format!("{:#x}ULL", wire::packet(0, 2))));
+        assert!(pe32.contains("uint32_t entry;"));
+        assert!(pe32.contains("uint32_t dispatch[2];"));
+        assert!(pe32.contains(&format!("sizeof(void *) == 4 && sizeof(winelib_cb_manifest) == {size32}")));
+        assert!(pe32.contains("static uint32_t winelib_cb_checked(void)"));
+        assert!(pe32.contains("p[4] = (uint32_t)a0;"));
+        assert!(pe32.contains("p[5] = (uintptr_t)a1;"));
+        assert!(pe32.contains("winelib_cb_call(p, UINT32_MAX);"));
+
+        let pe64 = render(&records, true).unwrap();
+        let [v64, size64, count64, stride64] = wire::header_64(2);
+        assert_eq!(size64, 16 + (48 + 16) * 2);
+        assert!(pe64.contains(&format!("{v64}u, {size64}u, {count64}u, {stride64}u")));
+        assert!(pe64.contains(&format!("{:#x}ULL", wire::packet_64(0, 2))));
+        assert!(pe64.contains("uint64_t entry;"));
+        assert!(pe64.contains("uint64_t dispatch[2];"));
+        assert!(pe64.contains(&format!("sizeof(void *) == 8 && sizeof(winelib_cb_manifest) == {size64}")));
+        assert!(pe64.contains("static uint64_t winelib_cb_checked(void)"));
+        assert!(pe64.contains("const volatile uint64_t *dispatch = winelib_cb_manifest.dispatch;"));
+        assert!(pe64.contains("p[4] = (uintptr_t)a0;"));
+        assert!(pe64.contains("p[5] = (uintptr_t)a1;"));
+        assert!(pe64.contains("winelib_cb_call(p, UINT64_MAX);"));
     }
 }
