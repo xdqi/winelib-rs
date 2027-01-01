@@ -1,4 +1,4 @@
-//! Procedural macros for [winelib](https://docs.rs/winelib/0.2.0/winelib/).
+//! Procedural macros for [winelib](https://docs.rs/winelib/0.3.0/winelib/).
 //!
 //! Applications should depend on `winelib`, **not** directly on this crate.
 //! The runtime re-exports the implementation appropriate for the application,
@@ -6,8 +6,8 @@
 //!
 //! | Application spelling | Purpose |
 //! | --- | --- |
-//! | `#[winelib::main]` | [Native entry](native_main) or [WoW64 entry](wow64_main) |
-//! | `#[winelib::callback]` | [Native function](native_callback) or [WoW64 token](wow64_callback) |
+//! | `#[winelib::main]` | [Native](native_main), [WoW64](wow64_main), [PE64](pe64_main), [AArch64](aarch64_main), or [dual](dual_main) / [ARM64 dual](dual_arm64_main) entry |
+//! | `#[winelib::callback]` | [Native function](native_callback) or [WoW64](wow64_callback) / [PE64](pe64_callback) / [AArch64](aarch64_callback) token |
 //! | `#[winelib::for_abi(win32, win64)]` | Select the Windows ABI, not the Rust pointer width |
 //! | `#[winelib::implement(...)]` | [Implement generated COM interfaces](implement) |
 //! | `winelib::abi!(...)` | [Initialize a projected record](abi!) |
@@ -16,7 +16,7 @@
 //! The standalone [`macro@callback`] has no runtime scope check. It is not
 //! the application callback selected by `winelib`.
 //!
-//! The macros themselves are MIT-licensed. The [runtime linking exception](https://github.com/xdqi/winelib-rs/blob/v0.2.0/LICENSE)
+//! The macros themselves are MIT-licensed. The [runtime linking exception](https://github.com/xdqi/winelib-rs/blob/v0.3.0/LICENSE)
 //! covers the Wine entry points and callback adapters they emit, not your
 //! own function bodies.
 
@@ -287,9 +287,10 @@ pub fn dual_main(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Enter a paired PE64 (`x86_64` / ARM64EC) Rust application through its generated PE64 bridge.
 ///
 /// Use `#[winelib::main] fn main()` in the final application. Generate the
-/// bindings with `winelib_bindgen::builder().write()` or `app().write()` in
-/// `build.rs`; the attribute includes them and installs the matching entry
-/// table. Return `()`, `i32` or a `Result` of either with a debuggable error.
+/// bindings with `winelib_bindgen::app().write()` (included automatically) or
+/// `winelib_bindgen::builder().write()` (include `bindings.rs` in your own
+/// module); the attribute installs the matching PE64 entry table. Return `()`,
+/// `i32` or a `Result` of either with a debuggable error.
 #[proc_macro_attribute]
 pub fn pe64_main(attr: TokenStream, item: TokenStream) -> TokenStream {
     entry(attr, item, EntryKind::Pe64)

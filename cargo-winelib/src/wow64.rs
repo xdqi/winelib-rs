@@ -48,11 +48,7 @@ fn find_mingw_gcc_in(name: &str, path: Option<&OsStr>, extra_bins: &[PathBuf]) -
     try_find_mingw_gcc_in(name, path, extra_bins).unwrap_or_else(|| PathBuf::from(name))
 }
 
-fn find_mingw_gcc_any_in(
-    names: &[&str],
-    path: Option<&OsStr>,
-    extra_bins: &[PathBuf],
-) -> PathBuf {
+fn find_mingw_gcc_any_in(names: &[&str], path: Option<&OsStr>, extra_bins: &[PathBuf]) -> PathBuf {
     for &name in names {
         if let Some(found) = try_find_mingw_gcc_in(name, path, extra_bins) {
             return found;
@@ -356,9 +352,11 @@ pub(crate) fn check_pe_exe(path: &Path, pe_arch: PeArch, laa: bool) -> Result<()
     let flags = pe_characteristics_for(path, pe_arch)?
         .ok_or_else(|| format!("invalid {} launcher", pe_arch.label()))?;
     if flags & 0x2002 != 2 {
-        return Err(
-            format!("invalid {} launcher characteristics {flags:#x}", pe_arch.label()).into(),
-        );
+        return Err(format!(
+            "invalid {} launcher characteristics {flags:#x}",
+            pe_arch.label()
+        )
+        .into());
     }
     if !pe_arch.is_pe64() && (flags & 0x20 != 0) != laa {
         return Err(
@@ -647,7 +645,10 @@ fn contents(app: &Path, layout: Layout<'_>) -> Result<String> {
                     continue;
                 }
             }
-            if matches!(layout, Layout::DualArm64) && dir == "aarch64-unix" && name == "winelib_bridge_ec.so" {
+            if matches!(layout, Layout::DualArm64)
+                && dir == "aarch64-unix"
+                && name == "winelib_bridge_ec.so"
+            {
                 let expected = "winelib_bridge.so";
                 if !file_kind.is_symlink() || fs::read_link(file.path())? != Path::new(expected) {
                     return Err("unexpected ARM64 dual bridge symlink entry".into());
@@ -1170,7 +1171,7 @@ mod tests {
         }
         let path_val = env::join_paths([on_path.as_path()]).unwrap();
         assert_eq!(
-            find_mingw_gcc_priority_in(&[tool], &[prio.clone()], Some(&path_val), &[]),
+            find_mingw_gcc_priority_in(&[tool], std::slice::from_ref(&prio), Some(&path_val), &[]),
             prio.join(tool)
         );
         fs::remove_dir_all(dir).unwrap();

@@ -415,7 +415,8 @@ mod tests {
         assert!(opt_code.contains("::winelib::thread::active_native()"));
         assert!(opt_code.contains("available: u32"));
         assert!(opt_code.contains("Callback64<"));
-        assert!(opt_code.contains("pub unsafe fn scale(&self, arg0: isize, arg1: usize) -> Option<isize>"));
+        assert!(opt_code
+            .contains("pub unsafe fn scale(&self, arg0: isize, arg1: usize) -> Option<isize>"));
         assert!(!opt_code.contains("Ptr32") && !opt_code.contains("ConstPtr32"));
         assert!(!opt_code.contains("allow(dead_code)"));
         assert!(!opt_code.contains("pub fn close("));

@@ -228,10 +228,7 @@ fn scope(tid: u32, f: impl FnOnce()) -> bool {
         target_arch = "aarch64"
     ))]
     {
-        if matches!(
-            active_backend(),
-            Some(Backend::Win64 | Backend::Aarch64)
-        ) {
+        if matches!(active_backend(), Some(Backend::Win64 | Backend::Aarch64)) {
             let Ok(base) = crate::low::map(crate::stack::MAPPING) else {
                 return false;
             };
@@ -362,8 +359,7 @@ impl ThreadExit {
             if n == 0 {
                 return false;
             }
-            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-            {
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
             fatal(format_args!("cannot synchronize with Wine worker exit"));

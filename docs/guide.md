@@ -4,10 +4,10 @@
 
 ## Quick start
 
-On Linux x86-64 GNU with Rust 1.93 or later, install the Cargo subcommand for your own project:
+On Linux (x86-64 or AArch64 GNU) or macOS (x86-64) with Rust 1.93 or later, install the Cargo subcommand for your own project:
 
 ```sh
-cargo install cargo-winelib --version 0.2.0 --locked
+cargo install cargo-winelib --version 0.3.0 --locked
 ```
 
 Add `winelib` and `winelib-bindgen` as shown in [Using native Winelib from another package](#using-native-winelib-from-another-package) or [WoW64 application calls](#application-calls). `winelib` re-exports the macros from `winelib-macros`; no separate macro dependency is needed.
@@ -21,7 +21,7 @@ cargo check --locked --manifest-path hello-wine/Cargo.toml
 cargo build --locked --manifest-path hello-wine/Cargo.toml
 ```
 
-To link a runnable application, install a C compiler and GNU binutils — no Wine installation or Wine development packages are needed at build time. Running an application requires a runtime-only Wine installation. The optional `run` command also expects a merged-/usr layout, Bash, coreutils, iproute2, bubblewrap, an available UTF-8 locale and permission to create unprivileged namespaces. From a trusted checkout:
+To link a runnable application, install a C compiler and GNU binutils on Linux (or Clang/Xcode CLT on macOS) — no Wine installation or Wine development packages are needed at build time. Running an application requires a runtime-only Wine installation. On Linux, the optional `run` command also expects a merged-/usr layout, Bash, coreutils, iproute2, bubblewrap, an available UTF-8 locale and permission to create unprivileged namespaces; on macOS it uses `sandbox-exec` instead of bubblewrap. From a trusted checkout:
 
 ```sh
 cargo build --locked --workspace
@@ -42,21 +42,30 @@ Explicit overrides are fail-closed (no fallback on an empty or invalid path) in 
 WINELIB_WINE_ROOT=/opt/wine-staging cargo winelib run --manifest-path hello-wine/Cargo.toml --frozen
 ```
 
-Without an override, runtime discovery checks `PATH` (`wine64`, then `wine`, per directory), then `/opt/wine-devel`, `/opt/wine-staging`, `/opt/wine-stable`, and finally the distribution library directories (`/usr/lib/<arch>-linux-gnu/wine`, `/usr/lib64/wine` or `/usr/lib32/wine`, `/usr/lib/wine`).
+Without an override, runtime discovery checks `PATH` (`wine64`, then `wine`, per directory), then `/opt/wine-devel`, `/opt/wine-staging`, `/opt/wine-stable`, and finally the distribution library directories (`/usr/lib/<arch>-linux-gnu/wine`, `/usr/lib64/wine` or `/usr/lib32/wine`, `/usr/lib/wine`). On macOS it also resolves Homebrew symlinks and `/Applications/Wine {Devel,Staging,Stable,Crossover}.app/Contents/Resources/wine`.
 
-No `winegcc`, `winebuild`, `libwinecrt0.a`, Unix `lib<dll>.a` import libraries or host `bin/wineboot` script is needed. `run` initializes isolated prefixes through `"$WINELOADER" wineboot -u` and requires only the runtime loader, `wineserver`, `<arch>-unix/ntdll.so` and PE modules. The sandbox uses the selected runtime, not the host's usual Wine prefix. For installations outside `/usr`, it mounts the Wine executables, Wine library directories and `share/wine` read-only, not the whole prefix. Uninstalled Wine build trees are not supported.
+No `winegcc`, `winebuild`, `libwinecrt0.a`, Unix `lib<dll>.a` import libraries or host `bin/wineboot` script is needed. `run` initializes isolated prefixes through `"$WINELOADER" wineboot -u` and requires only the runtime loader, `wineserver`, `<arch>-unix/ntdll.so` and PE modules (plus FEX `libarm64ecfex.dll` / `libwow64fex.dll` for x86/x86-64 PE targets on Linux AArch64). The sandbox uses the selected runtime, not the host's usual Wine prefix. On Linux, for installations outside `/usr`, `bwrap` mounts the Wine executables, Wine library directories and `share/wine` read-only, not the whole prefix. Uninstalled Wine build trees are not supported.
 
 ### Selecting the ABI and memory policy
 
-| `--target` | Linux target | Windows calls | `--memory` (default first) |
+| `--target` | Host Rust target | Windows calls | `--memory` (default first) |
 | --- | --- | --- | --- |
-| `x86_64` | x86_64-unknown-linux-gnu | direct Win64 | `native`, `low31`, `low32` |
-| `i386` | i686-unknown-linux-gnu | direct Win32 | `native` |
-| `wow64` | x86_64-unknown-linux-gnu | PE32 via WoW64 | `mixed`, `low31`, `low32` |
+| `x86_64` | `x86_64-unknown-linux-gnu` | direct Win64 | `native`, `low31`, `low32` |
+| `x86_64` | `x86_64-apple-darwin` | PE64 via paired bridge | `native`, `low31`\*, `low32`\* |
+| `x86_64` | `aarch64-unknown-linux-gnu` | ARM64EC PE64 via paired bridge | `mixed`, `low31`, `low32` |
+| `aarch64` | `aarch64-unknown-linux-gnu` | native ARM64 PE64 via paired bridge | `mixed`, `low31`, `low32` |
+| `i386` | `i686-unknown-linux-gnu` | direct Win32 | `native` |
+| `wow64` | `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` | PE32 via WoW64 | `mixed`, `low31`, `low32` |
+| `wow64` | `x86_64-apple-darwin` | PE32 via WoW64 | `mixed`, `low31`\*, `low32`\* |
+| `dual` | `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` | runtime-selected Win64 / WoW64 (and ARM64 on AArch64) | `mixed`, `low31`, `low32` |
+
+\*On macOS (`x86_64-apple-darwin`), `low31` and `low32` require `--single-elf`, and `--target x86_64` rejects `--memory mixed`.
 
 An explicit target resets the policy to its default unless you also specify
 `--memory`. Without a target, `cargo winelib` uses the effective development
-selection in the package directory, falling back to `x86_64/native`. A memory
+selection in the package directory, falling back to the host default
+(`x86_64/native` on Linux/macOS x86-64, `i386/native` on Linux i686, and
+`x86_64/mixed` on Linux AArch64). A memory
 option overrides just the policy. Use a package manifest, not a virtual workspace.
 Resolve relative arguments from the invocation directory. `cargo winelib` runs
 Cargo metadata and builds offline. Run `cargo fetch` first, or `cargo fetch
@@ -72,11 +81,14 @@ WINELIB_MEMORY = "low32"
 ```
 
 The environment takes precedence. In rust-analyzer use `rust-analyzer.cargo.extraEnv`
-with the same pair. Plain Cargo defaults to the native ABI of its Rust target.
+with the same pair. Plain Cargo defaults to the host target's default backend
+(`x86_64/native` on Linux/macOS x86-64, `i386/native` on Linux i686, and
+ARM64EC `x86_64/mixed` on Linux AArch64).
 Run it **from the project**: `--manifest-path` alone does not change Cargo config
 search. A feature enables runtime support; it does not select an ABI.
-A package directly using `cfg(winelib_target = "wow64")`, `winelib_memory` or
-`winelib_pointer_width` (`"32"` or `"64"`) must call `winelib_bindgen::configure()`
+A package directly using `cfg(winelib_target = ...)`, `winelib_memory`,
+`winelib_pointer_width` (`"32"`, `"64"` or `"dual"`), `winelib_app` or
+`winelib_pe64` must call `winelib_bindgen::configure()`
 from its own build script. Application generation does this automatically.
 Crates just using attributes or existing bindings need no build script.
 Neither the Windows pointer width nor the memory policy changes Rust's `usize`.
@@ -89,14 +101,16 @@ rustup target add i686-unknown-linux-gnu
 cargo winelib run --target i386 --manifest-path hello-wine/Cargo.toml --release --frozen
 ```
 
-## Single-ELF startup (experimental)
+## Single-ELF / single-Mach-O startup (experimental)
 
 Add `--single-elf` to `build` or `run` to package the Rust application and
-its bootstrap as one directly executable Linux ELF. No application launcher,
-`.exe.so`, PE32 bridge DLL or Unix application DSO is needed at runtime. The
+its bootstrap as one directly executable binary (ELF on Linux x86-64/i386/AArch64,
+Mach-O on macOS x86-64). No separate application launcher,
+`.exe.so`, PE bridge DLL or Unix application DSO is needed at runtime. The
 `.dll` suffix preserves Wine's native module name lookup; it does **not**
 mean this is a DLL to load in Windows. Use the normal tool prerequisites for
-the selected ABI, GNU binutils, GCC and glibc on Linux x86 with 4 KiB pages.
+the selected ABI (on Linux: GNU binutils, GCC and glibc with 4 KiB pages; on
+macOS: Clang/Xcode CLT, `shasum` and CommonCrypto).
 
 ```sh
 cargo winelib run --single-elf --target x86_64 --manifest-path hello-wine/Cargo.toml --release --frozen
@@ -128,26 +142,62 @@ prefix. Use `cargo winelib run --single-elf` for the disposable sandbox.
   stages separate business DLLs under `i386-windows/`; the example's provider
   test uses the isolated runner's `Z:\app` layout.
 - All supported memory selections apply, including fixed-address `low31` and
-  `low32` with the [extra checks](#wow64-runtime) and OpenSSL development
-  files. This is not a self-contained Wine distribution, and no Wine path or
-  ELF runpath is baked into the executable; the Wine runtime is resolved at
-  launch. Tested on WineHQ Staging 12.0-rc3 only.
+  `low32` (requiring OpenSSL development headers on Linux; on macOS, `low31`
+  and `low32` require `--single-elf` and use CommonCrypto/`shasum`). On macOS
+  paired targets, the embedded PE bootstrap is unpacked to a temporary file
+  rather than Linux `memfd`. This is not a self-contained Wine distribution,
+  and no Wine path or runpath is baked into the executable; the Wine runtime
+  is resolved at launch.
+
+## Dual-target, macOS, and Linux ARM64 targets
+
+- **`--target dual` (Linux x86-64 and Linux AArch64):** Compiles multiple
+  Windows backends into one ELF64 application so user code can select the
+  active backend in Linux before Wine loads `ntdll.so`. Enable
+  `winelib = { version = "0.3.0", features = ["wow64"] }`, generate bindings
+  with `winelib_bindgen::app()` in `build.rs`, and return `winelib::Launch`
+  (`Launch::win64`, `Launch::wow64`, `Launch::aarch64` on Linux AArch64, or
+  `Launch::exit`) from `#[winelib::main]`. Under `dual`, `#[winelib::callback]`
+  is accessed through the generated module (`#[api::callback]`), and
+  `#[winelib::for_abi(win32, win64)]` (or `aarch64`) emits each active
+  specialization. Output lives under `winelib/dual/<profile>/<crate>/app/` (or
+  `winelib/aarch64/dual/...` on AArch64).
+- **macOS x86-64 (`x86_64-apple-darwin`):** Both `--target x86_64` (PE64,
+  default `native`, `mixed` rejected) and `--target wow64` (PE32, default
+  `mixed`) use paired bridges (`x86_64-unix/winelib_bridge.so` +
+  `x86_64-windows` or `i386-windows` PE modules) packaged from a `cdylib` (or
+  `staticlib` for `--single-elf`). `low31`/`low32` require `--single-elf`.
+- **Linux ARM64 (`aarch64-unknown-linux-gnu`):** Supports `--target x86_64`
+  (ARM64EC PE64, default), `--target aarch64` (pure ARM64 PE64), `--target wow64`
+  (PE32), and 3-way `--target dual`. All targets default to 47-bit `mixed` low
+  memory (`native` is not used on ARM64). Cross-building from x86-64 accepts
+  `--host-target aarch64` with `CC_aarch64_unknown_linux_gnu` /
+  `WINELIB_AARCH64_CC` and `WINELIB_AARCH64_NM`; outputs live under
+  `winelib/aarch64/<target>/...`.
 
 ## WoW64 runtime
 
-By default the application is an ELF64 `cdylib` with `panic=abort`. A paired PE32 launcher
+By default the paired WoW64 application is an ELF64 `cdylib` on Linux (or a
+Mach-O `dylib` on macOS) with `panic=abort`. A paired PE32 launcher
 enters Rust, which owns the loop and calls PE32 synchronously on the same thread,
-including nested calls. No i686 Linux userspace or Windows Rust target is needed
-for the caller. `mixed` does **not** select simultaneous PE32 and PE64 loading.
+including nested calls. No i686 host userspace or Windows Rust target is needed
+for the caller. `mixed` is a memory allocation policy only — to switch between
+Win64 and WoW64 (or ARM64) at runtime, use `--target dual`.
 
-Packaging requires a host C compiler, GNU binutils and `i686-w64-mingw32-gcc`
-(no Wine installation, `winebuild` or `libwinecrt0.a` at build time). Running
-requires a Wine runtime with new WoW64 (`x86_64-unix/ntdll.so` and
-`i386-windows` PE modules), located at launch via the same override and
+Packaging requires a host C compiler, host binutils and the matching MinGW
+compiler (`i686-w64-mingw32-gcc` for PE32/WoW64, `x86_64-w64-mingw32-gcc` for
+macOS PE64, `arm64ec-w64-mingw32-gcc`/`clang` and
+`aarch64-w64-mingw32-gcc`/`clang` for Linux ARM64 PE64; searched on `PATH` and
+standard prefixes including `/opt/msys2-cross/bin` and `/opt/llvm-mingw/bin`;
+no Wine installation, `winebuild` or `libwinecrt0.a` at build time). Running
+requires a compatible Wine runtime (`<arch>-unix/ntdll.so` and matching PE
+modules, plus FEX DLLs for x86/x86-64 PE targets on Linux AArch64), located at
+launch via the same override and
 discovery order (`WINE_LIBDIR` > `WINELIB_WINE_ROOT` > `WINELOADER`, then
-`PATH`, `/opt/wine-{devel,staging,stable}` and system directories). For Wine 10
+`PATH`, `/opt/wine-{devel,staging,stable}`, macOS `.app` bundles/Homebrew, and
+system directories). For Wine 10
 the isolated runner uses the 64-bit loader with `WINEARCH=win64` and presents
-PE32 modules alongside the ELF64 runtime, without a 32-bit Linux loader.
+PE32 modules alongside the 64-bit host runtime, without a 32-bit host loader.
 Use the [isolated runner prerequisites](#quick-start) for `run`.
 
 ```sh
@@ -164,9 +214,10 @@ cargo winelib run --target wow64 --memory low31 --release --frozen \
     --dll target/provider/i686-pc-windows-gnu/release/sample_provider.dll
 ```
 
-Repeat `--dll PATH` for trusted PE32 files with ASCII basenames. The command
+Repeat `--dll PATH` for trusted PE32 or PE64 DLLs with ASCII basenames (routed
+by target and PE machine header on dual targets). The command
 copies files; it does not discover dependencies. Keep the whole generated
-`winelib/wow64/<profile>/<crate>/app/` directory together. Omitted DLLs are
+`winelib/<target>/<profile>/<crate>/app/` directory together. Omitted DLLs are
 removed on rebuild. Do not add files manually or build the same output concurrently.
 The PE32 EXE is large-address-aware by default in `mixed`; use
 `--no-large-address-aware` for compatibility. `low31` forces LAA off and `low32`
@@ -181,10 +232,10 @@ Select `wow64` as in [hello-wow64](../hello-wow64/) and enable the matching runt
 crate-type = ["cdylib"]
 
 [dependencies]
-winelib = { version = "0.2.0", features = ["wow64"] }
+winelib = { version = "0.3.0", features = ["wow64"] }
 
 [build-dependencies]
-winelib-bindgen = "0.2.0"
+winelib-bindgen = "0.3.0"
 ```
 
 ```rust
@@ -221,19 +272,25 @@ rejection, a returned result and uncertain execution in fault-injection tests.
 
 ### Choosing storage
 
-* `native` and `mixed` retain the application's ordinary Rust allocation policy.
-  In `mixed`, explicitly allocate low storage for **every** buffer PE32 borrows,
-  including the pointees inside records. A low owner does not deep-copy pointers.
-* `low31` and `low32` require the application ELF image, active application stacks
+* `native` retains the application's ordinary Rust allocation policy (used on
+  Linux native targets and macOS `x86_64`). `mixed` keeps ordinary Rust global
+  allocations on x86-64 WoW64 and explicitly allocates low storage for **every**
+  buffer PE32 borrows, including the pointees inside records; on Linux ARM64,
+  `mixed` is the default 47-bit low-memory policy and `mem` uses the low
+  allocator for paired PE64 and PE32 calls alike. A low owner does not deep-copy
+  pointers.
+* `low31` and `low32` require the application image, active application stacks
   and new Rust global allocations on participating Wine threads below 2 or 4 GiB,
   respectively. WoW64 also enforces the actual emulated user limit. This is a
   ceiling, not an available capacity. There is no high fallback. Do not supply
   a competing global allocator. Native x64 still uses normal 64-bit calls and
   accepts valid external high pointers even in `low31`.
-* Constrained packaging needs glibc with `RTLD_DI_PHDR`, a C compiler, `sha256sum`
-  and OpenSSL development headers. The launcher needs `/proc/self/exe`, `maps`
-  and `map_files` to check the actual image and protections. Use the **generated
-  launcher**, not a direct Wine launch.
+* Constrained packaging on Linux needs glibc with `RTLD_DI_PHDR`, a C compiler,
+  `sha256sum` and OpenSSL development headers; the launcher needs `/proc/self/exe`,
+  `maps` and `map_files`. On macOS, constrained `low31`/`low32` packaging
+  requires `--single-elf` and uses Mach-O/dyld/`mach_vm_region`, CommonCrypto
+  and `shasum`. Use the **generated launcher** (or `--single-elf` binary), not a
+  direct Wine launch.
   It loads the original ELF before Wine reserves address space, checks the staged
   files and every loaded segment, then rechecks identity and placement at entry.
   The preferred base reduces randomization. Occupied space can prevent startup.
@@ -294,15 +351,18 @@ its checked bits through `i32`. Width checks are independent of LAA.
 directly nested records. `struct_size!()` means the padded size of the immediately
 enclosing record. Use `winelib::abi(value)` for an unambiguous individual field.
 `winelib::w!("text")` yields a static UTF-16 pointer, not a low allocation.
-`#[winelib::for_abi(win32, win64)]` on a function or inline module emits only the
-available specialization (`make::win32()` or `make::win64()`, for example).
+`#[winelib::for_abi(win32, win64)]` (or `aarch64`) on a function or inline
+module emits each active specialization (`make::win32()`, `make::win64()`,
+`make::aarch64()` — one on single-target builds, multiple on `--target dual`).
 Import the binding under that name; refer to it as `api` inside the item.
 
-Use `#[winelib::callback]` on a named plain or unsafe function. On native builds
-it produces a Windows function item (realigned on i386); on WoW64 it produces a
+Use `#[winelib::callback]` (or `#[api::callback]` under `--target dual`) on a
+named plain or unsafe function. On native builds
+it produces a Windows function item (realigned on i386); on paired PE32/PE64
+targets it produces a
 typed static token, not a callable host pointer. Pass the name or `Some(name)`
 for a nullable callback. The packager discovers retained descriptors in the
-linked ELF and creates distinct PE32 entries. No callback list or borrowed
+linked image and creates distinct PE entries. No callback list or borrowed
 closure adapter is needed. Retained callbacks still need application-managed
 registration, synchronization and teardown. Callbacks must arrive on the
 application thread or a `winelib::thread` worker in a live scope. A DLL's own
@@ -344,10 +404,10 @@ Start with [hello-wine](../hello-wine/). Use a `staticlib` target and add the ge
 crate-type = ["staticlib"]
 
 [dependencies]
-winelib = "0.2.0"
+winelib = "0.3.0"
 
 [build-dependencies]
-winelib-bindgen = "0.2.0"
+winelib-bindgen = "0.3.0"
 ```
 
 Add [build.rs](../hello-wine/build.rs) beside your package manifest:
@@ -383,7 +443,7 @@ cargo run --locked -p winelib-bindgen -- --out target/example.rs GetCurrentThrea
 cargo run --locked -p winelib-bindgen -- --target i386 --out target/example-i386.rs GetCurrentThreadId GetSystemTime
 ```
 
-The generator uses Microsoft's `windows-bindgen` and its bundled metadata. Alongside `bindings.rs` it writes the original `bindings.raw.rs` and a diagnostic list of libraries in `bindings.imports.txt` (using the selected output stem). **Do not pass that list to the final linker.** The adapter filters declarations by the application architecture and pointer width before validating imports. It rewrites Windows `extern "system"` imports and function pointer types, including callbacks, to `extern "win64"` on x86-64 or `extern "stdcall"` on i386. The DLL names come from the metadata. On i386 the `Get`/`Set` variants of `WindowLongPtr` and `ClassLongPtr` (A/W) use their WinMD aliases, e.g. `GetWindowLongPtrW` links to `GetWindowLongW`. Other renamed imports, ordinals, variadic functions and unfamiliar import forms are rejected rather than guessed.
+The generator uses Microsoft's `windows-bindgen` and its bundled metadata. Alongside `bindings.rs` it writes the original `bindings.raw.rs` and a diagnostic list of libraries in `bindings.imports.txt` (using the selected output stem). **Do not pass that list to the final linker.** The adapter filters declarations by the application architecture and pointer width before validating imports. It rewrites Windows `extern "system"` imports and function pointer types, including callbacks, to `extern "win64"` on x86-64, `extern "stdcall"` on i386, or `extern "C"` on AArch64. The DLL names come from the metadata. On i386 the `Get`/`Set` variants of `WindowLongPtr` and `ClassLongPtr` (A/W) use their WinMD aliases, e.g. `GetWindowLongPtrW` links to `GetWindowLongW`. Other renamed imports, ordinals, variadic functions and unfamiliar import forms are rejected rather than guessed.
 
 ### Binding a custom DLL from a Rust ABI
 
@@ -601,7 +661,7 @@ STA. No aggregation, general COM server registration or cross-thread use.
 
 - See [validation results](wow64-memory-validation.md) for the tested Debian 13 x86-64 configurations, including the same application binaries on WineHQ 10.0, 11.0 and Staging 12.0-rc3. This is not a guarantee for other Wine builds, architectures or Windows hardware.
 - The bindings are raw and unsafe. The i386 field alignment adjustment does not change standalone scalar alignment or how Rust passes and returns aggregates by value. Verify unfamiliar layouts and calling conventions before use.
-- This is a Wine-launched ELF program, not a way to `dlopen` arbitrary PE DLLs from an ordinary Linux process. Wine owns runtime startup; Rust's usual executable entry is not used.
+- This is a Wine-launched host program (ELF on Linux, Mach-O on macOS), not a way to `dlopen` arbitrary PE DLLs from an ordinary Linux or macOS process. Wine owns runtime startup; Rust's usual executable entry is not used.
 - Use Wine-initialized threads for Windows calls. Linux worker threads are not automatically Windows threads. Application calls require a live scope; raw standalone bindings cannot enforce this restriction. Do not unwind across the ABI or transfer Rust-owned objects between independent runtimes.
 - The metadata does not describe arbitrary third-party exports. A successful generation is not a guarantee that a function is available or correctly implemented by Wine. Full COM projections and safe lifetime wrappers are out of scope.
 - The linking helper currently handles a single application per invocation and a small fixed set of native linker libraries. Avoid concurrent builds of the same output. No publishing or deployment is performed.

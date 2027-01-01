@@ -97,7 +97,11 @@ fn validate_macho(file: &Path, selection: Selection, single: bool) -> Result<()>
         || word(&macho, 4) != 0x0100_0007
         || word(&macho, 12) != if single { 2 } else { 6 }
     {
-        return Err(format!("expected a matching x86-64 Mach-O image: {}", file.display()).into());
+        return Err(format!(
+            "expected a matching x86-64 Mach-O image: {}",
+            file.display()
+        )
+        .into());
     }
     if single && (word(&macho, 24) & 0x0020_0000) != 0 {
         return Err(format!(
@@ -180,7 +184,11 @@ fn validate_macho(file: &Path, selection: Selection, single: bool) -> Result<()>
     for seg in &segs {
         if is_reserved_name(&seg.name) {
             if seg.filesize != 0 {
-                return Err(format!("Mach-O reservation segment {} must have filesize 0", seg.name).into());
+                return Err(format!(
+                    "Mach-O reservation segment {} must have filesize 0",
+                    seg.name
+                )
+                .into());
             }
             if seg.name == "__PAGEZERO" && (seg.vmaddr != 0 || seg.initprot != 0) {
                 return Err("invalid Mach-O __PAGEZERO segment".into());
@@ -250,7 +258,12 @@ fn validate_macho(file: &Path, selection: Selection, single: bool) -> Result<()>
         }
         require_seg(&reserved, "__PAGEZERO", 0, 0x1000)?;
         require_seg(&reserved, "WINE_RES_LO", 0x1000, base - 0x1000)?;
-        require_seg(&reserved, "WINE_RES_HI", window_end, 0x2_0000_0000 - window_end)?;
+        require_seg(
+            &reserved,
+            "WINE_RES_HI",
+            window_end,
+            0x2_0000_0000 - window_end,
+        )?;
         require_seg(&reserved, "WINE_TOP_DOWN", 0x7ff0_0000_0000, 0x01ff_0000)?;
     } else if single {
         let text = real
@@ -291,7 +304,7 @@ fn validate_macho(file: &Path, selection: Selection, single: bool) -> Result<()>
 fn validate(file: &Path, selection: Selection, single: bool) -> Result<()> {
     let mut header = [0; 64];
     fs::File::open(file)?.read_exact(&mut header)?;
-    if &header[..4] == &[0xcf, 0xfa, 0xed, 0xfe] {
+    if header[..4] == [0xcf, 0xfa, 0xed, 0xfe] {
         return validate_macho(file, selection, single);
     }
     let (class, machine) = match selection.arch() {
@@ -519,7 +532,11 @@ fn write_config(
     }
     for file in files {
         #[cfg(target_os = "macos")]
-        let digest = output(Command::new("shasum").args(["-a", "256"]).arg(app.join(&file)))?;
+        let digest = output(
+            Command::new("shasum")
+                .args(["-a", "256"])
+                .arg(app.join(&file)),
+        )?;
         #[cfg(not(target_os = "macos"))]
         let digest = output(Command::new("sha256sum").arg("--zero").arg(app.join(&file)))?;
         let hex = digest.get(..64).ok_or("missing SHA-256 digest")?;

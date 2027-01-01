@@ -57,7 +57,10 @@ fn arch_unix_for(host_aarch64: bool, target: &str) -> &'static str {
 
 /// The WineHQ 10 split keeps ELF64 in lib64/wine; i386 goes to lib32/wine.
 fn arch_unix(target: &str) -> &'static str {
-    arch_unix_for(cfg!(all(target_os = "linux", target_arch = "aarch64")), target)
+    arch_unix_for(
+        cfg!(all(target_os = "linux", target_arch = "aarch64")),
+        target,
+    )
 }
 
 fn multiarch_for(target: &str) -> &'static str {
@@ -806,7 +809,7 @@ mod tests {
             None,
             OsStr::new(""),
             "wow64",
-            &[bundle_root.clone()],
+            std::slice::from_ref(&bundle_root),
             &[],
         )
         .unwrap();

@@ -8,7 +8,7 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 publish.workspace = true
-description = "Native Winelib callbacks and an optional Linux x86-64 WoW64 runtime"
+description = "Native Winelib callbacks and optional paired PE64/WoW64 and dual Wine runtime"
 exclude = ["/tests/contracts.rs"]
 
 [package.metadata.docs.rs]
@@ -20,7 +20,7 @@ wow64 = []
 
 [dependencies]
 libc = "0.2"
-winelib-macros = { version = "=0.2.0", path = "../winelib-macros" }
+winelib-macros = { version = "=0.3.0", path = "../winelib-macros" }
 
 [target.'cfg(any(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"), all(target_os = "linux", target_arch = "aarch64")))'.dependencies]
 allocator-api2 = "0.4"

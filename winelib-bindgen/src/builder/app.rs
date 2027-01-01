@@ -530,7 +530,13 @@ fn generate_paired_with(
             r#"{indent}#[allow(dead_code, non_camel_case_types, non_snake_case, non_upper_case_globals, clippy::upper_case_acronyms, clippy::type_complexity)]
 {indent}pub mod {name} {{ include!("{rel_prefix}/slot{slot}.rs"); }}"#
         )?;
-        push_bridge_slot(&mut header, &mut table, slot, binding.dynamic.as_deref(), ext)?;
+        push_bridge_slot(
+            &mut header,
+            &mut table,
+            slot,
+            binding.dynamic.as_deref(),
+            ext,
+        )?;
     }
     // Include ordering, ABI layouts, callbacks and export policy in the
     // pairing key. It detects accidental mixups, not malicious input.
@@ -619,7 +625,15 @@ pub(super) fn write_pe64_builder(
             .ok_or("output path requires a parent directory")?
             .to_path_buf(),
     };
-    write_pe64_builder_with(binding, &out_root, &output_key, backend, memory, width, use_low_mem)
+    write_pe64_builder_with(
+        binding,
+        &out_root,
+        &output_key,
+        backend,
+        memory,
+        width,
+        use_low_mem,
+    )
 }
 
 fn write_pe64_builder_with(
@@ -635,13 +649,17 @@ fn write_pe64_builder_with(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let existing = sessions.get(out_root);
-    let existing_idx = existing.and_then(|s| s.slots.iter().position(|slot| slot.output == output_key));
+    let existing_idx =
+        existing.and_then(|s| s.slots.iter().position(|slot| slot.output == output_key));
     let slot = existing_idx.unwrap_or_else(|| existing.map_or(0, |s| s.slots.len()));
     if let Some(api) = &binding.dynamic {
         if let Some(session) = existing {
-            if session.slots.iter().enumerate().any(|(i, s)| {
-                Some(i) != existing_idx && s.dynamic.as_deref() == Some(api.as_str())
-            }) {
+            if session
+                .slots
+                .iter()
+                .enumerate()
+                .any(|(i, s)| Some(i) != existing_idx && s.dynamic.as_deref() == Some(api.as_str()))
+            {
                 return Err(format!("duplicate win64 API {api}").into());
             }
         }
@@ -677,7 +695,13 @@ fn write_pe64_builder_with(
     for (idx, item) in session.slots.iter().enumerate() {
         libraries.extend(item.libraries.iter().cloned());
         slot_keys.push((&item.output, item.header_key, item.code_key));
-        push_bridge_slot(&mut header, &mut table, idx, item.dynamic.as_deref(), "pe64")?;
+        push_bridge_slot(
+            &mut header,
+            &mut table,
+            idx,
+            item.dynamic.as_deref(),
+            "pe64",
+        )?;
     }
     let tag_kind = match width {
         crate::Paired::Pe64Aarch64 => "builder-v4-aarch64",
@@ -685,7 +709,10 @@ fn write_pe64_builder_with(
     };
     let tag = calls::tag(format!("{tag_kind}:{memory}:{header}:{slot_keys:?}"));
     changed |= write_bridge_files(&dir, header, 4, tag, count, &table, &libraries)?;
-    changed |= write_changed(&out_root.join("winelib_pe64.rs"), pe64_entry_file(tag, count))?;
+    changed |= write_changed(
+        &out_root.join("winelib_pe64.rs"),
+        pe64_entry_file(tag, count),
+    )?;
     Ok(changed)
 }
 
@@ -1048,7 +1075,8 @@ mod tests {
         assert!(bridge_h.contains("#include \"slot1.pe64.h\""));
         assert!(bridge_h.contains("#define WINELIB_BRIDGE_VERSION 4u"));
         assert!(bridge_h.contains("#define WINELIB_COUNT 2u"));
-        assert!(bridge_h.contains("(uintptr_t)winelib_system_dispatch_0, (uintptr_t)winelib_Sample_dispatch"));
+        assert!(bridge_h
+            .contains("(uintptr_t)winelib_system_dispatch_0, (uintptr_t)winelib_Sample_dispatch"));
         assert_eq!(
             fs::read_to_string(pe64_dir.join("winelib/bridge.libs")).unwrap(),
             "-lkernel32\n"
@@ -1133,9 +1161,7 @@ mod tests {
             let before_pe64 = fs::read_to_string(dir.join("winelib_pe64.rs")).unwrap();
             let dup_out = dir.join("dup.rs");
             let mut dup = builder();
-            dup.abi(abi)
-                .dynamic_library_name("Sample")
-                .output(&dup_out);
+            dup.abi(abi).dynamic_library_name("Sample").output(&dup_out);
             let err = dup.try_write().unwrap_err().to_string();
             assert!(err.contains("duplicate win64 API Sample"), "{err}");
             assert!(!dup_out.exists());

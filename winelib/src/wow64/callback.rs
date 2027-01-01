@@ -114,7 +114,9 @@ impl<F> Abi<Callback32<F>> for Token<F> {
     fn convert(self, field: &str) -> Callback32<F> {
         let address = self.resolve_addr(field, false);
         let Ok(address) = u32::try_from(address) else {
-            fatal(format_args!("{field}: callback entry {address:#x} exceeds u32"));
+            fatal(format_args!(
+                "{field}: callback entry {address:#x} exceeds u32"
+            ));
         };
         Callback32::from_addr(address)
     }
@@ -208,7 +210,8 @@ macro_rules! fixed_words {
         integer!(u32, U32, u32);
         integer!(i32, I32, u32);
         word_for!($sealed, $trait, u64, U64, |b| Some(b), |v, _f| v);
-        word_for!($sealed, $trait, i64, I64, |b| Some(b as i64), |v, _f| v as u64);
+        word_for!($sealed, $trait, i64, I64, |b| Some(b as i64), |v, _f| v
+            as u64);
         word_for!(
             $sealed,
             $trait,
@@ -474,7 +477,7 @@ macro_rules! callback_section {
         hidden_ad = $hidden_ad:literal
     ) => {
         mod $mod_name {
-            use super::{Descriptor, Section, __CallbackAdapter};
+            use super::{__CallbackAdapter, Descriptor, Section};
 
             #[used]
             #[cfg_attr(target_os = "macos", unsafe(link_section = $cb_macho))]
@@ -957,7 +960,10 @@ mod tests {
         let stop = start + wire::SIZE;
         assert_eq!(adapter.index_in(start, stop), Some(0));
         assert_eq!(adapter.index_in(stop, stop + wire::SIZE), None);
-        assert_eq!(adapter.index_in(start.saturating_sub(wire::SIZE), start), None);
+        assert_eq!(
+            adapter.index_in(start.saturating_sub(wire::SIZE), start),
+            None
+        );
     }
 
     #[test]
@@ -1017,29 +1023,24 @@ mod tests {
         let raw_const = ptr::with_exposed_provenance::<u64>(high_addr as usize);
         let raw_mut = ptr::with_exposed_provenance_mut::<u64>(high_addr as usize);
         assert_eq!(
-            <*const u64 as __CallbackWord64>::decode(
-                <*const u64 as __CallbackWord64>::encode(raw_const, "cp")
-            )
+            <*const u64 as __CallbackWord64>::decode(<*const u64 as __CallbackWord64>::encode(
+                raw_const, "cp"
+            ))
             .unwrap()
             .addr(),
             high_addr as usize
         );
         assert_eq!(
-            <*mut u64 as __CallbackWord64>::decode(
-                <*mut u64 as __CallbackWord64>::encode(raw_mut, "mp")
-            )
+            <*mut u64 as __CallbackWord64>::decode(<*mut u64 as __CallbackWord64>::encode(
+                raw_mut, "mp"
+            ))
             .unwrap()
             .addr(),
             high_addr as usize
         );
 
         #[winelib_macros::pe64_callback]
-        unsafe fn wide_echo(
-            u: usize,
-            i: isize,
-            ro: *const u64,
-            rw: *mut u64,
-        ) -> *mut u64 {
+        unsafe fn wide_echo(u: usize, i: isize, ro: *const u64, rw: *mut u64) -> *mut u64 {
             unsafe {
                 *rw = (*ro).wrapping_add(u as u64).wrapping_add(i as u64);
             }

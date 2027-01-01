@@ -132,7 +132,7 @@ fn cli_keeps_guest_selection_separate_from_native_imports() {
         (
             &["--guest32", "--target", "i386"][..],
             "WSADATA",
-            "Linux x86-64 consumer",
+            "64-bit consumer",
         ),
         (
             &["--guest32"][..],

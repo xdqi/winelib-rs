@@ -19,7 +19,7 @@ pub fn builder() -> Bindgen {
     Bindgen::default()
 }
 
-/// A `windows-bindgen`-style builder for raw Linux Winelib bindings.
+/// A `windows-bindgen`-style builder for raw Winelib bindings.
 #[derive(Clone, Default)]
 pub struct Bindgen {
     filters: BTreeSet<String>,
@@ -126,7 +126,7 @@ impl Bindgen {
         self
     }
 
-    /// Generate PE32 data layouts for a Linux x86-64 consumer, without imports.
+    /// Generate PE32 data layouts for a 64-bit consumer, without imports.
     /// Filters can name types directly or select a function's signature dependencies.
     pub fn guest32(&mut self) -> &mut Self {
         self.guest32 = true;

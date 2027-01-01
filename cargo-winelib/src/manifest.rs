@@ -50,7 +50,10 @@ pub fn generate_for(object: &Path, out: &Path, section: CallbackSection) -> Resu
     let image = fs::read(object)?;
     let records = discover(&image, section)
         .map_err(|e| format!("{}: Winelib callbacks: {e}", object.display()))?;
-    fs::write(out.join("callbacks.h"), render(&records, section.is_pe64())?)?;
+    fs::write(
+        out.join("callbacks.h"),
+        render(&records, section.is_pe64())?,
+    )?;
     Ok(())
 }
 
@@ -138,15 +141,14 @@ fn discover_macho(macho: &[u8], kind_sec: CallbackSection) -> Result<Vec<Descrip
                 let offset = u64::from(word(s, 48));
                 let align = word(s, 52);
 
-                let (slot, expected_seg, writable) = if sect_segname == b"__DATA_CONST"
-                    && sectname == cb_name
-                {
-                    (&mut descriptors, b"__DATA_CONST".as_slice(), false)
-                } else if sect_segname == b"__DATA" && sectname == ad_name {
-                    (&mut adapters, b"__DATA".as_slice(), true)
-                } else {
-                    continue;
-                };
+                let (slot, expected_seg, writable) =
+                    if sect_segname == b"__DATA_CONST" && sectname == cb_name {
+                        (&mut descriptors, b"__DATA_CONST".as_slice(), false)
+                    } else if sect_segname == b"__DATA" && sectname == ad_name {
+                        (&mut adapters, b"__DATA".as_slice(), true)
+                    } else {
+                        continue;
+                    };
                 let prot_ok = if writable {
                     initprot & 4 == 0 && initprot & 2 != 0
                 } else {
@@ -163,7 +165,9 @@ fn discover_macho(macho: &[u8], kind_sec: CallbackSection) -> Result<Vec<Descrip
                     || offset < fileoff
                     || !offset.checked_add(size).is_some_and(|e| e <= file_end)
                 {
-                    return Err("duplicate, malformed or incorrectly mapped callback section".into());
+                    return Err(
+                        "duplicate, malformed or incorrectly mapped callback section".into(),
+                    );
                 }
                 *slot = Some(range(macho, offset, size)?);
             }
@@ -171,18 +175,10 @@ fn discover_macho(macho: &[u8], kind_sec: CallbackSection) -> Result<Vec<Descrip
         cursor += cmdsize;
     }
 
-    let data = descriptors.ok_or_else(|| {
-        format!(
-            "missing {} section",
-            String::from_utf8_lossy(cb_name)
-        )
-    })?;
-    let routes = adapters.ok_or_else(|| {
-        format!(
-            "missing {} section",
-            String::from_utf8_lossy(ad_name)
-        )
-    })?;
+    let data = descriptors
+        .ok_or_else(|| format!("missing {} section", String::from_utf8_lossy(cb_name)))?;
+    let routes =
+        adapters.ok_or_else(|| format!("missing {} section", String::from_utf8_lossy(ad_name)))?;
     decode(data, routes)
 }
 
@@ -243,18 +239,10 @@ fn discover_elf(elf: &[u8], kind_sec: CallbackSection) -> Result<Vec<Descriptor>
         }
         *slot = Some(section(elf, sh)?);
     }
-    let data = descriptors.ok_or_else(|| {
-        format!(
-            "missing {} section",
-            String::from_utf8_lossy(cb_name)
-        )
-    })?;
-    let routes = adapters.ok_or_else(|| {
-        format!(
-            "missing {} section",
-            String::from_utf8_lossy(ad_name)
-        )
-    })?;
+    let data = descriptors
+        .ok_or_else(|| format!("missing {} section", String::from_utf8_lossy(cb_name)))?;
+    let routes =
+        adapters.ok_or_else(|| format!("missing {} section", String::from_utf8_lossy(ad_name)))?;
     decode(data, routes)
 }
 
@@ -456,7 +444,10 @@ mod tests {
     fn linked_sections_must_be_present_bounded_and_correctly_mapped() {
         std::hint::black_box(&EMPTY);
         let mut elf = fs::read(std::env::current_exe().unwrap()).unwrap();
-        assert_eq!(discover(&elf, CallbackSection::Pe32).unwrap(), [Descriptor::ANCHOR]);
+        assert_eq!(
+            discover(&elf, CallbackSection::Pe32).unwrap(),
+            [Descriptor::ANCHOR]
+        );
         let shoff = wide(&elf, 40) as usize;
         let strings = section(&elf, &elf[shoff + 64 * half(&elf, 62)..]).unwrap();
         let find = |name: &[u8]| {
@@ -641,7 +632,10 @@ mod macho_tests {
             CallbackSection::Aarch64,
         ] {
             let (mut macho, rec) = sample_macho(kind_sec);
-            assert_eq!(discover(&macho, kind_sec).unwrap(), [rec, Descriptor::ANCHOR]);
+            assert_eq!(
+                discover(&macho, kind_sec).unwrap(),
+                [rec, Descriptor::ANCHOR]
+            );
             let other = match kind_sec {
                 CallbackSection::Pe32 => CallbackSection::Pe64,
                 CallbackSection::Pe64 => CallbackSection::Pe32,
@@ -653,7 +647,10 @@ mod macho_tests {
             put_u32(&mut macho, 12, 2);
             put_u32(&mut macho, 92, 1);
             put_u32(&mut macho, 100, 0);
-            assert_eq!(discover(&macho, kind_sec).unwrap(), [rec, Descriptor::ANCHOR]);
+            assert_eq!(
+                discover(&macho, kind_sec).unwrap(),
+                [rec, Descriptor::ANCHOR]
+            );
         }
 
         let (base, _) = sample_macho(CallbackSection::Pe32);
@@ -702,7 +699,9 @@ mod macho_tests {
         assert!(pe32.contains(&format!("{:#x}ULL", wire::packet(0, 2))));
         assert!(pe32.contains("uint32_t entry;"));
         assert!(pe32.contains("uint32_t dispatch[2];"));
-        assert!(pe32.contains(&format!("sizeof(void *) == 4 && sizeof(winelib_cb_manifest) == {size32}")));
+        assert!(pe32.contains(&format!(
+            "sizeof(void *) == 4 && sizeof(winelib_cb_manifest) == {size32}"
+        )));
         assert!(pe32.contains("static uint32_t winelib_cb_checked(void)"));
         assert!(pe32.contains("p[4] = (uint32_t)a0;"));
         assert!(pe32.contains("p[5] = (uintptr_t)a1;"));
@@ -715,7 +714,9 @@ mod macho_tests {
         assert!(pe64.contains(&format!("{:#x}ULL", wire::packet_64(0, 2))));
         assert!(pe64.contains("uint64_t entry;"));
         assert!(pe64.contains("uint64_t dispatch[2];"));
-        assert!(pe64.contains(&format!("sizeof(void *) == 8 && sizeof(winelib_cb_manifest) == {size64}")));
+        assert!(pe64.contains(&format!(
+            "sizeof(void *) == 8 && sizeof(winelib_cb_manifest) == {size64}"
+        )));
         assert!(pe64.contains("static uint64_t winelib_cb_checked(void)"));
         assert!(pe64.contains("const volatile uint64_t *dispatch = winelib_cb_manifest.dispatch;"));
         assert!(pe64.contains("p[4] = (uintptr_t)a0;"));

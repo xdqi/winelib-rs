@@ -78,11 +78,22 @@ host-side unwinding and a wrong-thread callback in a separate process.
 
 `cargo test --frozen -p cargo-winelib --test com -- --ignored --test-threads=2`
 runs the [same application](../cargo-winelib/tests/com/) with conventional and
-single-ELF packaging under every supported backend and memory policy. Each
+single-ELF packaging across the 8 Linux x86-64/i386/WoW64 backend and memory
+combinations (it does not include `aarch64` or `dual` rows). Each
 launch uses a fresh disposable CLI sandbox. Add `--skip native_i386` after
 `--` if the active toolchain lacks i686 Linux std or the host lacks multilib
 or i386 Unix Wine. Use `--exact native_i386` with the appropriate toolchain
 for that row. See the [validation matrix](com-validation.md) for details.
+
+### Dual-target integration
+
+`cargo test --locked -p cargo-winelib --test dual -- --ignored --test-threads=2`
+exercises `--target dual` in both default `app/` bundles and `--single-elf`
+binaries across `mixed` (LAA on/off), `low31` and `low32`. The full suite
+requires new WoW64, MinGW, Windows x86-64 and i686 Rust targets, OpenSSL
+development headers (for `low31`/`low32`), and the isolated Linux runner.
+Offline selection and 3-way Linux ARM64 dual fixture checks run as part of the
+default `cargo test --locked -p cargo-winelib` suite.
 
 On two successive STAs (startup and a joined worker), the fixture checks
 canonical IUnknown identity, inherited slots, overlapping registration
@@ -101,7 +112,7 @@ The script uses the same `wow64_app()` generator, packager, allocator and static
 bash cargo-winelib/tests/wow64/run.sh
 ```
 
-In addition to the isolated runner prerequisites, building uses a host C compiler, GNU binutils and `i686-w64-mingw32-gcc` (no `winegcc`, `winebuild` or `libwinecrt0.a`). Running requires a Wine runtime with `x86_64-unix/ntdll.so` and `i386-windows` PE modules, resolved at runtime via `WINE_LIBDIR` > `WINELIB_WINE_ROOT` > `WINELOADER` or automatic `PATH` / `/opt/wine-{devel,staging,stable}` / system discovery. The runner uses `WINEARCH=wow64`. The bridge uses private interfaces present in Wine 10.0, but the test has only been run on Wine Staging 12.0-rc3 on Debian 13 x86-64.
+In addition to the isolated runner prerequisites, building uses a host C compiler, GNU binutils and `i686-w64-mingw32-gcc` (no `winegcc`, `winebuild` or `libwinecrt0.a`). Running requires a Wine runtime with `x86_64-unix/ntdll.so` and `i386-windows` PE modules, resolved at runtime via `WINE_LIBDIR` > `WINELIB_WINE_ROOT` > `WINELOADER` or automatic `PATH` / `/opt/wine-{devel,staging,stable}` / system discovery. The runner uses `WINEARCH=wow64` (or `WINEARCH=win64` on Wine 10). The bridge uses private interfaces present in Wine 10.0, but the test has only been run on Wine Staging 12.0-rc3 on Debian 13 x86-64.
 
 The PE32 DLL enters [Rust](../cargo-winelib/tests/wow64/app.rs) once through Wine's Unix call table. Rust owns the loop and exit code. It uses a guarded 8 MiB [application stack](../winelib/src/wow64/stack.rs) on the same thread, switching back to the suspended Wine stack for `KeUserModeCallback`. Rust calls `MulDiv`, `FileTimeToSystemTime` and `SystemTimeToFileTime` via the generated dispatcher. A separate application callback then re-enters Rust below the suspended application frames and returns through `NtCallbackReturn`. The test checks thread IDs, results and two simultaneously live 2 MiB stack frames over 64 round trips. `cargo test -p cargo-winelib --test wow64_stack` exercises the stack switch alone without Wine.
 

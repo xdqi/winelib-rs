@@ -293,9 +293,7 @@ impl Types {
                     parse_quote!((#expr).addr() as u64)
                 }
             }
-            (_, Slot::Integer("uint64_t"))
-                if matches!(meaning, Meaning::Other(t) if *t == parse_quote!(u64)) =>
-            {
+            (_, Slot::Integer("uint64_t")) if matches!(meaning, Meaning::Other(t) if *t == parse_quote!(u64)) => {
                 expr
             }
             (_, Slot::Integer(_)) => parse_quote!((#expr) as u64),

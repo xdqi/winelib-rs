@@ -8,7 +8,7 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 publish.workspace = true
-description = "Generate raw Windows imports for Linux x86 and x86-64 Winelib"
+description = "Generate Windows imports, PE32/PE64 bridges, and COM projections for Winelib"
 categories = ["development-tools::ffi"]
 exclude = ["/tests/"]
 

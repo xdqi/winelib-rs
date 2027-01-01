@@ -20,10 +20,7 @@ const MEMORY: &str = "WINELIB_MEMORY";
 const DEFAULT_HOST_TARGET: Option<&str> = Some("x86_64-apple-darwin");
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const DEFAULT_HOST_TARGET: Option<&str> = Some("aarch64-unknown-linux-gnu");
-#[cfg(not(any(
-    target_os = "macos",
-    all(target_os = "linux", target_arch = "aarch64")
-)))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "aarch64"))))]
 const DEFAULT_HOST_TARGET: Option<&str> = None;
 
 pub fn normalize_host_target(host: Option<&str>) -> Result<Option<&'static str>> {
@@ -363,10 +360,10 @@ impl Selection {
             if !self.is_arm64_dual() {
                 let rust_entry = if linked { "winelib_rust_main" } else { "main" };
                 if !lines.contains(&rust_entry) {
-                    return Err(
-                        format!("missing dual Rust entry {rust_entry}; use #[winelib::main]")
-                            .into(),
-                    );
+                    return Err(format!(
+                        "missing dual Rust entry {rust_entry}; use #[winelib::main]"
+                    )
+                    .into());
                 }
             }
         } else if self.target != "wow64" && !self.is_pe64() && !lines.contains(&"main") {
@@ -450,7 +447,10 @@ mod tests {
             assert_eq!(sel.memory, "mixed");
             assert_eq!(sel.has_wow64(), matches!(target, "wow64" | "dual"));
             assert_eq!(sel.is_pe64(), matches!(target, "x86_64" | "aarch64"));
-            assert_eq!(sel.has_pe64_unix(), matches!(target, "x86_64" | "aarch64" | "dual"));
+            assert_eq!(
+                sel.has_pe64_unix(),
+                matches!(target, "x86_64" | "aarch64" | "dual")
+            );
             assert_eq!(sel.is_arm64_dual(), target == "dual");
             assert!(Selection::new_for_host(host, Some(target), Some("native"), None).is_err());
         }
@@ -476,9 +476,7 @@ mod tests {
         let marker = sel.marker();
         fs::write(
             &src,
-            format!(
-                "int {marker} = 0;\nvoid *const __wine_unix_call_funcs[3] = {{0}};\n"
-            ),
+            format!("int {marker} = 0;\nvoid *const __wine_unix_call_funcs[3] = {{0}};\n"),
         )
         .unwrap();
         let status = Command::new("cc")
@@ -492,7 +490,11 @@ mod tests {
         assert!(sel.check_artifact(&dylib).unwrap());
 
         // Missing __wine_unix_call_funcs must be rejected even if `main` exists.
-        fs::write(&src, format!("int {marker} = 0;\nint main(void) {{ return 0; }}\n")).unwrap();
+        fs::write(
+            &src,
+            format!("int {marker} = 0;\nint main(void) {{ return 0; }}\n"),
+        )
+        .unwrap();
         let status = Command::new("cc")
             .args(["-arch", "x86_64", "-shared"])
             .arg(&src)

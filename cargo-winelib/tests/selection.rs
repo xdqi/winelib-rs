@@ -24,12 +24,7 @@ fn target_and_policy_matrix_is_independent_of_the_build_script_host() {
     ] {
         assert_eq!(pointer_width(target), width);
         for memory in ["native", "mixed", "low31", "low32", "", "LOW32"] {
-            for rust in [
-                x86,
-                x64,
-                "x86_64-pc-windows-gnu",
-                "aarch64-apple-darwin",
-            ] {
+            for rust in [x86, x64, "x86_64-pc-windows-gnu", "aarch64-apple-darwin"] {
                 assert_eq!(
                     resolve(Some(rust), Some(target), Some(memory)).is_ok(),
                     triple == rust && supported.contains(&memory),
@@ -67,7 +62,10 @@ fn target_and_policy_matrix_is_independent_of_the_build_script_host() {
     }
     assert!(resolve(Some(arm64), Some("i386"), None).is_err());
     let mac = "x86_64-apple-darwin";
-    assert_eq!(resolve(Some(mac), None, None).unwrap(), ("x86_64", "native"));
+    assert_eq!(
+        resolve(Some(mac), None, None).unwrap(),
+        ("x86_64", "native")
+    );
     for memory in ["native", "low31", "low32"] {
         assert_eq!(
             resolve(Some(mac), Some("x86_64"), Some(memory)).unwrap(),

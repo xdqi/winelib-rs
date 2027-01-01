@@ -1,7 +1,7 @@
 //! Resolve the Windows backend and memory policy for a Cargo target.
 //!
-//! The Rust target describes the Linux application. For example, an x86-64
-//! application can call Win64 directly or use WoW64 for Win32. Use [`configure`]
+//! The Rust target describes the host application (Linux or macOS). For example,
+//! an x86-64 application can call Win64 or use WoW64 for Win32. Use [`configure`]
 //! in a build script and [`resolve`] when no Cargo directives should be emitted.
 use std::env;
 
@@ -219,7 +219,10 @@ mod tests {
         assert!(resolve(Some("x86_64-apple-darwin"), Some("wow64"), Some("native")).is_err());
         for unsupported in ["i386", "dual", "aarch64", "other"] {
             let err = resolve(Some("x86_64-apple-darwin"), Some(unsupported), None).unwrap_err();
-            assert!(err.contains("is not supported on x86_64-apple-darwin"), "{err}");
+            assert!(
+                err.contains("is not supported on x86_64-apple-darwin"),
+                "{err}"
+            );
         }
         assert!(resolve(Some("x86_64-unknown-linux-gnu"), Some("aarch64"), None).is_err());
         assert!(resolve(None, Some("aarch64"), None).is_err());
@@ -230,7 +233,10 @@ mod tests {
         let host = Some("aarch64-unknown-linux-gnu");
         assert_eq!(resolve(host, None, None).unwrap(), ("x86_64", "mixed"));
         for target in ["x86_64", "aarch64", "wow64", "dual"] {
-            assert_eq!(resolve(host, Some(target), None).unwrap(), (target, "mixed"));
+            assert_eq!(
+                resolve(host, Some(target), None).unwrap(),
+                (target, "mixed")
+            );
             for mem in ["mixed", "low31", "low32"] {
                 assert_eq!(
                     resolve(host, Some(target), Some(mem)).unwrap(),

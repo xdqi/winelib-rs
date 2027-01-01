@@ -136,7 +136,12 @@ impl Tools {
         fs::write(stage.join("main.c"), include_str!("wow64/main.c"))?;
 
         let sides = [
-            (PeArch::Arm64Ec, gen_win64.as_path(), "cb_win64", libs_win64.as_str()),
+            (
+                PeArch::Arm64Ec,
+                gen_win64.as_path(),
+                "cb_win64",
+                libs_win64.as_str(),
+            ),
             (PeArch::I386, generated, "cb_wow64", libs_wow64.as_str()),
             (
                 PeArch::Aarch64,
@@ -272,7 +277,10 @@ impl Tools {
                     .arg(app.join("launch")),
             )?;
         }
-        fs::write(app.join(".winelib-files"), wow64::dual_arm64_inventory(app)?)?;
+        fs::write(
+            app.join(".winelib-files"),
+            wow64::dual_arm64_inventory(app)?,
+        )?;
         Ok(())
     }
 
@@ -358,7 +366,14 @@ impl Tools {
                 Command::new(&compiler)
                     .current_dir(stage)
                     .args(&defines)
-                    .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-DWINELIB_SINGLE"])
+                    .args([
+                        "-std=c11",
+                        "-O2",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        "-DWINELIB_SINGLE",
+                    ])
                     .arg("-I")
                     .arg(&cb_dir)
                     .arg("-I")

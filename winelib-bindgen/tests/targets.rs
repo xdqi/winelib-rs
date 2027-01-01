@@ -49,6 +49,9 @@ fn filters_before_lowering_and_checks_the_selected_target() {
         .unwrap_err()
         .contains("missing RtlVirtualUnwind2"));
     assert!(generate(Some("aarch64"), "GetSystemTime")
+        .unwrap()
+        .contains("__winelib_kernel32$GetSystemTime"));
+    assert!(generate(Some("riscv64"), "GetSystemTime")
         .unwrap_err()
         .contains("unsupported target"));
     fs::remove_dir_all(dir).unwrap();

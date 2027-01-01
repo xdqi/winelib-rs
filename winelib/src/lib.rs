@@ -63,7 +63,11 @@ mod memory;
             winelib_memory = "mixed",
             any(winelib_target = "wow64", winelib_target = "dual")
         ),
-        all(target_os = "macos", winelib_target = "x86_64", winelib_memory = "native")
+        all(
+            target_os = "macos",
+            winelib_target = "x86_64",
+            winelib_memory = "native"
+        )
     )),
     allow(dead_code)
 )]
@@ -89,6 +93,8 @@ pub use dual::{launched_target, Backend, Launch};
 pub use error::{Error, Execution, NtStatus, Result, Win32Error};
 pub use memory::native;
 pub use thread::startup_thread_id;
+#[cfg(winelib_target = "aarch64")]
+pub use winelib_macros::for_aarch64 as for_abi;
 #[cfg(all(winelib_target = "dual", not(target_arch = "aarch64")))]
 pub use winelib_macros::for_dual as for_abi;
 #[cfg(all(winelib_target = "dual", target_arch = "aarch64"))]
@@ -97,16 +103,37 @@ pub use winelib_macros::for_dual_arm64 as for_abi;
 pub use winelib_macros::for_win32 as for_abi;
 #[cfg(winelib_target = "x86_64")]
 pub use winelib_macros::for_win64 as for_abi;
+#[cfg(all(
+    doc,
+    not(doctest),
+    feature = "wow64",
+    target_arch = "x86_64",
+    not(target_os = "macos"),
+    winelib_target = "x86_64"
+))]
+pub use winelib_macros::wow64_callback;
 #[cfg(winelib_target = "aarch64")]
-pub use winelib_macros::for_aarch64 as for_abi;
-pub use winelib_macros::{abi, implement, w};
-#[cfg(all(winelib_target = "dual", not(target_arch = "aarch64")))]
-pub use winelib_macros::{dual_main as main, native_callback, wow64_callback};
+pub use winelib_macros::{
+    aarch64_callback, aarch64_callback as callback, aarch64_callback as native_callback,
+    aarch64_main as main,
+};
 #[cfg(all(winelib_target = "dual", target_arch = "aarch64"))]
 pub use winelib_macros::{
     aarch64_callback, dual_arm64_main as main, pe64_callback, pe64_callback as native_callback,
     wow64_callback,
 };
+pub use winelib_macros::{abi, implement, w};
+#[cfg(all(winelib_target = "dual", not(target_arch = "aarch64")))]
+pub use winelib_macros::{dual_main as main, native_callback, wow64_callback};
+#[cfg(any(
+    winelib_target = "i386",
+    all(
+        winelib_target = "x86_64",
+        not(target_os = "macos"),
+        not(target_arch = "aarch64")
+    )
+))]
+pub use winelib_macros::{native_callback, native_callback as callback, native_main as main};
 #[cfg(winelib_target = "wow64")]
 pub use winelib_macros::{
     native_callback, wow64_callback, wow64_callback as callback, wow64_main as main,
@@ -118,29 +145,6 @@ pub use winelib_macros::{
 pub use winelib_macros::{
     pe64_callback, pe64_callback as callback, pe64_callback as native_callback, pe64_main as main,
 };
-#[cfg(winelib_target = "aarch64")]
-pub use winelib_macros::{
-    aarch64_callback, aarch64_callback as callback, aarch64_callback as native_callback,
-    aarch64_main as main,
-};
-#[cfg(any(
-    winelib_target = "i386",
-    all(
-        winelib_target = "x86_64",
-        not(target_os = "macos"),
-        not(target_arch = "aarch64")
-    )
-))]
-pub use winelib_macros::{native_callback, native_callback as callback, native_main as main};
-#[cfg(all(
-    doc,
-    not(doctest),
-    feature = "wow64",
-    target_arch = "x86_64",
-    not(target_os = "macos"),
-    winelib_target = "x86_64"
-))]
-pub use winelib_macros::wow64_callback;
 #[cfg(any(
     winelib_target = "wow64",
     winelib_target = "dual",
@@ -153,7 +157,7 @@ pub use wow64::{ConstPtr32, Ptr32, Wow64Allocator, Wow64Box, Wow64Vec};
 ))]
 pub use wow64::{Wow64Allocator, Wow64Box, Wow64Vec};
 
-/// Windows backend selected at build time: `x86_64`, `i386`, `wow64` or `dual`.
+/// Windows backend selected at build time: `x86_64`, `aarch64`, `i386`, `wow64` or `dual`.
 /// Single-target modes fix the backend at build time; `dual` selects at launch.
 pub const WINELIB_TARGET: &str = env!("WINELIB_BUILD_TARGET");
 /// Memory policy selected at build time: `native`, `mixed`, `low31` or `low32`.

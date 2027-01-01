@@ -8,10 +8,10 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 publish.workspace = true
-description = "Build native Winelib and WoW64 applications from Rust on Linux"
+description = "Build native Winelib, paired PE64/WoW64, and dual Wine applications from Rust"
 categories = ["development-tools::cargo-plugins"]
 exclude = ["/tests/"]
 
 [dependencies]
 serde_json = "1"
-winelib-bindgen = { version = "=0.2.0", path = "../winelib-bindgen" }
+winelib-bindgen = { version = "=0.3.0", path = "../winelib-bindgen" }

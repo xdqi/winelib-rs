@@ -4,7 +4,7 @@ use syn::{punctuated::Punctuated, Attribute, Expr, ExprLit, Lit, Meta, Token};
 /// Target of the application, independent of the host running the generator.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Target {
-    /// Linux x86-64, for native Win64 or a 64-bit consumer of PE32/PE64 data.
+    /// Linux or macOS x86-64, for Win64 or a 64-bit consumer of PE32/PE64 data.
     #[default]
     X86_64,
     /// Linux i686, for native Win32 calls with 32-bit Unix Wine.

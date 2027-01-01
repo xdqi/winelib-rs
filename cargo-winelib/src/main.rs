@@ -1,7 +1,7 @@
-//! Link a Rust library into a Linux application started by Wine.
+//! Link a Rust library into a Linux or macOS application started by Wine.
 //!
 //! Install with `cargo install cargo-winelib --locked`. Start with the
-//! [application guide](https://docs.rs/winelib/0.2.0/winelib/) for `Cargo.toml`,
+//! [application guide](https://docs.rs/winelib/0.3.0/winelib/) for `Cargo.toml`,
 //! `build.rs` and `src/lib.rs`. Run from the application directory:
 //!
 //! ```sh
@@ -11,28 +11,36 @@
 //! ```
 //!
 //! `build` prints the launcher path. Keep its output directory together.
-//! `run` uses a disposable, headless Wine prefix with a timeout. It requires
-//! bubblewrap and unprivileged namespaces; the **build** runs outside it.
-//! Build only trusted projects and DLLs.
+//! `run` uses a disposable, headless Wine prefix with a timeout. On Linux it
+//! requires bubblewrap and unprivileged namespaces; the **build** runs outside
+//! it. Build only trusted projects and DLLs.
 //!
 //! The CLI is MIT-licensed. Wine startup and bridge code compiled into the
-//! application has its own [license and linking exception](https://github.com/xdqi/winelib-rs/blob/v0.2.0/LICENSE).
+//! application has its own [license and linking exception](https://github.com/xdqi/winelib-rs/blob/v0.3.0/LICENSE).
 //!
 //! # Selection
 //!
 //! - `--manifest-path` must name an application package, not a virtual workspace.
 //!   Builds resolve offline. Use `cargo fetch` to cache the full dependency
 //!   graph, or `cargo fetch --locked` if the lockfile is already up to date.
-//! - `--target i386` and `--target x86_64` use matching Unix Wine libraries.
-//!   `--target wow64` pairs an ELF64 Rust application with a PE32 bridge.
-//!   Use `--dll PATH` repeatedly to stage trusted PE32 dependencies explicitly.
-//! - `--memory` selects `native` (native targets), `mixed` (WoW64), or
-//!   `low31` / `low32` (x86-64 Rust only). `--single-elf` embeds the bootstrap,
-//!   not Wine or additional DLLs.
-//! - Building needs only the host toolchain; no Wine installation is used.
-//!   `run` discovers a runtime Wine and honors `WINELIB_WINE_ROOT` (the Wine
-//!   installation prefix, not the Wine user prefix). See the
-//!   [setup and linking guide](https://github.com/xdqi/winelib-rs/blob/v0.2.0/docs/guide.md#quick-start).
+//! - `--target i386` and Linux x86-64 `--target x86_64` link native Unix Wine
+//!   applications. `--target wow64` pairs a 64-bit host application with a PE32
+//!   bridge; macOS x86-64 `--target x86_64` and Linux ARM64 `--target x86_64` /
+//!   `--target aarch64` use paired PE64 bridges; `--target dual` compiles
+//!   multiple backends into one ELF64 application for runtime selection. Use
+//!   `--dll PATH` repeatedly to stage trusted PE dependencies explicitly.
+//! - `--memory` selects `native` (Linux native targets and macOS `x86_64`),
+//!   `mixed` (WoW64, Linux AArch64 targets, and `dual`; rejected on macOS
+//!   `x86_64`), or `low31` / `low32` (64-bit hosts; on macOS, `low31` and
+//!   `low32` require `--single-elf`). `--single-elf` packages the application
+//!   and its PE/EXE bootstrap into one executable (ELF on Linux, Mach-O on
+//!   macOS); it does not embed Wine, while `--dll` still stages separate
+//!   business DLLs alongside or inside the payload as required by the target.
+//! - Building needs only the host toolchain (and matching MinGW compiler for
+//!   paired PE targets); no Wine installation is used. `run` discovers a
+//!   runtime Wine and honors `WINELIB_WINE_ROOT` (the Wine installation prefix,
+//!   not the Wine user prefix). See the
+//!   [setup and linking guide](https://github.com/xdqi/winelib-rs/blob/v0.3.0/docs/guide.md#quick-start).
 mod dual;
 mod image;
 mod link;

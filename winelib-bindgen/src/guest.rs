@@ -273,9 +273,7 @@ mod tests {
             guest.code
         );
         assert!(
-            guest
-                .code
-                .contains("offset_of!(PairRecord, cb) == 16usize"),
+            guest.code.contains("offset_of!(PairRecord, cb) == 16usize"),
             "{}",
             guest.code
         );
@@ -296,7 +294,9 @@ mod tests {
         assert!(!guest.code.contains("Ptr32") && !guest.code.contains("ConstPtr32"));
         assert!(pe.header.contains("WINELIB_PE64_REPLY_V4"));
         assert!(pe.header.contains("sizeof(void *) == 8"));
-        assert!(pe.header.contains("GetWindowLongPtrW((void *)(uintptr_t)words[2], (int32_t)words[3])"));
+        assert!(pe
+            .header
+            .contains("GetWindowLongPtrW((void *)(uintptr_t)words[2], (int32_t)words[3])"));
         assert!(!pe.header.contains("UINT32_MAX"));
         assert!(!pe.header.contains("GetWindowLongW("));
         assert_eq!(pe.libraries, "-lkernel32\n-luser32\n");
