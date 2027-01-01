@@ -5,6 +5,8 @@ use crate::{Error, NtStatus, Result};
 use std::{cell::Cell, ffi::c_void, ptr};
 
 pub(super) const GRANULARITY: usize = 0x10000;
+/// 47-bit Windows `HighestUserAddress` inclusive ceiling (`0x7fff_ffff_0000 - 1`).
+pub(super) const WIN64_USER_LIMIT: usize = 0x7fff_fffe_ffff;
 const PAGE: usize = 4096;
 const CURRENT_PROCESS: isize = -1;
 const MEM_COMMIT: u32 = 0x1000;
@@ -55,17 +57,32 @@ pub(super) struct Vm {
     pub(super) teb: CurrentTeb,
 }
 
-pub(super) fn checked_limit(limit: usize) -> Result<usize> {
-    if !(GRANULARITY..=u32::MAX as usize).contains(&limit)
-        || !(limit + 1).is_multiple_of(GRANULARITY)
+fn checked_limit_for(limit: usize, max: usize, low31: bool) -> Result<usize> {
+    if !(GRANULARITY..=max).contains(&limit)
+        || !limit
+            .checked_add(1)
+            .is_some_and(|end| end.is_multiple_of(GRANULARITY))
     {
         return Err(Error::InvalidPointer);
     }
-    Ok(if cfg!(winelib_memory = "low31") {
+    Ok(if low31 {
         limit.min(i32::MAX as usize)
     } else {
         limit
     })
+}
+
+pub(super) fn checked_limit(limit: usize) -> Result<usize> {
+    let max = if cfg!(all(
+        target_arch = "aarch64",
+        winelib_memory = "mixed",
+        not(winelib_target = "wow64")
+    )) {
+        WIN64_USER_LIMIT
+    } else {
+        u32::MAX as usize
+    };
+    checked_limit_for(limit, max, cfg!(winelib_memory = "low31"))
 }
 
 impl Vm {
@@ -104,7 +121,11 @@ impl Vm {
     }
 
     pub(super) fn map(&self, bytes: usize) -> Result<*mut u8> {
-        if bytes == 0 || bytes > (self.limit + 1).saturating_sub(self.lowest) {
+        let available = self.limit.checked_add(1).map_or_else(
+            || (self.limit - self.lowest).saturating_add(1),
+            |end| end.saturating_sub(self.lowest),
+        );
+        if bytes == 0 || bytes > available {
             return Err(Error::InvalidLayout);
         }
         // A tracing hook may itself allocate. It can use existing segments,
@@ -226,6 +247,76 @@ impl Drop for LastError {
             // SAFETY: no thread handoff, detach or Windows dispatch occurs
             // within the guard. Restore only across implicit allocator work.
             unsafe { address.write_volatile(*value) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_limit_for_32bit() {
+        let max = u32::MAX as usize;
+        for valid in [0x7ffe_ffff, 0x7fff_ffff, 0xffff_ffff] {
+            assert_eq!(checked_limit_for(valid, max, false).unwrap(), valid);
+        }
+        for invalid in [
+            0,
+            GRANULARITY,
+            0x7ffe_1234,
+            1usize << 32,
+            0x1_0000_ffff,
+            WIN64_USER_LIMIT,
+            usize::MAX,
+        ] {
+            assert!(matches!(
+                checked_limit_for(invalid, max, false),
+                Err(Error::InvalidPointer)
+            ));
+        }
+    }
+
+    #[test]
+    fn checked_limit_for_low31_clamps() {
+        let max = u32::MAX as usize;
+        assert_eq!(
+            checked_limit_for(0x7ffe_ffff, max, true).unwrap(),
+            0x7ffe_ffff
+        );
+        assert_eq!(
+            checked_limit_for(0xfffe_ffff, max, true).unwrap(),
+            0x7fff_ffff
+        );
+        assert_eq!(
+            checked_limit_for(0xffff_ffff, max, true).unwrap(),
+            0x7fff_ffff
+        );
+    }
+
+    #[test]
+    fn checked_limit_for_47bit() {
+        for valid in [
+            0x7fff_ffff,
+            0xffff_ffff,
+            0x0000_7fff_fffe_ffff,
+            0x0000_0001_0000_ffff,
+        ] {
+            assert_eq!(
+                checked_limit_for(valid, WIN64_USER_LIMIT, false).unwrap(),
+                valid
+            );
+        }
+        for invalid in [
+            0x0000_7fff_ffff_ffff,
+            0x0000_7fff_fffe_1234,
+            0x0000_aaaa_0000_ffff,
+            usize::MAX,
+        ] {
+            assert!(matches!(
+                checked_limit_for(invalid, WIN64_USER_LIMIT, false),
+                Err(Error::InvalidPointer)
+            ));
         }
     }
 }

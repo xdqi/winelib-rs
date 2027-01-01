@@ -7,9 +7,13 @@ use libmimalloc_sys as mi;
 use std::{alloc::Layout, ptr, sync::OnceLock};
 
 const SEGMENT: usize = 32 << 20;
-// The entire 32-bit address space could hold at most this many segments.
-static HEAPS: [OnceLock<Heap>; (1usize << 32) / SEGMENT] =
-    [const { OnceLock::new() }; (1usize << 32) / SEGMENT];
+// 128 slots cover the 32-bit address space (4 GiB); 512 slots provide 16 GiB
+// of pooled small-object capacity for ARM64 47-bit mixed mode.
+#[cfg(target_arch = "aarch64")]
+const SLOTS: usize = 512;
+#[cfg(not(target_arch = "aarch64"))]
+const SLOTS: usize = (1usize << 32) / SEGMENT;
+static HEAPS: [OnceLock<Heap>; SLOTS] = [const { OnceLock::new() }; SLOTS];
 
 struct Heap {
     base: usize,

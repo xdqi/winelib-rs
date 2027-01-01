@@ -3,9 +3,9 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_arch = "aarch64"))]
 const TEST_LIMIT: usize = (1usize << 47) - 1;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_arch = "aarch64")))]
 const TEST_LIMIT: usize = 0x7fff_ffff;
 
 static MAPS: AtomicUsize = AtomicUsize::new(0);
@@ -48,10 +48,50 @@ unsafe extern "C" fn reserve(
     let size = unsafe { *bytes }.next_multiple_of(4096);
     let total = size + vm::GRANULARITY;
     #[cfg(target_os = "macos")]
-    let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
-    #[cfg(not(target_os = "macos"))]
-    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_32BIT;
-    let raw = unsafe { libc::mmap(ptr::null_mut(), total, 3, flags, -1, 0) };
+    let raw = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            total,
+            3,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+    let raw = {
+        let mut chosen = libc::MAP_FAILED;
+        let mut probe = 0x1000_0000usize;
+        while probe + total <= TEST_LIMIT {
+            let p = unsafe {
+                libc::mmap(
+                    ptr::without_provenance_mut(probe),
+                    total,
+                    3,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                    -1,
+                    0,
+                )
+            };
+            if p != libc::MAP_FAILED {
+                chosen = p;
+                break;
+            }
+            probe = probe.saturating_add(total.next_multiple_of(vm::GRANULARITY));
+        }
+        chosen
+    };
+    #[cfg(all(not(target_os = "macos"), not(target_arch = "aarch64")))]
+    let raw = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            total,
+            3,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_32BIT,
+            -1,
+            0,
+        )
+    };
     if raw == libc::MAP_FAILED {
         return -1;
     }
@@ -145,9 +185,9 @@ fn resident_heap_transfer_refill_growth_and_uncertain_release() {
         deallocate(next, over);
         assert_eq!(RELEASES.load(SeqCst), releases + 2);
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_arch = "aarch64"))]
     assert!(map(TEST_LIMIT + 1).is_err());
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_arch = "aarch64")))]
     assert!(map(1usize << 32).is_err());
 }
 

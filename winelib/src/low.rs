@@ -37,7 +37,16 @@ fn install(vm: Vm) -> Result<()> {
 }
 
 /// Allocate a whole region, without allocator metadata (for guarded stacks).
-#[cfg(any(test, winelib_memory = "low31", winelib_memory = "low32"))]
+#[cfg(any(
+    test,
+    winelib_memory = "low31",
+    winelib_memory = "low32",
+    all(
+        target_arch = "aarch64",
+        winelib_memory = "mixed",
+        not(winelib_target = "wow64")
+    )
+))]
 pub(crate) fn map(bytes: usize) -> Result<*mut u8> {
     let vm = VM.get().ok_or(Error::AllocationFailed)?;
     let _error = vm.preserve();

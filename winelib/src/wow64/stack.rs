@@ -11,9 +11,9 @@ pub(crate) const MAPPING: usize = STACK + 2 * PAGE;
 const PROT_NONE: i32 = 0;
 const PROT_READ_WRITE: i32 = 3;
 #[cfg(target_os = "macos")]
-const MAP_PRIVATE_ANONYMOUS: libc::c_int = libc::MAP_PRIVATE | libc::MAP_ANON;
+const MAP_PRIVATE_ANONYMOUS: i32 = 0x0002 | 0x1000;
 #[cfg(not(target_os = "macos"))]
-const MAP_PRIVATE_ANONYMOUS: libc::c_int = 0x02 | 0x20;
+const MAP_PRIVATE_ANONYMOUS: i32 = 0x02 | 0x20;
 pub(super) const STATUS_NO_MEMORY: i32 = 0xc0000017_u32 as i32;
 
 unsafe extern "C" {
@@ -131,9 +131,10 @@ fn switch<F: FnOnce() -> i32>(to_app: bool, f: F) -> i32 {
     status
 }
 
-// SysV: the saved RBP slot marks the next free stack boundary, aligned to 16.
+// SysV: the saved frame pointer marks the next free stack boundary, aligned to 16.
 // A normal call/ret pair preserves the red zone rules and the shadow return stack.
 // No unwinding or non-local exit across this boundary.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn call(
     top: *mut u8,
@@ -150,6 +151,27 @@ unsafe extern "C" fn call(
         "call rax",
         "mov rsp, rbp",
         "pop rbp",
+        "ret",
+    )
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn call(
+    top: *mut u8,
+    entry: unsafe extern "C" fn(*mut c_void, *mut u8) -> i32,
+    data: *mut c_void,
+) -> i32 {
+    naked_asm!(
+        "stp x29, x30, [sp, #-16]!",
+        "mov x29, sp",
+        "mov sp, x0",
+        "mov x3, x1",
+        "mov x0, x2",
+        "mov x1, x29",
+        "blr x3",
+        "mov sp, x29",
+        "ldp x29, x30, [sp], #16",
         "ret",
     )
 }
