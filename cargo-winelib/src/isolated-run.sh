@@ -2,6 +2,8 @@
 set -euo pipefail
 app=$1; exe=$2; arch=$3; root=$4
 shift 4
+app_timeout=${WINELIB_TEST_TIMEOUT:-15}
+[[ $app_timeout =~ ^[1-9][0-9]{0,3}$ && $app_timeout -le 3600 ]] || exit 2
 host_arch=$(uname -m)
 case $arch in win32|win64|wow64|aarch64|dual) ;; *) exit 2 ;; esac
 if [[ $arch == aarch64 && $host_arch != aarch64 ]]; then
@@ -224,7 +226,7 @@ if [[ $host_arch == aarch64 && -d /sys/devices/system/cpu ]]; then
     opts+=(--ro-bind /sys/devices/system/cpu /sys/devices/system/cpu)
 fi
 command -v bwrap >/dev/null || { echo "Missing bubblewrap (bwrap) required for isolated runner" >&2; exit 2; }
-timeout -k 3s 60s bwrap --unshare-all --die-with-parent --new-session --clearenv \
+timeout -k 3s "$((app_timeout + 45))s" bwrap --unshare-all --die-with-parent --new-session --clearenv \
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 "${lib32_opts[@]}" \
     --symlink usr/sbin /sbin --dev /dev --proc /proc --tmpfs /tmp \
     --dir /home/test --dir /run --tmpfs /test "${opts[@]}" --ro-bind "$app" /app \
@@ -232,6 +234,11 @@ timeout -k 3s 60s bwrap --unshare-all --die-with-parent --new-session --clearenv
     --setenv PATH /usr/bin --setenv WINEDEBUG -all \
     --setenv WINELOADER "$loader" --setenv WINESERVER "$server" \
     --setenv WINELIB_WINE_ROOT "$root" \
+    --setenv WINELIB_MEMORY_STATS "${WINELIB_MEMORY_STATS:-0}" \
+    --setenv WINELIB_TEST_LIST "${WINELIB_TEST_LIST:-}" --setenv WINELIB_TEST_EXACT "${WINELIB_TEST_EXACT:-}" \
+    --setenv WINELIB_TEST_SKIP "${WINELIB_TEST_SKIP:-}" --setenv WINELIB_APP_TIMEOUT "$app_timeout" \
+    --setenv WINELIB_TEST_FILTER "${WINELIB_TEST_FILTER:-}" --setenv WINELIB_TEST_MODE "${WINELIB_TEST_MODE:-}" \
+    --setenv WINELIB_TEST_BACKEND "${WINELIB_TEST_BACKEND:-}" \
     --setenv WINEDLLOVERRIDES 'mscoree,mshtml,winemenubuilder.exe,winedbg.exe=d' \
     --chdir /tmp -- bash -euc '
     exe=$1; arch=$2; host_arch=$3; fex_ec=$4; fex_wow=$5; shift 5
@@ -271,17 +278,17 @@ timeout -k 3s 60s bwrap --unshare-all --die-with-parent --new-session --clearenv
     "$WINELOADER" wineboot -u; timeout 8s "$WINESERVER" -w
     status=0
     if [[ $arch == dual ]]; then
-        timeout 15s "/app/$exe" "$@" || status=$?
+        timeout "${WINELIB_APP_TIMEOUT}s" "/app/$exe" "$@" || status=$?
     elif [[ $arch == wow64 || ( $host_arch == aarch64 && ( $arch == win64 || $arch == aarch64 ) ) ]]; then
         if [[ $exe == *.dll ]]; then
-            timeout 15s "/app/$exe" "$@" || status=$?
+            timeout "${WINELIB_APP_TIMEOUT}s" "/app/$exe" "$@" || status=$?
         elif [[ $exe == launch ]]; then
-            WINEDLLPATH=/app timeout 15s /app/launch "$@" || status=$?
+            WINEDLLPATH=/app timeout "${WINELIB_APP_TIMEOUT}s" /app/launch "$@" || status=$?
         else
-            WINEDLLPATH=/app timeout 15s "$WINELOADER" "/app/$exe" "$@" || status=$?
+            WINEDLLPATH=/app timeout "${WINELIB_APP_TIMEOUT}s" "$WINELOADER" "/app/$exe" "$@" || status=$?
         fi
     else
-        timeout 15s "/app/$exe" "$@" || status=$?
+        timeout "${WINELIB_APP_TIMEOUT}s" "/app/$exe" "$@" || status=$?
     fi
     timeout 8s "$WINESERVER" -w
     if (( status != 0 )); then exit "$status"; fi

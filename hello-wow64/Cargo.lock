@@ -136,7 +136,7 @@ checksum = "c2273170091edfe338bd42860f569d8714e59c25dade78e8a8e586a062aa8fe3"
 
 [[package]]
 name = "winelib"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "allocator-api2",
  "libc",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "winelib-bindgen"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "prettyplease",
  "syn",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "winelib-macros"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "quote",
  "syn",

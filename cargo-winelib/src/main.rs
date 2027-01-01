@@ -1,7 +1,7 @@
 //! Link a Rust library into a Linux or macOS application started by Wine.
 //!
 //! Install with `cargo install cargo-winelib --locked`. Start with the
-//! [application guide](https://docs.rs/winelib/0.3.1/winelib/) for `Cargo.toml`,
+//! [application guide](https://docs.rs/winelib/0.4.0/winelib/) for `Cargo.toml`,
 //! `build.rs` and `src/lib.rs`. Run from the application directory:
 //!
 //! ```sh
@@ -16,7 +16,7 @@
 //! it. Build only trusted projects and DLLs.
 //!
 //! The CLI is MIT-licensed. Wine startup and bridge code compiled into the
-//! application has its own [license and linking exception](https://github.com/xdqi/winelib-rs/blob/v0.3.1/LICENSE).
+//! application has its own [license and linking exception](https://github.com/xdqi/winelib-rs/blob/v0.4.0/LICENSE).
 //!
 //! # Selection
 //!
@@ -41,12 +41,17 @@
 //!   paired PE targets); no Wine installation is used. `run` discovers a
 //!   runtime Wine and honors `WINELIB_WINE_ROOT` (the Wine installation prefix,
 //!   not the Wine user prefix). See the
-//!   [setup and linking guide](https://github.com/xdqi/winelib-rs/blob/v0.3.1/docs/guide.md#quick-start).
+//!   [setup and linking guide](https://github.com/xdqi/winelib-rs/blob/v0.4.0/docs/guide.md#quick-start).
+mod doctor;
 mod dual;
 mod image;
+mod inspect;
 mod link;
 mod manifest;
+mod scaffold;
 mod selection;
+mod size;
+mod test_runner;
 mod wine;
 mod wow64;
 
@@ -59,7 +64,7 @@ use std::{
 };
 use winelib_bindgen::Target;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "cargo winelib <build|run> [--target x86_64|aarch64|i386|wow64|dual] [--host-target TRIPLE] [--memory native|mixed|low31|low32] [--single-elf] [--release] [--manifest-path PATH] [--frozen] [-- <args>...]\nPaired targets: [--dll PATH]... (WoW64/dual/macOS x86_64/Linux ARM64) [--large-address-aware|--no-large-address-aware] (WoW64/dual only; macOS dual low31/low32 require --single-elf)";
+const HELP: &str = "cargo winelib doctor [--target TARGET] [--build-only|--runtime-only] [--json]\ncargo winelib inspect [diff|check-abi|skeleton] DLL [PATH] [--json]\ncargo winelib new NAME [--target TARGET] [--single-elf]\ncargo winelib size FILE_OR_DIR...\ncargo winelib test [--test PACKAGE] [FILTER] [--list] [--ignored|--include-ignored] [--skip NAME] [--exact] [--isolate] [--test-threads N] [--timeout SECONDS] [--all-backends|--backend NAME] [build options]\ncargo winelib <build|run> [--target x86_64|aarch64|i386|wow64|dual] [--host-target TRIPLE] [--memory native|mixed|low31|low32] [--single-elf] [--release [--optimize-size]] [--manifest-path PATH] [--frozen] [-- <args>...]\nPaired targets: [--dll PATH]... (WoW64/dual/macOS x86_64/Linux ARM64) [--large-address-aware|--no-large-address-aware] (WoW64/dual only; macOS dual low31/low32 require --single-elf)";
 fn check(c: &mut Command) -> Result<()> {
     let status = c.status()?;
     if !status.success() {
@@ -80,9 +85,18 @@ fn run() -> Result<()> {
     if args.peek().map(String::as_str) == Some("winelib") {
         args.next();
     }
-    let launch = match args.next().as_deref() {
+    let command = args.next();
+    let testing = command.as_deref() == Some("test");
+    let mut tests = test_runner::Options::default();
+    let mut suite = None;
+    let mut backend = None;
+    let launch = match command.as_deref() {
+        Some("doctor") => return doctor::run(args.collect()),
+        Some("inspect") => return inspect::run(args.collect()),
+        Some("new") => return scaffold::run(args.collect()),
+        Some("size") => return size::run(args.collect()),
         Some("build") => false,
-        Some("run") => true,
+        Some("run" | "test") => true,
         Some("--help" | "-h") => {
             println!("{HELP}");
             return Ok(());
@@ -97,11 +111,41 @@ fn run() -> Result<()> {
     let mut options = wow64::Options::default();
     let mut single = false;
     let mut release = false;
+    let mut optimize_size = false;
     let mut lock = "--offline";
     let mut app_args = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--" if launch => {
+            "--test" if testing && suite.is_none() => suite = Some(args.next().ok_or(HELP)?),
+            "--list" if testing => tests.list = true,
+            "--exact" if testing => tests.exact = true,
+            "--isolate" if testing => tests.isolate = true,
+            "--skip" if testing => {
+                let skip = args.next().ok_or(HELP)?;
+                if skip.is_empty() || skip.contains(['\r', '\n']) {
+                    return Err("invalid --skip pattern".into());
+                }
+                tests.skip.push(skip);
+            }
+            "--ignored" | "--include-ignored" if testing && tests.mode.is_none() => {
+                tests.mode = Some(arg[2..].to_owned())
+            }
+            "--timeout" if testing && tests.timeout.is_none() => {
+                tests.timeout = Some(test_runner::number(&arg, &args.next().ok_or(HELP)?, 3600)?)
+            }
+            "--test-threads" if testing && tests.jobs.is_none() => {
+                tests.jobs = Some(test_runner::number(&arg, &args.next().ok_or(HELP)?, 16)?)
+            }
+            _ if testing && arg.starts_with("--test-threads=") && tests.jobs.is_none() => {
+                tests.jobs = Some(test_runner::number("--test-threads", &arg[15..], 16)?)
+            }
+            "--all-backends" if testing && backend.is_none() => backend = Some("all".to_string()),
+            "--backend" if testing && backend.is_none() => backend = Some(args.next().ok_or(HELP)?),
+            "--nocapture" | "--" if testing => (),
+            _ if testing && !arg.starts_with('-') && tests.filter.is_none() => {
+                tests.filter = Some(arg)
+            }
+            "--" if launch && !testing => {
                 app_args.extend(args);
                 break;
             }
@@ -127,11 +171,31 @@ fn run() -> Result<()> {
             }
             "--single-elf" if !single => single = true,
             "--release" => release = true,
+            "--optimize-size" => optimize_size = true,
             "--frozen" => lock = "--frozen",
             _ => return Err(HELP.into()),
         }
     }
-    let manifest = manifest.canonicalize()?;
+    if optimize_size && !release {
+        return Err("--optimize-size requires --release".into());
+    }
+    let mut manifest = manifest.canonicalize()?;
+    if let Some(name) = suite {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err("--test expects a package name under tests/".into());
+        }
+        let package = manifest
+            .with_file_name("tests")
+            .join(name)
+            .join("Cargo.toml");
+        manifest = package
+            .canonicalize()
+            .map_err(|e| format!("cannot open Wine test package {}: {e}", package.display()))?;
+    }
     let (selection, info) = Selection::discover(
         &manifest,
         lock,
@@ -162,6 +226,15 @@ fn run() -> Result<()> {
     let arm64_dual = selection.is_arm64_dual();
     let macos_dual = selection.is_macos_dual();
     let has_wow64 = selection.has_wow64();
+    let backends = match (dual, backend.as_deref()) {
+        (false, None) => vec![selection.target],
+        (true, Some("all")) if arm64_dual => vec!["win64", "wow64", "aarch64"],
+        (true, Some("all")) => vec!["win64", "wow64"],
+        (true, None | Some("win64")) => vec!["win64"],
+        (true, Some("wow64")) => vec!["wow64"],
+        (true, Some("aarch64")) if arm64_dual => vec!["aarch64"],
+        _ => return Err("invalid test backend for selected target (requires dual)".into()),
+    };
     if arm64_dual {
         options.validate_for_dual_arm64()?;
     } else if macos_dual {
@@ -223,6 +296,9 @@ fn run() -> Result<()> {
     } else if arch == Target::I386 {
         root = root.join("i386");
     }
+    if testing {
+        root = root.join("tests");
+    }
     let root = root
         .join(if release { "release" } else { "debug" })
         .join(name);
@@ -241,6 +317,16 @@ fn run() -> Result<()> {
     if release {
         cmd.arg("--release");
     }
+    if optimize_size {
+        cmd.args([
+            "--config",
+            "profile.release.opt-level=\"z\"",
+            "--config",
+            "profile.release.lto=\"fat\"",
+            "--config",
+            "profile.release.codegen-units=1",
+        ]);
+    }
     enum BackendTools {
         Native,
         Wow64(wow64::Tools),
@@ -258,6 +344,19 @@ fn run() -> Result<()> {
         cmd.args(["--crate-type", "staticlib"]);
         BackendTools::Native
     };
+    if testing {
+        if !cmd.get_args().any(|arg| arg == "--") {
+            cmd.arg("--");
+        }
+        // Keep all application test constructors in the archive member extracted with main.
+        cmd.args([
+            "--cfg",
+            "test",
+            "--cfg",
+            "winelib_test",
+            "-Ccodegen-units=1",
+        ]);
+    }
     let mut configured = std::collections::BTreeSet::new();
     let mut runtimes = std::collections::BTreeSet::new();
     let mut artifact = None;
@@ -306,6 +405,28 @@ fn run() -> Result<()> {
     }
     let artifact =
         artifact.ok_or_else(|| format!("Cargo returned no {suffix} artifact for {name}"))?;
+    if testing {
+        let mut nm = Command::new(selection.host_nm());
+        if use_cdylib && !selection.is_macos() {
+            nm.arg("-D");
+        }
+        let symbols = output(nm.args(["-g", "-j", "--defined-only"]).arg(&artifact))?;
+        let marker = if selection.is_macos() {
+            "___winelib_test_entry"
+        } else {
+            "__winelib_test_entry"
+        };
+        if !symbols
+            .split(|&b| b == b'\n')
+            .any(|line| line == marker.as_bytes())
+        {
+            return Err(
+                "missing Wine test entry; use #[winelib::main] and a test-capable winelib version"
+                    .into(),
+            );
+        }
+        eprintln!("Collecting #[winelib::test] cases in the library only; use cargo test for ordinary Rust tests");
+    }
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
@@ -403,6 +524,10 @@ fn run() -> Result<()> {
             .env("WINELIB_RUNNER_SERVER", &wine.server)
             .env("WINELIB_RUNNER_LIBDIR", &wine.unix_libdir)
             .args(&app_args);
+        runner.env_remove("WINELIB_TEST_TIMEOUT");
+        if testing {
+            return tests.run(runner, &backends);
+        }
         // Preserve the application's exit code on both execution backends.
         use std::os::unix::process::CommandExt;
         return Err(runner.exec().into());

@@ -176,6 +176,7 @@ pub fn configure() -> (&'static str, &'static str) {
         println!("cargo::rustc-check-cfg=cfg({key}, values({values}))");
         println!("cargo::rustc-cfg={key}=\"{selected}\"");
     }
+    println!("cargo::rustc-check-cfg=cfg(winelib_test)");
     println!("cargo::rustc-check-cfg=cfg(winelib_app)");
     println!("cargo::rustc-check-cfg=cfg(winelib_pe64)");
     (target, memory)

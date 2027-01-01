@@ -227,3 +227,20 @@ fn main() -> winelib::Result<()> {
     println!("WoW64 nested callbacks passed (64 rounds)");
     Ok(())
 }
+
+#[cfg(test)]
+mod wine_tests {
+    #[winelib::test]
+    fn startup_thread() {
+        assert!(winelib::thread::active());
+        let scope = winelib::memory::wow64::MemoryScope::start();
+        let data = super::mem::new(17u32).unwrap();
+        assert_eq!(*data, 17);
+        drop(data);
+        assert!(scope.finish().allocations >= 1);
+        assert_eq!(
+            unsafe { super::windows::GetCurrentThreadId() },
+            winelib::startup_thread_id()
+        );
+    }
+}

@@ -2,6 +2,23 @@
 
 Run these commands from a trusted checkout. See the [application guide](guide.md#quick-start) for build and runner prerequisites.
 
+## Developer tools and test runner
+
+```sh
+cargo test --offline --locked -p cargo-winelib --test wine_unit -- --ignored
+cargo build --offline --locked -p cargo-winelib
+bash cargo-winelib/tests/tool_matrix.sh /path/to/wine10 /path/to/wine11 /path/to/wine12
+```
+
+The second check requires Linux x86-64, the i686 Linux standard library and
+multilib toolchain, MinGW, and installed Wine roots supporting both i386 Unix
+and new WoW64. Use absolute roots. Set `WINELIB_CLI` for a non-default CLI
+location. The script builds optimized release test applications in a disposable
+Cargo target directory, then runs the same files under each runtime, verifying
+checksums after every pair of isolated runs. It tests native i386 and both dual
+backends (sidecar and single ELF). The app assertions check Wine thread identity
+or the selected backend. This is not an ARM64, macOS or Windows hardware test.
+
 ## Documentation and packaging
 
 ```sh

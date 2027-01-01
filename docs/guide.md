@@ -7,7 +7,7 @@
 On Linux (x86-64 or AArch64 GNU) or macOS (x86-64) with Rust 1.93 or later, install the Cargo subcommand for your own project:
 
 ```sh
-cargo install cargo-winelib --version 0.3.1 --locked
+cargo install cargo-winelib --version 0.4.0 --locked
 ```
 
 Add `winelib` and `winelib-bindgen` as shown in [Using native Winelib from another package](#using-native-winelib-from-another-package) or [WoW64 application calls](#application-calls). `winelib` re-exports the macros from `winelib-macros`; no separate macro dependency is needed.
@@ -155,7 +155,7 @@ prefix. Use `cargo winelib run --single-elf` for the disposable sandbox.
   multiple Windows backends into one host application (ELF64 on Linux, Mach-O
   on macOS) so user code can select the active backend before Wine loads
   `ntdll.so`. Enable
-  `winelib = { version = "0.3.1", features = ["wow64"] }`, generate bindings
+  `winelib = { version = "0.4.0", features = ["wow64"] }`, generate bindings
   with `winelib_bindgen::app()` in `build.rs`, and return `winelib::Launch`
   (`Launch::win64`, `Launch::wow64`, `Launch::aarch64` on Linux AArch64, or
   `Launch::exit`) from `#[winelib::main]`. Under `dual`, `#[winelib::callback]`
@@ -234,10 +234,10 @@ Select `wow64` as in [hello-wow64](../hello-wow64/) and enable the matching runt
 crate-type = ["cdylib"]
 
 [dependencies]
-winelib = { version = "0.3.1", features = ["wow64"] }
+winelib = { version = "0.4.0", features = ["wow64"] }
 
 [build-dependencies]
-winelib-bindgen = "0.3.1"
+winelib-bindgen = "0.4.0"
 ```
 
 ```rust
@@ -406,10 +406,10 @@ Start with [hello-wine](../hello-wine/). Use a `staticlib` target and add the ge
 crate-type = ["staticlib"]
 
 [dependencies]
-winelib = "0.3.1"
+winelib = "0.4.0"
 
 [build-dependencies]
-winelib-bindgen = "0.3.1"
+winelib-bindgen = "0.4.0"
 ```
 
 Add [build.rs](../hello-wine/build.rs) beside your package manifest:
@@ -658,6 +658,124 @@ is the canonical IUnknown; all faces share a count and survive until the final
 Release, including after dropping the initial `ComObject`. A method retains its
 implementation during reentry. Callbacks must not unwind or leave the creating
 STA. No aggregation, general COM server registration or cross-thread use.
+
+## Developer tools
+
+Use matching versions of the CLI, runtime and generator. `new` writes registry
+dependencies rather than paths to a checkout.
+
+```sh
+cargo winelib new demo --target dual
+cd demo
+cargo fetch
+cargo winelib doctor --build-only
+cargo winelib doctor --runtime-only --target dual --json
+cargo winelib build --release --optimize-size
+cargo winelib size target/winelib/dual/release/demo/app
+```
+
+`new --list` lists templates. In addition to native, single-elf, wow64 and dual,
+`--template dll`, `--template callback` and `--template com` provide x86_64
+examples for a shared provider contract, a thread timer and COM stream/owner
+calls. Follow the generated README to build and stage the DLL provider.
+`new` refuses existing destinations. `--single-elf` changes the generated build
+instructions; pass it to subsequent builds as well. The Linux native DLL sample
+needs the normal sidecar directory.
+Doctor uses frozen Cargo metadata for project checks. Its tool and Wine probes
+do not compile the application, run build scripts or initialize a Wine prefix.
+A successful probe is not proof that a project links or runs.
+
+`--optimize-size` selects `opt-level="z"`, fat LTO and one codegen unit for
+release builds. It does not override panic handling or strip the finished image.
+Expect slower compilation; measure your own application. `size` accepts files or
+directories and reports file lengths and recognized ELF, Mach-O and PE sections.
+Sections marked `nobits` have logical size but no corresponding file payload.
+
+```sh
+cargo winelib inspect vendor.dll --json
+cargo winelib inspect diff vendor32.dll vendor64.dll
+cargo winelib inspect check-abi vendor.dll src/contract.rs --optional scale_v2
+cargo winelib inspect skeleton vendor.dll
+```
+
+Inspection does not load the DLL. It reports exports, eager and delay-load
+imports, stdcall name decoration, large-address awareness and fixed file/product
+versions when available. Restrict the report with `--imports` or `--exports`.
+`diff` compares architecture, DLL name, exports and both kinds of imports; it
+does not compare bytes or resource versions. Differences are not errors. `check-abi` takes the actual Rust source containing the public
+`exports` module, not an `include!` wrapper. It checks names only; repeat
+`--optional NAME` for optional contract exports. A forwarded name counts as
+present. Neither the target DLL nor the calling convention is verified. Fill in
+real signatures from the vendor contract before using skeleton output.
+
+### Low-address allocator statistics
+
+Set `WINELIB_MEMORY_STATS=1` before `cargo winelib run` to collect counts from
+low allocator initialization and print one report when the application returns.
+For a region of interest, start `winelib::wow64::MemoryScope::start()` and call
+`finish()` on the scope. Native low31/low32 builds expose these types through
+`winelib::native`. `MemoryStats::snapshot()` also enables collection. Snapshots
+are process-wide and not transactional; compare them with workers quiescent.
+Late activation can yield negative live deltas for pre-existing allocations.
+The peak tracks live payload, not temporary copies during realloc. This is not
+process RSS or a leak detector: it excludes host System allocations, Wine's own
+heap and guarded stacks. Live mappings can include quarantined failed releases.
+`release_failures` includes all low VM releases, even stack and pool cleanup.
+`discarded_mapping_bytes` counts rejected or redundant views whose release failed.
+
+Use `WINELIB_MEMORY_STATS=trace` for a bounded live-object report with addresses,
+allocation kind and payload bytes. The fixed table has 2048 slots, probes at most
+32 per allocation and reports how many insertions it dropped. This does not
+capture call stacks or infer which address ranges the OS could still allocate.
+Enable only while debugging; the output contains process addresses.
+
+## Testing a Wine application
+
+Use `cargo winelib test` for library unit tests that need a live Wine thread.
+Keep the normal `#[winelib::main]` entry; the test build substitutes the test
+runner for its body, so application initialization is **not** performed.
+
+```rust,ignore
+#[cfg(test)]
+mod wine_tests {
+    #[winelib::test]
+    fn startup() -> winelib::Result<()> {
+        assert!(winelib::thread::active());
+        assert_ne!(winelib::startup_thread_id(), 0);
+        Ok(())
+    }
+}
+```
+
+```sh
+cargo winelib test --list
+cargo winelib test startup
+cargo winelib test --target dual --all-backends
+cargo winelib test --target dual --backend wow64 --ignored
+```
+
+The CLI passes `cfg(test)` and `cfg(winelib_test)` to the application library,
+not its dependencies. Use regular dependencies, not dev-dependencies, for these
+cases. Ordinary `#[test]` functions still belong to `cargo test`. Put `#[ignore]`
+after `#[winelib::test]` for ignored cases. Filtering uses a substring of the
+module-qualified name; `--exact` requires a full match. Repeat `--skip PATTERN`
+to exclude matching names. `--include-ignored` runs both normal and ignored
+cases. Output is always uncaptured. Tests run serially in the same process by
+default. Dual defaults to Win64. Each backend gets a separate isolated run.
+Use `--timeout SECONDS` (1–3600) to override the application timeout per run.
+
+`--isolate` discovers cases first and starts a new Wine prefix per case. This
+costs a Wine boot per case but keeps one abort from stopping unrelated tests.
+`--test-threads N` (1–16) with N greater than one implies isolation and runs
+batches of up to N processes, each still on its own Wine startup thread.
+Failures propagate to the CLI. `#[should_panic]` is unsupported.
+
+For a separate Wine integration package, use `cargo winelib test --test NAME`.
+This selects `tests/NAME/Cargo.toml` next to the supplied application manifest.
+Give it its own `[lib]`, `#[winelib::main]`, bindings and dependencies, following
+[cargo-winelib/tests/dual](../cargo-winelib/tests/dual/). It may either be a
+workspace member or declare its own `[workspace]`. Ordinary `tests/*.rs` files
+are not Winelib packages; run those with `cargo test`.
 
 ## Boundaries
 

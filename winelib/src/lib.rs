@@ -45,7 +45,8 @@ mod image;
     winelib_memory = "low32"
 ))]
 mod low;
-mod memory;
+/// ABI-specific storage helpers and optional low-address allocator diagnostics.
+pub mod memory;
 #[cfg(any(
     winelib_target = "wow64",
     winelib_target = "dual",
@@ -122,7 +123,9 @@ pub use winelib_macros::{
     aarch64_callback, dual_arm64_main as main, pe64_callback, pe64_callback as native_callback,
     wow64_callback,
 };
-pub use winelib_macros::{abi, implement, w};
+pub use winelib_macros::{abi, implement, test, w};
+#[doc(hidden)]
+pub mod testing;
 #[cfg(all(
     winelib_target = "dual",
     not(target_arch = "aarch64"),

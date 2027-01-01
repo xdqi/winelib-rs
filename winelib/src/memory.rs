@@ -157,6 +157,12 @@ pub mod native {
         Vec::new()
     }
 
+    #[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
+    pub use crate::low::stats::{
+        memory_stats_enabled, report_memory_stats, report_memory_stats_if_enabled, MemoryScope,
+        MemoryStats,
+    };
+
     owners!();
 }
 
@@ -166,11 +172,16 @@ pub mod native {
     target_arch = "aarch64",
     all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
 ))]
+/// Explicit low-storage owners plus low allocator statistics and reporting.
 pub mod wow64 {
     /// Allocate `count` clones in low storage with `vec![value; count]`.
     /// Returns an error if the layout or reservation fails.
     #[doc(inline)]
     pub use crate::__winelib_wow64_vec as vec;
+    pub use crate::low::stats::{
+        memory_stats_enabled, report_memory_stats, report_memory_stats_if_enabled, MemoryScope,
+        MemoryStats,
+    };
     use std::{alloc::Layout, ptr::NonNull};
 
     #[cfg(not(winelib_nightly))]

@@ -298,6 +298,15 @@ pub(crate) fn application<T: MainResult>(main: impl FnOnce() -> T) -> Option<i32
             };
             worker.wait();
         }
+        // Wine may terminate without running the host libc exit handlers.
+        #[cfg(any(
+            winelib_target = "wow64",
+            winelib_target = "dual",
+            target_arch = "aarch64",
+            winelib_memory = "low31",
+            winelib_memory = "low32"
+        ))]
+        crate::low::stats::report_memory_stats_if_enabled();
     })
     .then_some(exit)
     .flatten()

@@ -110,3 +110,25 @@ fn main() -> winelib::Launch {
         }
     }
 }
+
+#[cfg(test)]
+mod wine_tests {
+    #[winelib::test]
+    fn startup_thread() {
+        assert!(winelib::thread::active());
+        assert_ne!(winelib::startup_thread_id(), 0);
+        match std::env::var("WINELIB_TEST_BACKEND").unwrap().as_str() {
+            "win64" => assert!(winelib::thread::active_native()),
+            "wow64" => assert!(winelib::thread::active_wow64()),
+            #[cfg(target_arch = "aarch64")]
+            "aarch64" => assert!(winelib::thread::active_aarch64()),
+            other => panic!("unexpected backend: {other}"),
+        }
+    }
+
+    #[winelib::test]
+    #[ignore]
+    fn intentional_failure() -> Result<(), &'static str> {
+        Err("intentional test failure")
+    }
+}

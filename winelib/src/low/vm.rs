@@ -120,7 +120,7 @@ impl Vm {
         }
     }
 
-    pub(super) fn map(&self, bytes: usize) -> Result<*mut u8> {
+    pub(super) fn map_ex(&self, bytes: usize) -> Result<(*mut u8, usize)> {
         let available = self.limit.checked_add(1).map_or_else(
             || (self.limit - self.lowest).saturating_add(1),
             |end| end.saturating_sub(self.lowest),
@@ -174,20 +174,28 @@ impl Vm {
                 .is_none_or(|last| last > self.limit)
         {
             if !base.is_null() {
-                unsafe { self.release(base) };
+                unsafe { self.discard(base, size) };
             }
             return Err(Error::InvalidPointer);
         }
-        Ok(base)
+        Ok((base, size))
+    }
+
+    /// Release an unpublished view, accounting separately for cleanup failures.
+    pub(super) unsafe fn discard(&self, base: *mut u8, bytes: usize) {
+        if !unsafe { self.release(base) } {
+            super::stats::record_discard_failure(bytes);
+        }
     }
 
     /// Consume a whole mapping exactly once. Never query its state after the
     /// call: another thread could already own a new view at the same address.
-    pub(super) unsafe fn release(&self, original: *mut u8) {
+    pub(super) unsafe fn release(&self, original: *mut u8) -> bool {
         let mut base = original;
         let mut size = 0;
         let status = unsafe { (self.free)(CURRENT_PROCESS, &mut base, &mut size, MEM_RELEASE) };
         if status != 0 {
+            super::stats::record_release_failure();
             // Neither return the region to a pool nor enqueue an uncertain
             // release. Report without stdio locks, heap allocation or panic.
             use std::fmt::{self, Write};
@@ -199,7 +207,9 @@ impl Vm {
                 }
             }
             let _ = writeln!(Stderr, "winelib: NtFreeVirtualMemory({original:p}) failed ({status:#x}); mapping quarantined");
+            return false;
         }
+        true
     }
 
     pub(super) fn preserve(&self) -> LastError {

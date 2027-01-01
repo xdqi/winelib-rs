@@ -6,7 +6,7 @@ use crate::{Error, Result};
 use libmimalloc_sys as mi;
 use std::{alloc::Layout, ptr, sync::OnceLock};
 
-const SEGMENT: usize = 32 << 20;
+pub(super) const SEGMENT: usize = 32 << 20;
 // 128 slots cover the 32-bit address space (4 GiB); 512 slots provide 16 GiB
 // of pooled small-object capacity for ARM64 47-bit mixed mode.
 #[cfg(target_arch = "aarch64")]
@@ -26,7 +26,7 @@ unsafe impl Send for Heap {}
 unsafe impl Sync for Heap {}
 
 impl Heap {
-    fn register(vm: &Vm, base: *mut u8) -> Result<Self> {
+    fn register(vm: &Vm, base: *mut u8, bytes: usize) -> Result<Self> {
         let mut id = ptr::null_mut();
         // SAFETY: a fresh, zero-filled, committed 64 KiB-aligned Wine view.
         // Mark it pinned so mimalloc cannot purge/decommit Wine's pages, and
@@ -43,11 +43,12 @@ impl Heap {
                 true,
                 &mut id,
             ) {
-                vm.release(base);
+                vm.discard(base, bytes);
                 return Err(Error::AllocationFailed);
             }
-            // Registration transferred the whole view to mimalloc. Even if
-            // heap creation fails it is no longer safe to unmap this region.
+            // The view now belongs to mimalloc for process life, even if heap
+            // creation fails and it can no longer be released safely.
+            super::stats::record_segment(bytes);
             if id.is_null() {
                 return Err(Error::AllocationFailed);
             }
@@ -93,7 +94,8 @@ pub(super) fn preallocate(vm: &Vm) -> Result<()> {
     if unsafe { mi::mi_arena_min_size() } > SEGMENT {
         return Err(Error::InvalidLayout);
     }
-    let heap = Heap::register(vm, vm.map(SEGMENT)?)?;
+    let (base, bytes) = vm.map_ex(SEGMENT)?;
+    let heap = Heap::register(vm, base, bytes)?;
     HEAPS[0].set(heap).map_err(|_| Error::ProtocolMismatch)
 }
 
@@ -109,15 +111,15 @@ pub(super) fn allocate(vm: &Vm, layout: Layout, zeroed: bool) -> Option<*mut u8>
             }
             continue;
         }
-        let base = vm.map(SEGMENT).ok()?;
+        let (base, bytes) = vm.map_ex(SEGMENT).ok()?;
         if let Some(heap) = slot.get() {
-            unsafe { vm.release(base) };
+            unsafe { vm.discard(base, bytes) };
             if let Some(ptr) = heap.allocate(layout, zeroed) {
                 return Some(ptr);
             }
             continue;
         }
-        let mut heap = Heap::register(vm, base).ok()?;
+        let mut heap = Heap::register(vm, base, bytes).ok()?;
         for target in std::iter::once(slot).chain(slots) {
             match target.set(heap) {
                 Ok(()) => return target.get()?.allocate(layout, zeroed),

@@ -1,4 +1,4 @@
-//! Procedural macros for [winelib](https://docs.rs/winelib/0.3.1/winelib/).
+//! Procedural macros for [winelib](https://docs.rs/winelib/0.4.0/winelib/).
 //!
 //! Applications should depend on `winelib`, **not** directly on this crate.
 //! The runtime re-exports the implementation appropriate for the application,
@@ -16,7 +16,7 @@
 //! The standalone [`macro@callback`] has no runtime scope check. It is not
 //! the application callback selected by `winelib`.
 //!
-//! The macros themselves are MIT-licensed. The [runtime linking exception](https://github.com/xdqi/winelib-rs/blob/v0.3.1/LICENSE)
+//! The macros themselves are MIT-licensed. The [runtime linking exception](https://github.com/xdqi/winelib-rs/blob/v0.4.0/LICENSE)
 //! covers the Wine entry points and callback adapters they emit, not your
 //! own function bodies.
 
@@ -336,14 +336,20 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
             .to_compile_error()
             .into();
     }
+    let harness = match kind {
+        EntryKind::Dual | EntryKind::DualArm64 => quote! {
+            fn __winelib_entry() -> ::winelib::Launch { ::winelib::testing::launch() }
+        },
+        _ => quote! { fn __winelib_entry() -> i32 { ::winelib::testing::run() } },
+    };
     let glue = match kind {
         EntryKind::Wow64 => quote! {
             include!(concat!(env!("OUT_DIR"), "/winelib.rs"));
-            #[cfg(not(test))]
+            #[cfg(any(not(test), winelib_test))]
             #[unsafe(no_mangle)]
             pub static __wine_unix_call_wow64_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
                 unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
-                    unsafe { ::winelib::wow64::start(data, __WINELIB_TAG, __WINELIB_COUNT, main) }
+                    unsafe { ::winelib::wow64::start(data, __WINELIB_TAG, __WINELIB_COUNT, __winelib_entry) }
                 }
                 [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
             };
@@ -352,25 +358,25 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
             #[allow(unexpected_cfgs)]
             #[cfg(winelib_app)]
             include!(concat!(env!("OUT_DIR"), "/winelib.rs"));
-            #[cfg(not(test))]
+            #[cfg(any(not(test), winelib_test))]
             #[unsafe(export_name = "main")]
             pub extern "C" fn __winelib_main(_: i32, _: *mut *mut ::core::ffi::c_char) -> i32 {
-                unsafe { ::winelib::thread::start_native(main) }
+                unsafe { ::winelib::thread::start_native(__winelib_entry) }
             }
         },
         EntryKind::Dual => quote! {
             include!(concat!(env!("OUT_DIR"), "/winelib.rs"));
-            #[cfg(not(test))]
+            #[cfg(any(not(test), winelib_test))]
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn winelib_dual_select(code_out: *mut i32) -> i32 {
-                unsafe { ::winelib::dual::select(main, code_out) }
+                unsafe { ::winelib::dual::select(__winelib_entry, code_out) }
             }
-            #[cfg(all(not(test), not(target_os = "macos")))]
+            #[cfg(all(any(not(test), winelib_test), not(target_os = "macos")))]
             #[unsafe(export_name = "main")]
             pub extern "C" fn __winelib_main(_: i32, _: *mut *mut ::core::ffi::c_char) -> i32 {
-                unsafe { ::winelib::dual::start_native(main) }
+                unsafe { ::winelib::dual::start_native(__winelib_entry) }
             }
-            #[cfg(all(not(test), target_os = "macos"))]
+            #[cfg(all(any(not(test), winelib_test), target_os = "macos"))]
             #[unsafe(no_mangle)]
             pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
                 unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
@@ -379,29 +385,29 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
                             data,
                             __WINELIB_WIN64_TAG,
                             __WINELIB_WIN64_COUNT,
-                            main,
+                            __winelib_entry,
                         )
                     }
                 }
                 [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
             };
-            #[cfg(not(test))]
+            #[cfg(any(not(test), winelib_test))]
             #[unsafe(no_mangle)]
             pub static __wine_unix_call_wow64_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
                 unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
-                    unsafe { ::winelib::dual::start_wow64(data, __WINELIB_TAG, __WINELIB_COUNT, main) }
+                    unsafe { ::winelib::dual::start_wow64(data, __WINELIB_TAG, __WINELIB_COUNT, __winelib_entry) }
                 }
                 [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
             };
         },
         EntryKind::DualArm64 => quote! {
             include!(concat!(env!("OUT_DIR"), "/winelib.rs"));
-            #[cfg(not(test))]
+            #[cfg(any(not(test), winelib_test))]
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn winelib_dual_select(code_out: *mut i32) -> i32 {
-                unsafe { ::winelib::dual::select(main, code_out) }
+                unsafe { ::winelib::dual::select(__winelib_entry, code_out) }
             }
-            #[cfg(not(test))]
+            #[cfg(any(not(test), winelib_test))]
             #[unsafe(no_mangle)]
             pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
                 unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
@@ -412,17 +418,17 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
                             __WINELIB_WIN64_COUNT,
                             __WINELIB_AARCH64_TAG,
                             __WINELIB_AARCH64_COUNT,
-                            main,
+                            __winelib_entry,
                         )
                     }
                 }
                 [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
             };
-            #[cfg(not(test))]
+            #[cfg(any(not(test), winelib_test))]
             #[unsafe(no_mangle)]
             pub static __wine_unix_call_wow64_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
                 unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
-                    unsafe { ::winelib::dual::start_wow64(data, __WINELIB_TAG, __WINELIB_COUNT, main) }
+                    unsafe { ::winelib::dual::start_wow64(data, __WINELIB_TAG, __WINELIB_COUNT, __winelib_entry) }
                 }
                 [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
             };
@@ -438,11 +444,11 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
             #[cfg(winelib_pe64)]
             include!(concat!(env!("OUT_DIR"), "/winelib_pe64.rs"));
             #[allow(unexpected_cfgs)]
-            #[cfg(all(not(test), winelib_pe64))]
+            #[cfg(all(any(not(test), winelib_test), winelib_pe64))]
             #[unsafe(no_mangle)]
             pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
                 unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
-                    unsafe { ::winelib::wow64::start_pe64(data, __WINELIB_TAG, __WINELIB_COUNT, main) }
+                    unsafe { ::winelib::wow64::start_pe64(data, __WINELIB_TAG, __WINELIB_COUNT, __winelib_entry) }
                 }
                 [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
             };
@@ -458,17 +464,79 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
             #[cfg(winelib_pe64)]
             include!(concat!(env!("OUT_DIR"), "/winelib_pe64.rs"));
             #[allow(unexpected_cfgs)]
-            #[cfg(all(not(test), winelib_pe64))]
+            #[cfg(all(any(not(test), winelib_test), winelib_pe64))]
             #[unsafe(no_mangle)]
             pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
                 unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
-                    unsafe { ::winelib::wow64::start_aarch64(data, __WINELIB_TAG, __WINELIB_COUNT, main) }
+                    unsafe { ::winelib::wow64::start_aarch64(data, __WINELIB_TAG, __WINELIB_COUNT, __winelib_entry) }
                 }
                 [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
             };
         },
     };
-    quote! { #function ::winelib::__marker!(); ::winelib::__allocator!(); #glue }.into()
+    quote! {
+        #[cfg_attr(winelib_test, allow(dead_code))]
+        #function
+        #[cfg(not(test))]
+        use self::main as __winelib_entry;
+        #[cfg(winelib_test)]
+        #harness
+        #[cfg(winelib_test)]
+        #[unsafe(no_mangle)]
+        pub static __winelib_test_entry: u8 = 1;
+        ::winelib::__marker!(); ::winelib::__allocator!(); #glue
+    }
+    .into()
+}
+
+/// Run a zero-argument unit test on the Wine startup thread with `cargo winelib test`.
+/// Put `#[ignore]` after this attribute to skip a test by default.
+#[proc_macro_attribute]
+pub fn test(attr: TokenStream, item: TokenStream) -> TokenStream {
+    parse_macro_input!(attr as syn::parse::Nothing);
+    let mut function = parse_macro_input!(item as ItemFn);
+    let sig = &function.sig;
+    if !sig.inputs.is_empty()
+        || sig.asyncness.is_some()
+        || sig.unsafety.is_some()
+        || !sig.generics.params.is_empty()
+        || sig.abi.is_some()
+    {
+        return Error::new_spanned(sig, "expected a safe synchronous fn without arguments")
+            .to_compile_error()
+            .into();
+    }
+    let name = &sig.ident;
+    if let Some(attr) = function
+        .attrs
+        .iter()
+        .find(|a| a.path().is_ident("should_panic"))
+    {
+        return Error::new_spanned(attr, "#[should_panic] is not supported by the Wine runner")
+            .to_compile_error()
+            .into();
+    }
+    let ignored = function.attrs.iter().any(|a| a.path().is_ident("ignore"));
+    function.attrs.retain(|a| !a.path().is_ident("ignore"));
+    quote! {
+        #[cfg(winelib_test)]
+        #function
+        #[cfg(winelib_test)]
+        const _: () = {
+            extern "C" fn register() {
+                static CASE: ::winelib::testing::Case = ::winelib::testing::Case::new(
+                    concat!(module_path!(), "::", stringify!(#name)), #ignored,
+                    || ::winelib::MainResult::exit_code(self::#name()),
+                );
+                CASE.register();
+            }
+            #[used]
+            #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+            #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+            static REGISTER: extern "C" fn() = register;
+        };
+    }
+    .into()
 }
 
 /// Emit a pointer to immutable, NUL-terminated UTF-16 storage.

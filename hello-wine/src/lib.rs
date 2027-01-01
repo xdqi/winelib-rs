@@ -56,3 +56,12 @@ fn main() {
     let worker = winelib::thread::spawn(read_time);
     assert_ne!(owner, worker.join().unwrap());
 }
+
+#[cfg(test)]
+mod wine_tests {
+    #[winelib::test]
+    fn startup_thread() {
+        assert!(winelib::thread::active());
+        assert_ne!(unsafe { super::windows::GetCurrentThreadId() }, 0);
+    }
+}

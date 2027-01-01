@@ -2,6 +2,8 @@
 //! global allocator. No dispatch scope, thread-owned pool or teardown hook.
 
 mod pool;
+pub(crate) mod stats;
+mod trace;
 mod vm;
 
 use crate::{Error, Result};
@@ -31,6 +33,7 @@ pub(crate) fn init(lowest: usize, limit: usize) -> Result<()> {
 }
 
 fn install(vm: Vm) -> Result<()> {
+    stats::configure_from_env();
     let _error = vm.preserve();
     pool::preallocate(&vm)?;
     VM.set(vm).map_err(|_| Error::ProtocolMismatch)
@@ -50,18 +53,18 @@ fn install(vm: Vm) -> Result<()> {
 pub(crate) fn map(bytes: usize) -> Result<*mut u8> {
     let vm = VM.get().ok_or(Error::AllocationFailed)?;
     let _error = vm.preserve();
-    vm.map(bytes)
+    vm.map_ex(bytes).map(|(base, _)| base)
 }
 
 /// # Safety
 /// `base` must be the original, still-live result of `map`. All uses must
 /// have ended, including execution on any stack backed by this mapping.
-pub(crate) unsafe fn release(base: *mut u8) {
+pub(crate) unsafe fn release(base: *mut u8) -> bool {
     let Some(vm) = VM.get() else {
         crate::fatal(format_args!("release before low allocator initialization"));
     };
     let _error = vm.preserve();
-    unsafe { vm.release(base) };
+    unsafe { vm.release(base) }
 }
 
 // A prefix on *every* allocation through Global, including System allocations
@@ -75,8 +78,27 @@ enum Origin {
     Mapping(*mut u8),
 }
 
+// Direct mappings need the actual view size for diagnostics. This prefix is
+// used only for direct mappings, so small allocations keep Origin's size. Its
+// final field is Origin, at the same address as an ordinary prefix.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MappingPrefix {
+    bytes: usize,
+    origin: Origin,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(MappingPrefix, origin) == size_of::<usize>());
+    assert!(size_of::<MappingPrefix>() == size_of::<usize>() + size_of::<Origin>());
+};
+
 fn prefixed(layout: Layout) -> Option<(Layout, usize)> {
     Layout::new::<Origin>().extend(layout).ok()
+}
+
+fn prefixed_mapping(layout: Layout) -> Option<(Layout, usize)> {
+    Layout::new::<MappingPrefix>().extend(layout).ok()
 }
 
 // SAFETY: base holds the full prefixed layout; offset comes from extend. The
@@ -87,45 +109,100 @@ unsafe fn publish(base: *mut u8, offset: usize, origin: Origin) -> *mut u8 {
     data
 }
 
-/// Non-empty explicit allocations and new active-scope global allocations.
-pub(crate) fn allocate(layout: Layout, zeroed: bool) -> *mut u8 {
-    let Some(vm) = VM.get() else {
-        return ptr::null_mut();
+// SAFETY: same as publish, with storage from prefixed_mapping. The struct ends
+// with Origin so deallocation can still read the routing prefix first.
+unsafe fn publish_mapping(base: *mut u8, offset: usize, origin: Origin, bytes: usize) -> *mut u8 {
+    let data = unsafe { base.add(offset) };
+    unsafe {
+        data.cast::<MappingPrefix>()
+            .sub(1)
+            .write(MappingPrefix { bytes, origin })
     };
-    let Some((storage, offset)) = prefixed(layout) else {
-        return ptr::null_mut();
+    data
+}
+
+#[cfg(any(test, winelib_memory = "low31", winelib_memory = "low32"))]
+fn low_kind(origin: Origin) -> Option<stats::Kind> {
+    match origin {
+        Origin::Heap(_) => Some(stats::Kind::Heap),
+        Origin::Mapping(_) => Some(stats::Kind::Direct),
+        #[cfg(any(test, winelib_memory = "low31", winelib_memory = "low32"))]
+        Origin::System => None,
+    }
+}
+
+struct Block {
+    ptr: *mut u8,
+    kind: stats::Kind,
+    mapped: usize,
+}
+
+struct Freed {
+    kind: Option<stats::Kind>,
+    mapped: usize,
+    released: bool,
+}
+
+fn try_allocate(layout: Layout, zeroed: bool) -> Option<Block> {
+    let direct = layout.size() >= DIRECT || layout.align() > MAX_SMALL_ALIGN;
+    let prefixed_layout = if direct {
+        prefixed_mapping(layout)
+    } else {
+        prefixed(layout)
     };
+    let (storage, offset) = prefixed_layout?;
+    let vm = VM.get()?;
     let _error = vm.preserve();
-    let (base, origin) = if layout.size() >= DIRECT || layout.align() > MAX_SMALL_ALIGN {
+    if direct {
         // Fresh anonymous MEM_COMMIT pages are zero-filled. For alignments
         // beyond Wine's granularity retain the original base, not the aligned
         // interior address. Validate the *whole* mapping including slack.
         let extra = storage.align().saturating_sub(vm::GRANULARITY);
-        let Some(bytes) = storage.size().checked_add(extra) else {
-            return ptr::null_mut();
-        };
-        let Ok(mapping) = vm.map(bytes) else {
-            return ptr::null_mut();
+        let bytes = storage.size().checked_add(extra)?;
+        let Ok((mapping, mapped)) = vm.map_ex(bytes) else {
+            return None;
         };
         let delta = mapping.align_offset(storage.align());
         if delta > extra {
-            unsafe { vm.release(mapping) };
-            return ptr::null_mut();
+            unsafe { vm.discard(mapping, mapped) };
+            return None;
         }
-        (unsafe { mapping.add(delta) }, Origin::Mapping(mapping))
+        let base = unsafe { mapping.add(delta) };
+        let ptr = unsafe { publish_mapping(base, offset, Origin::Mapping(mapping), mapped) };
+        Some(Block {
+            ptr,
+            kind: stats::Kind::Direct,
+            mapped,
+        })
     } else {
-        let Some(base) = pool::allocate(vm, storage, zeroed) else {
-            return ptr::null_mut();
-        };
-        (base, Origin::Heap(base))
-    };
-    // SAFETY: both routes return storage aligned and sized for the prefix and payload.
-    unsafe { publish(base, offset, origin) }
+        let base = pool::allocate(vm, storage, zeroed)?;
+        // SAFETY: both routes return storage aligned and sized for the prefix and payload.
+        let ptr = unsafe { publish(base, offset, Origin::Heap(base)) };
+        Some(Block {
+            ptr,
+            kind: stats::Kind::Heap,
+            mapped: 0,
+        })
+    }
 }
 
-/// # Safety
-/// `ptr` denotes a live non-empty allocation with the given fitting layout.
-pub(crate) unsafe fn deallocate(ptr: *mut u8, _layout: Layout) {
+/// Non-empty explicit allocations and new active-scope global allocations.
+pub(crate) fn allocate(layout: Layout, zeroed: bool) -> *mut u8 {
+    match try_allocate(layout, zeroed) {
+        Some(block) => {
+            trace::publish(block.ptr.addr(), layout.size(), block.kind);
+            stats::record_alloc(block.kind, layout.size(), block.mapped);
+            block.ptr
+        }
+        None => {
+            stats::record_alloc_failure();
+            ptr::null_mut()
+        }
+    }
+}
+
+// SAFETY: ptr denotes a live non-empty allocation with the given fitting layout.
+unsafe fn free_raw(ptr: *mut u8, _layout: Layout) -> Freed {
     // SAFETY: read the prefix exactly once before handing the storage back.
     let origin = unsafe { ptr.cast::<Origin>().sub(1).read() };
     match origin {
@@ -135,19 +212,50 @@ pub(crate) unsafe fn deallocate(ptr: *mut u8, _layout: Layout) {
                 crate::fatal(format_args!("invalid global deallocation layout"));
             };
             unsafe { System.dealloc(ptr.sub(offset), storage) };
+            Freed {
+                kind: None,
+                mapped: 0,
+                released: true,
+            }
         }
         Origin::Heap(base) => {
+            trace::retire(ptr.addr());
             let Some(vm) = VM.get() else {
                 crate::fatal(format_args!("missing low allocator for a live block"));
             };
             let _error = vm.preserve();
             // mimalloc v3 handles remote frees, including after creator exit.
             unsafe { libmimalloc_sys::mi_free(base.cast()) };
+            Freed {
+                kind: Some(stats::Kind::Heap),
+                mapped: 0,
+                released: true,
+            }
         }
-        Origin::Mapping(base) => unsafe { release(base) },
+        Origin::Mapping(base) => {
+            trace::retire(ptr.addr());
+            // SAFETY: publish_mapping wrote this prefix before the payload.
+            let prefix = unsafe { ptr.cast::<MappingPrefix>().sub(1).read() };
+            let released = unsafe { release(base) };
+            Freed {
+                kind: Some(stats::Kind::Direct),
+                mapped: prefix.bytes,
+                released,
+            }
+        }
     }
 }
 
+/// # Safety
+/// `ptr` denotes a live non-empty allocation with the given fitting layout.
+pub(crate) unsafe fn deallocate(ptr: *mut u8, layout: Layout) {
+    let freed = unsafe { free_raw(ptr, layout) };
+    if let Some(kind) = freed.kind {
+        stats::record_dealloc(kind, layout.size(), freed.mapped, freed.released);
+    }
+}
+
+/// Global allocator for constrained `low31`/`low32` applications.
 #[cfg(any(test, winelib_memory = "low31", winelib_memory = "low32"))]
 pub struct Global;
 
@@ -193,19 +301,44 @@ unsafe impl GlobalAlloc for Global {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, old: Layout, bytes: usize) -> *mut u8 {
+        let origin = unsafe { ptr.cast::<Origin>().sub(1).read() };
+        let kind = low_kind(origin);
         let Ok(new) = Layout::from_size_align(bytes, old.align()) else {
+            if kind.is_some() {
+                stats::record_realloc_failure();
+            }
             return ptr::null_mut();
         };
-        let origin = unsafe { ptr.cast::<Origin>().sub(1).read() };
-        let next = Self::allocate(new, false, !matches!(origin, Origin::System));
-        if !next.is_null() {
-            // SAFETY: separate live blocks. On failure ownership never changes.
-            unsafe {
-                ptr::copy_nonoverlapping(ptr, next, old.size().min(bytes));
-                deallocate(ptr, old);
+        let Some(old_kind) = kind else {
+            let next = Self::allocate(new, false, false);
+            if !next.is_null() {
+                // SAFETY: separate live blocks. On failure ownership never changes.
+                unsafe {
+                    ptr::copy_nonoverlapping(ptr, next, old.size().min(bytes));
+                    deallocate(ptr, old);
+                }
             }
-        }
-        next
+            return next;
+        };
+        let Some(block) = try_allocate(new, false) else {
+            stats::record_realloc_failure();
+            return ptr::null_mut();
+        };
+        // SAFETY: separate live blocks. On failure ownership never changes and
+        // the original stays live; only a successful move releases it.
+        unsafe { ptr::copy_nonoverlapping(ptr, block.ptr, old.size().min(bytes)) };
+        let freed = unsafe { free_raw(ptr, old) };
+        trace::publish(block.ptr.addr(), bytes, block.kind);
+        stats::record_realloc(
+            old_kind,
+            old.size(),
+            freed.mapped,
+            freed.released,
+            block.kind,
+            new.size(),
+            block.mapped,
+        );
+        block.ptr
     }
 }
 

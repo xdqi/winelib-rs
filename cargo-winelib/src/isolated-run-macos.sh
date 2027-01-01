@@ -2,6 +2,8 @@
 set -euo pipefail
 app=$1; exe=$2; arch=$3; root=$4
 shift 4
+app_timeout=${WINELIB_TEST_TIMEOUT:-30}
+[[ $app_timeout =~ ^[1-9][0-9]{0,3}$ && $app_timeout -le 3600 ]] || exit 2
 case $arch in wow64|win64|dual) ;; *) exit 2 ;; esac
 
 canon_dir() {
@@ -187,6 +189,13 @@ clean_env=(
     "WINESERVER=$server"
     "WINE_LIBDIR=$unix"
     "WINELIB_WINE_ROOT=$root"
+    "WINELIB_MEMORY_STATS=${WINELIB_MEMORY_STATS:-0}"
+    "WINELIB_TEST_LIST=${WINELIB_TEST_LIST:-}"
+    "WINELIB_TEST_EXACT=${WINELIB_TEST_EXACT:-}"
+    "WINELIB_TEST_SKIP=${WINELIB_TEST_SKIP:-}"
+    "WINELIB_TEST_FILTER=${WINELIB_TEST_FILTER:-}"
+    "WINELIB_TEST_MODE=${WINELIB_TEST_MODE:-}"
+    "WINELIB_TEST_BACKEND=${WINELIB_TEST_BACKEND:-}"
     "WINEDLLOVERRIDES=mscoree,mshtml,winemenubuilder.exe,winedbg.exe=d"
     "LANG=en_US.UTF-8"
 )
@@ -196,9 +205,9 @@ run_with_timeout 10 "${clean_env[@]}" /bin/sh -c 'exec "$@"' _ "$server" -w
 
 status=0
 if [[ $arch == dual || $exe == *.dll ]]; then
-    run_with_timeout 30 "${clean_env[@]}" "WINEDLLPATH=$app" /usr/bin/sandbox-exec -p "$sb_profile" "$app/$exe" "$@" || status=$?
+    run_with_timeout "$app_timeout" "${clean_env[@]}" "WINEDLLPATH=$app" /usr/bin/sandbox-exec -p "$sb_profile" "$app/$exe" "$@" || status=$?
 else
-    run_with_timeout 30 "${clean_env[@]}" "WINEDLLPATH=$app" /usr/bin/sandbox-exec -p "$sb_profile" "$loader" "$app/$exe" "$@" || status=$?
+    run_with_timeout "$app_timeout" "${clean_env[@]}" "WINEDLLPATH=$app" /usr/bin/sandbox-exec -p "$sb_profile" "$loader" "$app/$exe" "$@" || status=$?
 fi
 
 run_with_timeout 10 "${clean_env[@]}" /bin/sh -c 'exec "$@"' _ "$server" -w
