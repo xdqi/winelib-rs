@@ -73,6 +73,7 @@ use std::{ffi::c_void, sync::OnceLock};
 #[cfg(any(
     winelib_target = "wow64",
     winelib_target = "dual",
+    target_arch = "aarch64",
     all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
 ))]
 pub use crate::memory::wow64::*;
@@ -167,6 +168,9 @@ impl<T> ConstPtr32<T> {
 // Independent of the starting thread's stack and lifetime. Workers receive a
 // job number only, never another set of dispatchers or an application entry.
 struct Instance {
+    version: u32,
+    #[cfg(winelib_target = "dual")]
+    backend: crate::Backend,
     tag: u32,
     control: u64,
     dispatchers: std::vec::Vec<u64>,
@@ -175,8 +179,45 @@ struct Instance {
 }
 static INSTANCE: OnceLock<Instance> = OnceLock::new();
 const INVALID: i32 = 0xc000000d_u32 as i32;
+#[cfg(any(
+    winelib_target = "wow64",
+    winelib_target = "dual",
+    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+))]
 const VERSION: u32 = 3;
+#[cfg(any(
+    all(
+        winelib_target = "x86_64",
+        any(target_os = "macos", target_arch = "aarch64")
+    ),
+    all(
+        target_arch = "aarch64",
+        any(winelib_target = "aarch64", winelib_target = "dual")
+    )
+))]
 const VERSION_PE64: u32 = 4;
+#[cfg(any(
+    all(
+        winelib_target = "x86_64",
+        any(target_os = "macos", target_arch = "aarch64")
+    ),
+    all(
+        target_arch = "aarch64",
+        any(winelib_target = "aarch64", winelib_target = "dual")
+    )
+))]
+const PE64_ARCH_X64: u32 = 0;
+#[cfg(any(
+    all(
+        winelib_target = "x86_64",
+        any(target_os = "macos", target_arch = "aarch64")
+    ),
+    all(
+        target_arch = "aarch64",
+        any(winelib_target = "aarch64", winelib_target = "dual")
+    )
+))]
+const PE64_ARCH_AARCH64: u32 = 2;
 const CREATE: u32 = 0x574c_0003;
 
 #[cfg(any(
@@ -202,6 +243,16 @@ struct Startup {
 ))]
 const _: () = assert!(size_of::<Startup>() == 32);
 
+#[cfg(any(
+    all(
+        winelib_target = "x86_64",
+        any(target_os = "macos", target_arch = "aarch64")
+    ),
+    all(
+        target_arch = "aarch64",
+        any(winelib_target = "aarch64", winelib_target = "dual")
+    )
+))]
 #[repr(C)]
 struct Startup64 {
     version: u32,
@@ -213,6 +264,16 @@ struct Startup64 {
     control: u64,
     callbacks: u64,
 }
+#[cfg(any(
+    all(
+        winelib_target = "x86_64",
+        any(target_os = "macos", target_arch = "aarch64")
+    ),
+    all(
+        target_arch = "aarch64",
+        any(winelib_target = "aarch64", winelib_target = "dual")
+    )
+))]
 const _: () = assert!(size_of::<Startup64>() == 40);
 
 // Unix ntdll always uses the native layout, including the emulation query.
@@ -274,7 +335,7 @@ fn check_tid(tid: u32) -> bool {
     let Some(nt) = ntdll() else {
         return false;
     };
-    // ClientId.UniqueThread in the native x86-64 TEB, not the Linux TID.
+    // ClientId.UniqueThread in the native 64-bit TEB (offset 0x48 on x86-64 and ARM64), not the OS TID.
     let teb = unsafe { (nt.current_teb)() };
     tid != 0 && !teb.is_null() && unsafe { teb.add(0x48).cast::<usize>().read() } == tid as usize
 }
@@ -307,6 +368,16 @@ fn limits(laa: u32) -> Option<(usize, usize)> {
     Some((info.lowest, info.highest))
 }
 
+#[cfg(any(
+    all(
+        winelib_target = "x86_64",
+        any(target_os = "macos", target_arch = "aarch64")
+    ),
+    all(
+        target_arch = "aarch64",
+        any(winelib_target = "aarch64", winelib_target = "dual")
+    )
+))]
 fn limits_pe64() -> Option<(usize, usize)> {
     let nt = ntdll()?;
     let mut info = BasicInfo::default();
@@ -392,6 +463,9 @@ pub(crate) unsafe fn start_closure<T: MainResult>(
     }
     if INSTANCE
         .set(Instance {
+            version: VERSION,
+            #[cfg(winelib_target = "dual")]
+            backend: crate::Backend::Wow64,
             dispatchers,
             tag,
             control: h.control.into(),
@@ -409,8 +483,25 @@ pub(crate) unsafe fn start_closure<T: MainResult>(
     0
 }
 
+#[cfg(all(winelib_target = "dual", target_arch = "aarch64"))]
+pub(crate) unsafe fn peek_pe64_is_aarch64(data: *mut c_void) -> Option<bool> {
+    let args = data.cast::<Startup64>();
+    if args.is_null() || data.cast::<u32>().read_unaligned() != VERSION_PE64 {
+        return None;
+    }
+    match args.read_unaligned().reserved {
+        PE64_ARCH_X64 => Some(false),
+        PE64_ARCH_AARCH64 => Some(true),
+        _ => None,
+    }
+}
+
 /// # Safety
 /// Called only by Wine with a live startup packet from the matching PE64 bridge.
+#[cfg(all(
+    winelib_target = "x86_64",
+    any(target_os = "macos", target_arch = "aarch64")
+))]
 #[doc(hidden)]
 pub unsafe fn start_pe64<T: MainResult>(
     data: *mut c_void,
@@ -418,13 +509,52 @@ pub unsafe fn start_pe64<T: MainResult>(
     count: u32,
     main: fn() -> T,
 ) -> i32 {
+    unsafe { start_pe64_closure(data, tag, count, false, main) }
+}
+
+/// # Safety
+/// Called only by Wine with a live startup packet from the matching pure ARM64 PE64 bridge.
+#[cfg(all(target_arch = "aarch64", winelib_target = "aarch64"))]
+#[doc(hidden)]
+pub unsafe fn start_aarch64<T: MainResult>(
+    data: *mut c_void,
+    tag: u32,
+    count: u32,
+    main: fn() -> T,
+) -> i32 {
+    unsafe { start_pe64_closure(data, tag, count, true, main) }
+}
+
+#[cfg(any(
+    all(
+        winelib_target = "x86_64",
+        any(target_os = "macos", target_arch = "aarch64")
+    ),
+    all(
+        target_arch = "aarch64",
+        any(winelib_target = "aarch64", winelib_target = "dual")
+    )
+))]
+pub(crate) unsafe fn start_pe64_closure<T: MainResult>(
+    data: *mut c_void,
+    tag: u32,
+    count: u32,
+    is_aarch64: bool,
+    main: impl FnOnce() -> T,
+) -> i32 {
     let args = data.cast::<Startup64>();
     if args.is_null() || data.cast::<u32>().read_unaligned() != VERSION_PE64 {
         return INVALID;
     }
     let h = args.read_unaligned();
+    let expected_arch = if is_aarch64 {
+        PE64_ARCH_AARCH64
+    } else {
+        PE64_ARCH_X64
+    };
     if h.tag != tag
         || h.count != count
+        || h.reserved != expected_arch
         || count == 0
         || h.control == 0
         || !check_tid(h.windows_tid)
@@ -451,11 +581,32 @@ pub unsafe fn start_pe64<T: MainResult>(
     let dispatchers: std::vec::Vec<_> = (0..count as usize)
         .map(|i| table.add(i).read_unaligned())
         .collect();
+    let callback_ok = {
+        #[cfg(all(target_arch = "aarch64", winelib_target = "dual"))]
+        {
+            if is_aarch64 {
+                callback::init_aarch64(h.callbacks, lowest, highest)
+            } else {
+                callback::init_pe64(h.callbacks, lowest, highest)
+            }
+        }
+        #[cfg(all(
+            winelib_target = "x86_64",
+            any(target_os = "macos", target_arch = "aarch64")
+        ))]
+        {
+            !is_aarch64 && callback::init_pe64(h.callbacks, lowest, highest)
+        }
+        #[cfg(all(target_arch = "aarch64", winelib_target = "aarch64"))]
+        {
+            is_aarch64 && callback::init_aarch64(h.callbacks, lowest, highest)
+        }
+    };
     if dispatchers
         .iter()
         .any(|&p| !usize::try_from(p).is_ok_and(|a| (lowest..=highest).contains(&a)))
         || !usize::try_from(h.control).is_ok_and(|a| (lowest..=highest).contains(&a))
-        || !callback::init_pe64(h.callbacks, lowest, highest)
+        || !callback_ok
     {
         return INVALID;
     }
@@ -464,8 +615,20 @@ pub unsafe fn start_pe64<T: MainResult>(
         eprintln!("winelib: PE64 allocation initialization: {error}");
         return STATUS_UNSUCCESSFUL;
     }
+    #[cfg(all(target_arch = "aarch64", winelib_memory = "mixed"))]
+    if let Err(error) = crate::low::init(lowest, highest) {
+        eprintln!("winelib: PE64 allocation initialization: {error}");
+        return STATUS_UNSUCCESSFUL;
+    }
     if INSTANCE
         .set(Instance {
+            version: VERSION_PE64,
+            #[cfg(winelib_target = "dual")]
+            backend: if is_aarch64 {
+                crate::Backend::Aarch64
+            } else {
+                crate::Backend::Win64
+            },
             dispatchers,
             tag,
             control: h.control,
@@ -497,19 +660,14 @@ pub unsafe extern "C" fn callback(data: *mut c_void) -> i32 {
 /// Only the dedicated bridge worker slot may supply this packet.
 #[doc(hidden)]
 pub unsafe extern "C" fn worker(data: *mut c_void) -> i32 {
-    let expected = if cfg!(all(target_os = "macos", winelib_target = "x86_64")) {
-        VERSION_PE64
-    } else {
-        VERSION
+    let Some(instance) = INSTANCE.get() else {
+        return INVALID;
     };
-    if data.is_null() || data.cast::<u32>().read_unaligned() != expected {
+    if data.is_null() || data.cast::<u32>().read_unaligned() != instance.version {
         return INVALID;
     }
     let [_, tag, tid, id] = data.cast::<[u32; 4]>().read_unaligned();
-    if INSTANCE.get().is_none_or(|i| i.tag != tag)
-        || !check_tid(tid)
-        || !thread::run_worker(id, tid)
-    {
+    if instance.tag != tag || !check_tid(tid) || !thread::run_worker(id, tid) {
         return INVALID;
     }
     0
@@ -538,7 +696,21 @@ pub unsafe fn exchange(slot: usize, tag: u32, words: &mut [u64]) -> Result<Reply
     send(*dispatch, tag, words)
 }
 unsafe fn send(dispatch: u64, tag: u32, words: &mut [u64]) -> Result<Reply> {
-    if !thread::active_wow64() {
+    let Some(instance) = INSTANCE.get() else {
+        return Err(Error::ProtocolMismatch);
+    };
+    let active = {
+        #[cfg(winelib_target = "dual")]
+        {
+            thread::active() && thread::active_backend() == Some(instance.backend)
+        }
+        #[cfg(not(winelib_target = "dual"))]
+        {
+            let _ = instance;
+            thread::active()
+        }
+    };
+    if !active {
         return Err(Error::WrongThread(NtStatus(INVALID)));
     }
     if words.len() < 2 {

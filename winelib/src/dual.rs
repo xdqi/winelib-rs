@@ -19,10 +19,13 @@ use std::{
 /// Windows execution backend chosen at runtime in `dual` mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Backend {
-    /// Native 64-bit Windows (`x86_64`).
+    /// 64-bit x86-64 Windows (`x86_64` native or ARM64EC PE64).
     Win64,
     /// Paired 32-bit PE32 bridge over 64-bit Wine (`wow64`).
     Wow64,
+    /// Paired 64-bit pure ARM64 PE64 bridge on Linux ARM64 (`aarch64`).
+    #[cfg(target_arch = "aarch64")]
+    Aarch64,
 }
 
 /// Decision returned by `#[winelib::main] fn main() -> winelib::Launch` in `dual` mode.
@@ -33,11 +36,13 @@ pub struct Launch(Action);
 enum Action {
     Win64(Box<dyn FnOnce() -> i32 + 'static>),
     Wow64(Box<dyn FnOnce() -> i32 + 'static>),
+    #[cfg(target_arch = "aarch64")]
+    Aarch64(Box<dyn FnOnce() -> i32 + 'static>),
     Exit(i32),
 }
 
 impl Launch {
-    /// Boot Wine in native Win64 (`x86_64`) mode and run `f` on the Win64 startup thread.
+    /// Boot Wine in Win64 (`x86_64` / ARM64EC) mode and run `f` on the Win64 startup thread.
     pub fn win64<F, T>(f: F) -> Self
     where
         F: FnOnce() -> T + 'static,
@@ -55,6 +60,16 @@ impl Launch {
         Self(Action::Wow64(Box::new(move || f().exit_code())))
     }
 
+    /// Boot Wine in pure ARM64 (`aarch64` / PE64) mode and run `f` on the AArch64 startup thread.
+    #[cfg(target_arch = "aarch64")]
+    pub fn aarch64<F, T>(f: F) -> Self
+    where
+        F: FnOnce() -> T + 'static,
+        T: MainResult,
+    {
+        Self(Action::Aarch64(Box::new(move || f().exit_code())))
+    }
+
     /// Exit on Linux with `code` without loading `ntdll.so` or starting Wine.
     pub fn exit(code: i32) -> Self {
         Self(Action::Exit(code))
@@ -67,6 +82,8 @@ const LAUNCHED_NONE: u8 = 0;
 const LAUNCHED_WIN64: u8 = 1;
 #[cfg(winelib_target = "dual")]
 const LAUNCHED_WOW64: u8 = 2;
+#[cfg(all(winelib_target = "dual", target_arch = "aarch64"))]
+const LAUNCHED_AARCH64: u8 = 3;
 
 #[cfg(winelib_target = "dual")]
 static LAUNCHED: AtomicU8 = AtomicU8::new(LAUNCHED_NONE);
@@ -80,6 +97,8 @@ pub fn launched_target() -> Option<Backend> {
         match LAUNCHED.load(Ordering::Acquire) {
             LAUNCHED_WIN64 => Some(Backend::Win64),
             LAUNCHED_WOW64 => Some(Backend::Wow64),
+            #[cfg(target_arch = "aarch64")]
+            LAUNCHED_AARCH64 => Some(Backend::Aarch64),
             _ => None,
         }
     }
@@ -98,6 +117,8 @@ mod runtime {
     const SELECT_EXIT: i32 = 0;
     const SELECT_WIN64: i32 = 1;
     const SELECT_WOW64: i32 = 2;
+    #[cfg(target_arch = "aarch64")]
+    const SELECT_AARCH64: i32 = 3;
 
     #[cfg(target_os = "linux")]
     type Tid = libc::pid_t;
@@ -173,11 +194,21 @@ mod runtime {
                 });
                 SELECT_WOW64
             }
+            #[cfg(target_arch = "aarch64")]
+            Action::Aarch64(run) => {
+                *PENDING.lock().unwrap() = Some(Pending {
+                    tid: current_tid(),
+                    backend: Backend::Aarch64,
+                    run,
+                });
+                SELECT_AARCH64
+            }
         }
     }
 
     /// # Safety
     /// Called only by Wine's native Win64 CRT entry on its startup thread.
+    #[cfg(not(target_arch = "aarch64"))]
     #[doc(hidden)]
     pub unsafe fn start_native(main: fn() -> Launch) -> i32 {
         let pending = PENDING.lock().unwrap().take();
@@ -203,6 +234,66 @@ mod runtime {
                     Action::Wow64(_) => {
                         eprintln!(
                             "winelib: dual application selected WoW64, but was launched directly under Win64"
+                        );
+                        1
+                    }
+                }
+            })
+        }
+    }
+
+    /// # Safety
+    /// Called only by Wine with a live startup packet from a paired PE64 bridge
+    /// (`Win64` / ARM64EC or pure `Aarch64`) in Linux ARM64 3-way `dual` mode.
+    #[cfg(target_arch = "aarch64")]
+    #[doc(hidden)]
+    pub unsafe fn start_pe64(
+        data: *mut c_void,
+        win64_tag: u32,
+        win64_count: u32,
+        aarch64_tag: u32,
+        aarch64_count: u32,
+        main: fn() -> Launch,
+    ) -> i32 {
+        let Some(is_aarch64) = (unsafe { crate::wow64::peek_pe64_is_aarch64(data) }) else {
+            return INVALID;
+        };
+        let (expected_backend, tag, count, launched_flag) = if is_aarch64 {
+            (
+                Backend::Aarch64,
+                aarch64_tag,
+                aarch64_count,
+                LAUNCHED_AARCH64,
+            )
+        } else {
+            (Backend::Win64, win64_tag, win64_count, LAUNCHED_WIN64)
+        };
+        let pending = PENDING.lock().unwrap().take();
+        if let Some(entry) = pending {
+            if entry.backend != expected_backend || entry.tid != current_tid() {
+                eprintln!("winelib: dual selection mismatch on PE64 startup");
+                return INVALID;
+            }
+            if !thread::set_backend(expected_backend) {
+                return INVALID;
+            }
+            return unsafe {
+                crate::wow64::start_pe64_closure(data, tag, count, is_aarch64, entry.run)
+            };
+        }
+        if SELECTED.load(Ordering::Acquire) != 0 || !thread::set_backend(expected_backend) {
+            return INVALID;
+        }
+        unsafe {
+            crate::wow64::start_pe64_closure(data, tag, count, is_aarch64, move || {
+                LAUNCHED.store(launched_flag, Ordering::Release);
+                match (expected_backend, main().0) {
+                    (Backend::Win64, Action::Win64(run))
+                    | (Backend::Aarch64, Action::Aarch64(run)) => run(),
+                    (_, Action::Exit(code)) => code,
+                    _ => {
+                        eprintln!(
+                            "winelib: dual application selected a different backend than the launched PE64 image"
                         );
                         1
                     }
@@ -246,12 +337,22 @@ mod runtime {
                         );
                         1
                     }
+                    #[cfg(target_arch = "aarch64")]
+                    Action::Aarch64(_) => {
+                        eprintln!(
+                            "winelib: dual application selected AArch64, but was launched directly under WoW64"
+                        );
+                        1
+                    }
                 }
             })
         }
     }
 }
 
-#[cfg(winelib_target = "dual")]
+#[cfg(all(winelib_target = "dual", not(target_arch = "aarch64")))]
 #[doc(hidden)]
 pub use runtime::{select, start_native, start_wow64};
+#[cfg(all(winelib_target = "dual", target_arch = "aarch64"))]
+#[doc(hidden)]
+pub use runtime::{select, start_pe64, start_wow64};

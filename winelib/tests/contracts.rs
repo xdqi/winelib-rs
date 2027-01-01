@@ -236,6 +236,9 @@ fn main() {
             winelib_bindgen::TargetAbi::Win32 => {
                 b.filter("GetTickCount");
             }
+            winelib_bindgen::TargetAbi::Aarch64 => {
+                b.filter("GetCurrentProcessId");
+            }
         })
         .write();
 }

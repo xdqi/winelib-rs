@@ -51,6 +51,8 @@ pub(crate) fn set_backend(backend: Backend) -> bool {
     let value = match backend {
         Backend::Win64 => 1,
         Backend::Wow64 => 2,
+        #[cfg(target_arch = "aarch64")]
+        Backend::Aarch64 => 3,
     };
     BACKEND
         .compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire)
@@ -62,6 +64,8 @@ pub(crate) fn active_backend() -> Option<Backend> {
     match BACKEND.load(Ordering::Acquire) {
         1 => Some(Backend::Win64),
         2 => Some(Backend::Wow64),
+        #[cfg(target_arch = "aarch64")]
+        3 => Some(Backend::Aarch64),
         _ => None,
     }
 }
@@ -85,7 +89,11 @@ pub fn active() -> bool {
     {
         attached
     }
-    #[cfg(all(winelib_target = "dual", winelib_memory = "mixed"))]
+    #[cfg(all(
+        winelib_target = "dual",
+        winelib_memory = "mixed",
+        not(target_arch = "aarch64")
+    ))]
     {
         attached
             && (active_backend() == Some(Backend::Win64)
@@ -96,7 +104,11 @@ pub fn active() -> bool {
             not(winelib_memory = "native"),
             all(target_os = "macos", winelib_target = "x86_64")
         ),
-        not(all(winelib_target = "dual", winelib_memory = "mixed"))
+        not(all(
+            winelib_target = "dual",
+            winelib_memory = "mixed",
+            not(target_arch = "aarch64")
+        ))
     ))]
     {
         attached && crate::stack::contains(&[std::hint::black_box(0)])
@@ -128,6 +140,18 @@ pub fn active_wow64() -> bool {
 }
 
 #[doc(hidden)]
+pub fn active_aarch64() -> bool {
+    #[cfg(all(winelib_target = "dual", target_arch = "aarch64"))]
+    {
+        active() && active_backend() == Some(Backend::Aarch64)
+    }
+    #[cfg(not(all(winelib_target = "dual", target_arch = "aarch64")))]
+    {
+        active()
+    }
+}
+
+#[doc(hidden)]
 pub fn require() {
     if !active() {
         fatal(format_args!(
@@ -142,7 +166,7 @@ pub fn require_native() {
     #[cfg(winelib_target = "dual")]
     if active_backend() != Some(Backend::Win64) {
         fatal(format_args!(
-            "Win64 binding called while running in WoW64 mode"
+            "Win64 binding called while running in another backend"
         ));
     }
 }
@@ -153,7 +177,18 @@ pub fn require_wow64() {
     #[cfg(winelib_target = "dual")]
     if active_backend() != Some(Backend::Wow64) {
         fatal(format_args!(
-            "WoW64 binding called while running in Win64 mode"
+            "WoW64 binding called while running in another backend"
+        ));
+    }
+}
+
+#[doc(hidden)]
+pub fn require_aarch64() {
+    require();
+    #[cfg(all(winelib_target = "dual", target_arch = "aarch64"))]
+    if active_backend() != Some(Backend::Aarch64) {
+        fatal(format_args!(
+            "AArch64 binding called while running in another backend"
         ));
     }
 }
@@ -175,7 +210,11 @@ fn scope(tid: u32, f: impl FnOnce()) -> bool {
         TID.set(0);
         0
     };
-    #[cfg(all(winelib_target = "dual", winelib_memory = "mixed"))]
+    #[cfg(all(
+        winelib_target = "dual",
+        winelib_memory = "mixed",
+        not(target_arch = "aarch64")
+    ))]
     {
         if active_backend() == Some(Backend::Win64) {
             run();
@@ -183,8 +222,30 @@ fn scope(tid: u32, f: impl FnOnce()) -> bool {
         }
         crate::stack::run(run) == 0
     }
+    #[cfg(all(
+        winelib_target = "dual",
+        winelib_memory = "mixed",
+        target_arch = "aarch64"
+    ))]
+    {
+        if matches!(
+            active_backend(),
+            Some(Backend::Win64 | Backend::Aarch64)
+        ) {
+            let Ok(base) = crate::low::map(crate::stack::MAPPING) else {
+                return false;
+            };
+            // SAFETY: a dedicated mapping, released only after switching back.
+            unsafe {
+                let status = crate::stack::run_on(base, run);
+                crate::low::release(base);
+                return status == 0;
+            }
+        }
+        crate::stack::run(run) == 0
+    }
     #[cfg(any(
-        all(not(winelib_target = "dual"), winelib_memory = "mixed"),
+        all(winelib_target = "wow64", winelib_memory = "mixed"),
         all(
             target_os = "macos",
             winelib_target = "x86_64",
@@ -192,7 +253,15 @@ fn scope(tid: u32, f: impl FnOnce()) -> bool {
         )
     ))]
     return crate::stack::run(run) == 0;
-    #[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
+    #[cfg(any(
+        winelib_memory = "low31",
+        winelib_memory = "low32",
+        all(
+            target_arch = "aarch64",
+            winelib_memory = "mixed",
+            any(winelib_target = "x86_64", winelib_target = "aarch64")
+        )
+    ))]
     {
         let Ok(base) = crate::low::map(crate::stack::MAPPING) else {
             return false;
@@ -658,17 +727,19 @@ where
 }
 
 #[cfg(any(
+    target_arch = "aarch64",
     winelib_target = "wow64",
     all(target_os = "macos", winelib_target = "x86_64")
 ))]
 use crate::wow64::create;
 #[cfg(not(any(
+    target_arch = "aarch64",
     winelib_target = "wow64",
     winelib_target = "dual",
     all(target_os = "macos", winelib_target = "x86_64")
 )))]
 use native::create;
-#[cfg(winelib_target = "dual")]
+#[cfg(all(winelib_target = "dual", not(target_arch = "aarch64")))]
 fn create(id: u32) -> bool {
     match active_backend() {
         Some(Backend::Win64) => native::create(id),
@@ -677,14 +748,16 @@ fn create(id: u32) -> bool {
     }
 }
 #[cfg(not(any(
+    target_arch = "aarch64",
     winelib_target = "wow64",
     all(target_os = "macos", winelib_target = "x86_64")
 )))]
 pub use native::start_native;
-#[cfg(winelib_target = "dual")]
+#[cfg(all(winelib_target = "dual", not(target_arch = "aarch64")))]
 pub(crate) use native::start_native_closure;
 
 #[cfg(not(any(
+    target_arch = "aarch64",
     winelib_target = "wow64",
     all(target_os = "macos", winelib_target = "x86_64")
 )))]
