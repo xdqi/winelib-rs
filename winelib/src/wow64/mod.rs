@@ -11,20 +11,6 @@
 //! whereas native bindings select [`crate::native`]. In the default `mixed`
 //! policy, ordinary Rust memory may be above the guest's address limit.
 //!
-//! ```no_run
-//! # fn example() -> winelib::Result<()> {
-//! use winelib::wow64::{self as mem, ConstPtr32};
-//! // Inside a running WoW64 application, after allocator initialization.
-//! let owner = mem::vec![42_u32; 4]?;
-//! let first = ConstPtr32::try_from_slice(&owner)?;
-//! // SAFETY: owner keeps four initialized values alive. No mutation,
-//! // reallocation, or foreign call can occur during this shared borrow.
-//! let sum = unsafe { first.try_with_slice(4, |s| s.iter().sum::<u32>())? };
-//! assert_eq!(sum, 168);
-//! # Ok(())
-//! # }
-//! ```
-//!
 //! Use [`new`] for one record, [`wstr`] for read-only UTF-16, and a vector
 //! for writable or counted data. Allocate every pointee separately. The
 //! [`Wow64Allocator`] uses `allocator-api2` on stable Rust. Initial allocation
@@ -50,6 +36,16 @@
 //! null. For an **already valid** slice, [`ConstPtr32::try_from_slice`] checks
 //! the whole range. Never construct a slice to validate an unknown address or
 //! truncate a pointer first. Neither check proves a mapping or lifetime.
+// Keep the WoW64 example out of targets that compile this module only for its
+// PE64 callback types, where the WoW64 guest items are not exported.
+#![cfg_attr(
+    any(
+        winelib_target = "wow64",
+        winelib_target = "dual",
+        all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
+    ),
+    doc = "\n```no_run\n# fn example() -> winelib::Result<()> {\nuse winelib::wow64::{self as mem, ConstPtr32};\n// Inside a running WoW64 application, after allocator initialization.\nlet owner = mem::vec![42_u32; 4]?;\nlet first = ConstPtr32::try_from_slice(&owner)?;\n// SAFETY: owner keeps four initialized values alive. No mutation,\n// reallocation, or foreign call can occur during this shared borrow.\nlet sum = unsafe { first.try_with_slice(4, |s| s.iter().sum::<u32>())? };\nassert_eq!(sum, 168);\n# Ok(())\n# }\n```\n"
+)]
 mod callback;
 #[cfg(any(
     winelib_target = "wow64",
@@ -190,6 +186,7 @@ const VERSION: u32 = 3;
         winelib_target = "x86_64",
         any(target_os = "macos", target_arch = "aarch64")
     ),
+    all(target_os = "macos", winelib_target = "dual"),
     all(
         target_arch = "aarch64",
         any(winelib_target = "aarch64", winelib_target = "dual")
@@ -201,6 +198,7 @@ const VERSION_PE64: u32 = 4;
         winelib_target = "x86_64",
         any(target_os = "macos", target_arch = "aarch64")
     ),
+    all(target_os = "macos", winelib_target = "dual"),
     all(
         target_arch = "aarch64",
         any(winelib_target = "aarch64", winelib_target = "dual")
@@ -212,6 +210,7 @@ const PE64_ARCH_X64: u32 = 0;
         winelib_target = "x86_64",
         any(target_os = "macos", target_arch = "aarch64")
     ),
+    all(target_os = "macos", winelib_target = "dual"),
     all(
         target_arch = "aarch64",
         any(winelib_target = "aarch64", winelib_target = "dual")
@@ -248,6 +247,7 @@ const _: () = assert!(size_of::<Startup>() == 32);
         winelib_target = "x86_64",
         any(target_os = "macos", target_arch = "aarch64")
     ),
+    all(target_os = "macos", winelib_target = "dual"),
     all(
         target_arch = "aarch64",
         any(winelib_target = "aarch64", winelib_target = "dual")
@@ -269,6 +269,7 @@ struct Startup64 {
         winelib_target = "x86_64",
         any(target_os = "macos", target_arch = "aarch64")
     ),
+    all(target_os = "macos", winelib_target = "dual"),
     all(
         target_arch = "aarch64",
         any(winelib_target = "aarch64", winelib_target = "dual")
@@ -373,6 +374,7 @@ fn limits(laa: u32) -> Option<(usize, usize)> {
         winelib_target = "x86_64",
         any(target_os = "macos", target_arch = "aarch64")
     ),
+    all(target_os = "macos", winelib_target = "dual"),
     all(
         target_arch = "aarch64",
         any(winelib_target = "aarch64", winelib_target = "dual")
@@ -498,9 +500,12 @@ pub(crate) unsafe fn peek_pe64_is_aarch64(data: *mut c_void) -> Option<bool> {
 
 /// # Safety
 /// Called only by Wine with a live startup packet from the matching PE64 bridge.
-#[cfg(all(
-    winelib_target = "x86_64",
-    any(target_os = "macos", target_arch = "aarch64")
+#[cfg(any(
+    all(
+        winelib_target = "x86_64",
+        any(target_os = "macos", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", winelib_target = "dual")
 ))]
 #[doc(hidden)]
 pub unsafe fn start_pe64<T: MainResult>(
@@ -530,6 +535,7 @@ pub unsafe fn start_aarch64<T: MainResult>(
         winelib_target = "x86_64",
         any(target_os = "macos", target_arch = "aarch64")
     ),
+    all(target_os = "macos", winelib_target = "dual"),
     all(
         target_arch = "aarch64",
         any(winelib_target = "aarch64", winelib_target = "dual")
@@ -590,9 +596,12 @@ pub(crate) unsafe fn start_pe64_closure<T: MainResult>(
                 callback::init_pe64(h.callbacks, lowest, highest)
             }
         }
-        #[cfg(all(
-            winelib_target = "x86_64",
-            any(target_os = "macos", target_arch = "aarch64")
+        #[cfg(any(
+            all(
+                winelib_target = "x86_64",
+                any(target_os = "macos", target_arch = "aarch64")
+            ),
+            all(target_os = "macos", winelib_target = "dual")
         ))]
         {
             !is_aarch64 && callback::init_pe64(h.callbacks, lowest, highest)
@@ -624,10 +633,20 @@ pub(crate) unsafe fn start_pe64_closure<T: MainResult>(
         .set(Instance {
             version: VERSION_PE64,
             #[cfg(winelib_target = "dual")]
-            backend: if is_aarch64 {
-                crate::Backend::Aarch64
-            } else {
-                crate::Backend::Win64
+            backend: {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    if is_aarch64 {
+                        crate::Backend::Aarch64
+                    } else {
+                        crate::Backend::Win64
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let _ = is_aarch64;
+                    crate::Backend::Win64
+                }
             },
             dispatchers,
             tag,

@@ -123,8 +123,20 @@ pub use winelib_macros::{
     wow64_callback,
 };
 pub use winelib_macros::{abi, implement, w};
-#[cfg(all(winelib_target = "dual", not(target_arch = "aarch64")))]
+#[cfg(all(
+    winelib_target = "dual",
+    not(target_arch = "aarch64"),
+    not(target_os = "macos")
+))]
 pub use winelib_macros::{dual_main as main, native_callback, wow64_callback};
+#[cfg(all(
+    winelib_target = "dual",
+    not(target_arch = "aarch64"),
+    target_os = "macos"
+))]
+pub use winelib_macros::{
+    dual_main as main, pe64_callback, pe64_callback as native_callback, wow64_callback,
+};
 #[cfg(any(
     winelib_target = "i386",
     all(

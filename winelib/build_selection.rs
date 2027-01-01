@@ -49,9 +49,10 @@ pub fn resolve(
         "wow64" => "wow64",
         "x86_64" => "x86_64",
         "aarch64" if host == Host::LinuxAarch64 => "aarch64",
+        "dual" => "dual",
         t if host == Host::MacosX86_64 => {
             return Err(format!(
-                "WINELIB_TARGET={t} is not supported on x86_64-apple-darwin; macOS currently supports x86_64 (PE64 bridge) and wow64 (PE32 bridge)"
+                "WINELIB_TARGET={t} is not supported on x86_64-apple-darwin; macOS supports x86_64 (PE64 bridge), wow64 (PE32 bridge) and dual (PE64 + PE32 bridges)"
             ))
         }
         "i386" if host == Host::LinuxAarch64 => {
@@ -69,7 +70,6 @@ pub fn resolve(
             ))
         }
         "i386" => "i386",
-        "dual" => "dual",
         other => {
             return Err(format!(
                 "unsupported WINELIB_TARGET={other:?}; expected x86_64, aarch64, i386, wow64 or dual"
@@ -95,6 +95,11 @@ pub fn resolve(
         (Host::LinuxAarch64, _, "native") => {
             return Err(format!(
                 "WINELIB_MEMORY=\"native\" is not supported on aarch64-unknown-linux-gnu for WINELIB_TARGET={target}; use mixed, low31 or low32"
+            ))
+        }
+        (Host::MacosX86_64, "dual", "native") => {
+            return Err(format!(
+                "WINELIB_MEMORY=\"native\" is not supported on x86_64-apple-darwin for WINELIB_TARGET={target}; use mixed, low31 or low32"
             ))
         }
         (_, "i386" | "x86_64", "native") => "native",
@@ -217,7 +222,19 @@ mod tests {
             ("wow64", "low32")
         );
         assert!(resolve(Some("x86_64-apple-darwin"), Some("wow64"), Some("native")).is_err());
-        for unsupported in ["i386", "dual", "aarch64", "other"] {
+        assert_eq!(
+            resolve(Some("x86_64-apple-darwin"), Some("dual"), None).unwrap(),
+            ("dual", "mixed")
+        );
+        for memory in ["mixed", "low31", "low32"] {
+            assert_eq!(
+                resolve(Some("x86_64-apple-darwin"), Some("dual"), Some(memory)).unwrap(),
+                ("dual", memory)
+            );
+        }
+        let err = resolve(Some("x86_64-apple-darwin"), Some("dual"), Some("native")).unwrap_err();
+        assert!(err.contains("native"), "{err}");
+        for unsupported in ["i386", "aarch64", "other"] {
             let err = resolve(Some("x86_64-apple-darwin"), Some(unsupported), None).unwrap_err();
             assert!(
                 err.contains("is not supported on x86_64-apple-darwin"),

@@ -279,7 +279,8 @@ pub fn native_main(attr: TokenStream, item: TokenStream) -> TokenStream {
     entry(attr, item, EntryKind::Native)
 }
 /// Export a dual-target entry point (`fn main() -> winelib::Launch`) for
-/// `WINELIB_TARGET=dual`.
+/// `WINELIB_TARGET=dual` on Linux x86-64 (native Win64 + WoW64) or macOS
+/// x86-64 (PE64 + PE32 bridges).
 #[proc_macro_attribute]
 pub fn dual_main(attr: TokenStream, item: TokenStream) -> TokenStream {
     entry(attr, item, EntryKind::Dual)
@@ -364,11 +365,26 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
             pub unsafe extern "C" fn winelib_dual_select(code_out: *mut i32) -> i32 {
                 unsafe { ::winelib::dual::select(main, code_out) }
             }
-            #[cfg(not(test))]
+            #[cfg(all(not(test), not(target_os = "macos")))]
             #[unsafe(export_name = "main")]
             pub extern "C" fn __winelib_main(_: i32, _: *mut *mut ::core::ffi::c_char) -> i32 {
                 unsafe { ::winelib::dual::start_native(main) }
             }
+            #[cfg(all(not(test), target_os = "macos"))]
+            #[unsafe(no_mangle)]
+            pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
+                unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
+                    unsafe {
+                        ::winelib::dual::start_pe64(
+                            data,
+                            __WINELIB_WIN64_TAG,
+                            __WINELIB_WIN64_COUNT,
+                            main,
+                        )
+                    }
+                }
+                [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
+            };
             #[cfg(not(test))]
             #[unsafe(no_mangle)]
             pub static __wine_unix_call_wow64_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {

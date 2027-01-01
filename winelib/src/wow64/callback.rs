@@ -477,7 +477,7 @@ macro_rules! callback_section {
         hidden_ad = $hidden_ad:literal
     ) => {
         mod $mod_name {
-            use super::{__CallbackAdapter, Descriptor, Section};
+            use super::{Descriptor, Section, __CallbackAdapter};
 
             #[used]
             #[cfg_attr(target_os = "macos", unsafe(link_section = $cb_macho))]
@@ -552,6 +552,7 @@ callback_section!(
         winelib_target = "x86_64",
         any(target_os = "macos", target_arch = "aarch64")
     ),
+    all(target_os = "macos", winelib_target = "dual"),
     all(target_arch = "aarch64", winelib_target = "dual")
 ))]
 callback_section!(
@@ -692,6 +693,7 @@ fn validate(
         winelib_target = "x86_64",
         any(target_os = "macos", target_arch = "aarch64")
     ),
+    all(target_os = "macos", winelib_target = "dual"),
     all(
         target_arch = "aarch64",
         any(winelib_target = "aarch64", winelib_target = "dual")
@@ -733,6 +735,8 @@ fn validate_pe64(
     bind_adapters(sec, entries, n)
 }
 
+type Check = fn(Section, &[u8], usize, RangeInclusive<usize>) -> Option<Vec<Entry>>;
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn init_with(
     sec: Section,
@@ -743,7 +747,7 @@ unsafe fn init_with(
     n: usize,
     lowest: usize,
     highest: usize,
-    check: fn(Section, &[u8], usize, RangeInclusive<usize>) -> Option<Vec<Entry>>,
+    check: Check,
 ) -> bool {
     let guest = lowest..=highest;
     let Ok(start) = usize::try_from(address) else {
@@ -809,6 +813,7 @@ pub(super) unsafe fn init(address: u32, lowest: usize, highest: usize) -> bool {
         winelib_target = "x86_64",
         any(target_os = "macos", target_arch = "aarch64")
     ),
+    all(target_os = "macos", winelib_target = "dual"),
     all(target_arch = "aarch64", winelib_target = "dual")
 ))]
 pub(super) unsafe fn init_pe64(address: u64, lowest: usize, highest: usize) -> bool {

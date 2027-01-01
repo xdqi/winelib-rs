@@ -92,7 +92,8 @@ pub fn active() -> bool {
     #[cfg(all(
         winelib_target = "dual",
         winelib_memory = "mixed",
-        not(target_arch = "aarch64")
+        not(target_arch = "aarch64"),
+        not(target_os = "macos")
     ))]
     {
         attached
@@ -107,7 +108,8 @@ pub fn active() -> bool {
         not(all(
             winelib_target = "dual",
             winelib_memory = "mixed",
-            not(target_arch = "aarch64")
+            not(target_arch = "aarch64"),
+            not(target_os = "macos")
         ))
     ))]
     {
@@ -213,7 +215,8 @@ fn scope(tid: u32, f: impl FnOnce()) -> bool {
     #[cfg(all(
         winelib_target = "dual",
         winelib_memory = "mixed",
-        not(target_arch = "aarch64")
+        not(target_arch = "aarch64"),
+        not(target_os = "macos")
     ))]
     {
         if active_backend() == Some(Backend::Win64) {
@@ -245,8 +248,8 @@ fn scope(tid: u32, f: impl FnOnce()) -> bool {
         all(winelib_target = "wow64", winelib_memory = "mixed"),
         all(
             target_os = "macos",
-            winelib_target = "x86_64",
-            winelib_memory = "native"
+            any(winelib_target = "x86_64", winelib_target = "dual"),
+            any(winelib_memory = "native", winelib_memory = "mixed")
         )
     ))]
     return crate::stack::run(run) == 0;
@@ -725,7 +728,10 @@ where
 #[cfg(any(
     target_arch = "aarch64",
     winelib_target = "wow64",
-    all(target_os = "macos", winelib_target = "x86_64")
+    all(
+        target_os = "macos",
+        any(winelib_target = "x86_64", winelib_target = "dual")
+    )
 ))]
 use crate::wow64::create;
 #[cfg(not(any(
@@ -735,7 +741,11 @@ use crate::wow64::create;
     all(target_os = "macos", winelib_target = "x86_64")
 )))]
 use native::create;
-#[cfg(all(winelib_target = "dual", not(target_arch = "aarch64")))]
+#[cfg(all(
+    winelib_target = "dual",
+    not(target_arch = "aarch64"),
+    not(target_os = "macos")
+))]
 fn create(id: u32) -> bool {
     match active_backend() {
         Some(Backend::Win64) => native::create(id),
@@ -746,16 +756,26 @@ fn create(id: u32) -> bool {
 #[cfg(not(any(
     target_arch = "aarch64",
     winelib_target = "wow64",
-    all(target_os = "macos", winelib_target = "x86_64")
+    all(
+        target_os = "macos",
+        any(winelib_target = "x86_64", winelib_target = "dual")
+    )
 )))]
 pub use native::start_native;
-#[cfg(all(winelib_target = "dual", not(target_arch = "aarch64")))]
+#[cfg(all(
+    winelib_target = "dual",
+    not(target_arch = "aarch64"),
+    not(target_os = "macos")
+))]
 pub(crate) use native::start_native_closure;
 
 #[cfg(not(any(
     target_arch = "aarch64",
     winelib_target = "wow64",
-    all(target_os = "macos", winelib_target = "x86_64")
+    all(
+        target_os = "macos",
+        any(winelib_target = "x86_64", winelib_target = "dual")
+    )
 )))]
 mod native {
     use super::*;
