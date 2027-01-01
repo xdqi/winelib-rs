@@ -46,6 +46,22 @@ api::on_win64! {
     }
 }
 
+api::on_aarch64! {
+    type Slot = *mut c_void;
+    fn unpack(p: Slot) -> *mut c_void {
+        p
+    }
+    fn close_dll(dll: api::sample::Sample) -> winelib::Result<()> {
+        drop(dll);
+        Ok(())
+    }
+    unsafe fn check_row_text(view: *const api::sample::Row) {
+        let r = unsafe { &*view };
+        let bytes = unsafe { core::slice::from_raw_parts(r.name.data, r.name.len) };
+        assert_eq!(bytes, b"abc");
+    }
+}
+
 const E_POINTER: i32 = 0x80004003u32 as i32;
 const E_INVALIDARG: i32 = 0x80070057u32 as i32;
 const E_NOTIMPL: i32 = 0x80004001u32 as i32;
@@ -379,6 +395,8 @@ pub fn run(payload: String, sample_dll: Option<String>) -> winelib::Result<()> {
         None => "none",
         Some(winelib::Backend::Win64) => "win64",
         Some(winelib::Backend::Wow64) => "wow64",
+        #[cfg(target_arch = "aarch64")]
+        Some(winelib::Backend::Aarch64) => "aarch64",
     };
     let memory = if cfg!(winelib_memory = "low31") {
         "low31"

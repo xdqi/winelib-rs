@@ -82,5 +82,9 @@ fn main() {
             winelib_bindgen::builder().filter("GetCurrentProcessId"),
         )
         .win32_bindings("side", winelib_bindgen::builder().filter("GetTickCount"))
+        .aarch64_bindings(
+            "side",
+            winelib_bindgen::builder().filter("GetCurrentThreadId"),
+        )
         .write();
 }

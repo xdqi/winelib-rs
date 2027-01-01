@@ -28,7 +28,7 @@ fn target_and_policy_matrix_is_independent_of_the_build_script_host() {
                 x86,
                 x64,
                 "x86_64-pc-windows-gnu",
-                "aarch64-unknown-linux-gnu",
+                "aarch64-apple-darwin",
             ] {
                 assert_eq!(
                     resolve(Some(rust), Some(target), Some(memory)).is_ok(),
@@ -39,6 +39,33 @@ fn target_and_policy_matrix_is_independent_of_the_build_script_host() {
         }
     }
     assert!(resolve(None, Some("i686"), None).is_err());
+    assert!(resolve(Some(x64), Some("aarch64"), None).is_err());
+    assert!(resolve(Some(x86), Some("aarch64"), None).is_err());
+    let arm64 = "aarch64-unknown-linux-gnu";
+    assert_eq!(pointer_width("aarch64"), "64");
+    assert_eq!(
+        resolve(Some(arm64), None, None).unwrap(),
+        ("x86_64", "mixed")
+    );
+    for target in ["x86_64", "aarch64", "wow64", "dual"] {
+        assert_eq!(
+            resolve(Some(arm64), Some(target), None).unwrap(),
+            (target, "mixed")
+        );
+        for memory in ["mixed", "low31", "low32"] {
+            assert_eq!(
+                resolve(Some(arm64), Some(target), Some(memory)).unwrap(),
+                (target, memory)
+            );
+        }
+        for memory in ["native", "", "LOW32"] {
+            assert!(
+                resolve(Some(arm64), Some(target), Some(memory)).is_err(),
+                "{arm64} {target} {memory}"
+            );
+        }
+    }
+    assert!(resolve(Some(arm64), Some("i386"), None).is_err());
     let mac = "x86_64-apple-darwin";
     assert_eq!(resolve(Some(mac), None, None).unwrap(), ("x86_64", "native"));
     for memory in ["native", "low31", "low32"] {
@@ -55,7 +82,7 @@ fn target_and_policy_matrix_is_independent_of_the_build_script_host() {
         );
     }
     assert!(resolve(Some(mac), Some("wow64"), Some("native")).is_err());
-    for target in ["i386", "dual"] {
+    for target in ["i386", "aarch64", "dual"] {
         assert!(resolve(Some(mac), Some(target), None).is_err());
     }
 }

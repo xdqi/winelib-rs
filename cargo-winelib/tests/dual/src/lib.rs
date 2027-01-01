@@ -1,6 +1,6 @@
 use std::{env, sync::Arc, thread, time::Duration};
 
-#[winelib::for_abi(win32, win64)]
+#[winelib::for_abi(win32, win64, aarch64)]
 #[path = "engine/mod.rs"]
 mod engine;
 
@@ -18,6 +18,7 @@ fn main() -> winelib::Launch {
         match arg.as_str() {
             "--win64" => mode = Some("win64"),
             "--wow64" => mode = Some("wow64"),
+            "--aarch64" => mode = Some("aarch64"),
             "--exit" => {
                 let code = args
                     .next()
@@ -80,8 +81,19 @@ fn main() -> winelib::Launch {
                 engine::win32::run(payload, sample_dll)
             })
         }
+        #[cfg(target_arch = "aarch64")]
+        Some("aarch64") => {
+            let payload = String::from("moved-payload-a64");
+            winelib::Launch::aarch64(move || -> winelib::Result<()> {
+                if cross_call {
+                    let _ = unsafe { win64::sys::GetCurrentThreadId() };
+                    return Ok(());
+                }
+                engine::aarch64::run(payload, sample_dll)
+            })
+        }
         _ => {
-            eprintln!("dual-check: specify --win64, --wow64 or --exit <code >");
+            eprintln!("dual-check: specify --win64, --wow64, --aarch64 or --exit <code>");
             winelib::Launch::exit(2)
         }
     }
