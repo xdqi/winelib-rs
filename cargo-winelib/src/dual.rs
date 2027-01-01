@@ -1,11 +1,36 @@
-//! Package one ELF64 application supporting both Win64 and WoW64 startup.
-use crate::{check, image, link, manifest, selection::Selection, wow64, Result};
+//! Package one ELF64 application supporting Win64 + WoW64 (x86-64) or
+//! 3-way Win64/ARM64EC + WoW64 + AArch64 (Linux ARM64) startup.
+use crate::{
+    check, image, link, manifest,
+    selection::Selection,
+    wow64::{self, PeArch},
+    Result,
+};
 use std::{fs, os::unix::fs::symlink, path::Path, process::Command};
 use winelib_bindgen::Target;
 
 pub struct Tools {
     selection: Selection,
     single: bool,
+}
+
+fn read_bridge_libs(dir: &Path, label: &str) -> Result<String> {
+    if !dir.join("bridge.h").is_file() {
+        return Err(format!(
+            "missing generated {label} bridge in {}; call app().write() in build.rs",
+            dir.display()
+        )
+        .into());
+    }
+    let libs = fs::read_to_string(dir.join("bridge.libs"))?;
+    for flag in libs.lines() {
+        if !flag.strip_prefix("-l").is_some_and(|lib| {
+            !lib.is_empty() && lib.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }) {
+            return Err(format!("invalid {label} import flag {flag:?}").into());
+        }
+    }
+    Ok(libs)
 }
 
 impl Tools {
@@ -17,8 +42,20 @@ impl Tools {
         single: bool,
     ) -> Result<Self> {
         let profile = if release { "release" } else { "dev" };
-        cmd.args(["--crate-type", "staticlib", "--config"])
-            .arg(format!("profile.{profile}.panic=\"abort\""));
+        let use_cdylib = selection.is_arm64_dual() && !single;
+        cmd.args([
+            "--crate-type",
+            if use_cdylib { "cdylib" } else { "staticlib" },
+            "--config",
+        ])
+        .arg(format!("profile.{profile}.panic=\"abort\""));
+        if use_cdylib {
+            cmd.args(["--", "-C", "link-arg=-Wl,-z,defs,-z,separate-code"]);
+            if let Some(base) = selection.base() {
+                cmd.arg("-C")
+                    .arg(format!("link-arg=-Wl,--image-base={base:#x}"));
+            }
+        }
         Ok(Self { selection, single })
     }
 
@@ -26,24 +63,17 @@ impl Tools {
         &self,
         stage: &Path,
         name: &str,
-        archive: &Path,
+        artifact: &Path,
         out: Option<&Path>,
         options: &wow64::Options,
     ) -> Result<()> {
         let generated = out
             .ok_or("dual target requires a build.rs using app()")?
             .join("winelib");
-        if !generated.join("bridge.h").is_file() {
-            return Err("missing generated WoW64 bridge; call app().write() in build.rs".into());
+        if self.selection.is_arm64_dual() {
+            return self.package_arm64(stage, name, artifact, &generated, options);
         }
-        let libs = fs::read_to_string(generated.join("bridge.libs"))?;
-        for flag in libs.lines() {
-            if !flag.strip_prefix("-l").is_some_and(|lib| {
-                !lib.is_empty() && lib.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            }) {
-                return Err(format!("invalid PE32 import flag {flag:?}").into());
-            }
-        }
+        let libs = read_bridge_libs(&generated, "PE32")?;
 
         let app = stage.join("app");
         let pe = app.join("i386-windows");
@@ -56,7 +86,7 @@ impl Tools {
         fs::write(stage.join("bridge.c"), include_str!("wow64/bridge.c"))?;
         fs::write(stage.join("main.c"), include_str!("wow64/main.c"))?;
 
-        link::extract_entry(stage, archive, self.selection)?;
+        link::extract_entry(stage, artifact, self.selection)?;
         check(Command::new("objcopy").current_dir(stage).args([
             "--redefine-sym",
             "main=winelib_rust_main",
@@ -64,24 +94,306 @@ impl Tools {
             "rust.o",
         ]))?;
 
+        let compiler = wow64::mingw32_gcc();
         let cc = || {
-            let mut cmd = Command::new("i686-w64-mingw32-gcc");
+            let mut cmd = Command::new(&compiler);
             cmd.current_dir(stage)
                 .arg(format!("-DWINELIB_LAA={}", u8::from(self.selection.laa)))
                 .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]);
             cmd
         };
-        let laa = if self.selection.laa {
-            "-Wl,--large-address-aware"
-        } else {
-            "-Wl,--disable-large-address-aware"
-        };
+        let laa = wow64::i386_laa_flags(&compiler, self.selection.laa);
 
         if !self.single {
             self.package_bundle(stage, &app, &pe, name, &generated, &libs, cc, laa)
         } else {
             self.package_single(stage, &app, name, &generated, &libs, cc, laa)
         }
+    }
+
+    fn package_arm64(
+        &self,
+        stage: &Path,
+        name: &str,
+        artifact: &Path,
+        generated: &Path,
+        options: &wow64::Options,
+    ) -> Result<()> {
+        let gen_win64 = generated.join("win64");
+        let gen_aarch64 = generated.join("aarch64");
+        let libs_wow64 = read_bridge_libs(generated, "PE32")?;
+        let libs_win64 = read_bridge_libs(&gen_win64, "ARM64EC PE64")?;
+        let libs_aarch64 = read_bridge_libs(&gen_aarch64, "aarch64 PE64")?;
+
+        let app = stage.join("app");
+        let staged_dlls = options.validate_for_dual_arm64()?;
+        for (subdir, dll) in &staged_dlls {
+            let dir = app.join(subdir);
+            fs::create_dir_all(&dir)?;
+            fs::copy(dll, dir.join(dll.file_name().unwrap()))?;
+        }
+        fs::write(stage.join("bridge.c"), include_str!("wow64/bridge.c"))?;
+        fs::write(stage.join("main.c"), include_str!("wow64/main.c"))?;
+
+        let sides = [
+            (PeArch::Arm64Ec, gen_win64.as_path(), "cb_win64", libs_win64.as_str()),
+            (PeArch::I386, generated, "cb_wow64", libs_wow64.as_str()),
+            (
+                PeArch::Aarch64,
+                gen_aarch64.as_path(),
+                "cb_aarch64",
+                libs_aarch64.as_str(),
+            ),
+        ];
+
+        if !self.single {
+            self.package_arm64_bundle(stage, &app, name, artifact, &sides)
+        } else {
+            self.package_arm64_single(stage, &app, name, artifact, &sides)
+        }
+    }
+
+    fn package_arm64_bundle(
+        &self,
+        stage: &Path,
+        app: &Path,
+        name: &str,
+        artifact: &Path,
+        sides: &[(PeArch, &Path, &str, &str); 3],
+    ) -> Result<()> {
+        let exe = format!("{name}.exe");
+        let unix = app.join("aarch64-unix");
+        fs::create_dir_all(&unix)?;
+        let so = unix.join("winelib_bridge.so");
+        fs::copy(artifact, &so)?;
+        image::check(&so, self.selection)?;
+        // Wine on Linux ARM64 rewrites AMD64 builtin lookups to aarch64-windows.
+        // Give the ARM64EC bridge its own name so it does not collide with the
+        // pure-AArch64 bridge in aarch64-windows/, and symlink its unixlib back
+        // to winelib_bridge.so so dlopen reuses the preloaded DSO handle.
+        symlink("winelib_bridge.so", unix.join("winelib_bridge_ec.so"))?;
+
+        for &(pe_arch, gen_dir, cb_sub, libs) in sides {
+            let cb_dir = stage.join(cb_sub);
+            fs::create_dir_all(&cb_dir)?;
+            manifest::generate_for(&so, &cb_dir, pe_arch.callback_section())?;
+
+            let pe_dir = app.join(pe_arch.subdir());
+            fs::create_dir_all(&pe_dir)?;
+            let bridge_name = if pe_arch == PeArch::Arm64Ec {
+                "winelib_bridge_ec.dll"
+            } else {
+                "winelib_bridge.dll"
+            };
+            let bridge = pe_dir.join(bridge_name);
+            let implib = cb_dir.join("bridge.a");
+            let compiler = pe_arch.cc();
+            let defines = pe_arch.define_flags(self.selection.laa);
+            let laa: &[&str] = if pe_arch.is_pe64() {
+                &[]
+            } else {
+                wow64::i386_laa_flags(&compiler, self.selection.laa)
+            };
+            check(
+                Command::new(&compiler)
+                    .current_dir(stage)
+                    .args(&defines)
+                    .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
+                    .arg("-I")
+                    .arg(&cb_dir)
+                    .arg("-I")
+                    .arg(gen_dir)
+                    .args(["-shared", "bridge.c", "-lntdll"])
+                    .args(libs.lines())
+                    .arg(format!("-Wl,--out-implib,{}", implib.display()))
+                    .arg("-o")
+                    .arg(&bridge),
+            )?;
+            wow64::stamp_builtin(&bridge)?;
+            if pe_arch == PeArch::Arm64Ec {
+                let builtin_dir = app.join("aarch64-windows");
+                fs::create_dir_all(&builtin_dir)?;
+                fs::copy(&bridge, builtin_dir.join(bridge_name))?;
+            }
+            check(
+                Command::new(&compiler)
+                    .current_dir(stage)
+                    .args(&defines)
+                    .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
+                    .args(laa)
+                    .arg("main.c")
+                    .arg(&implib)
+                    .arg("-o")
+                    .arg(pe_dir.join(&exe)),
+            )?;
+            wow64::check_pe_exe(&pe_dir.join(&exe), pe_arch, self.selection.laa)?;
+        }
+
+        if self.selection.base().is_some() {
+            image::launcher(stage, app, &exe, self.selection)?;
+        } else {
+            fs::write(stage.join("dual_launch.c"), include_str!("dual/launch.c"))?;
+            fs::write(stage.join("ntdll.h"), include_str!("ntdll.h"))?;
+            check(
+                Command::new(self.selection.host_cc())
+                    .current_dir(stage)
+                    .args([
+                        "-std=c11",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        "-O2",
+                        "-fPIE",
+                        "-pie",
+                        "-Wl,-z,relro,-z,now,-z,defs",
+                        "-DDUAL_ARM64",
+                    ])
+                    .arg(format!(
+                        "-DUNIX_ARCH_DIR={}",
+                        image::c_string(b"aarch64-unix")
+                    ))
+                    .arg(format!(
+                        "-DAPP_SO_NAME={}",
+                        image::c_string(b"aarch64-unix/winelib_bridge.so")
+                    ))
+                    .arg(format!(
+                        "-DAPP_PE_WIN64={}",
+                        image::c_string(format!("x86_64-windows/{exe}").as_bytes())
+                    ))
+                    .arg(format!(
+                        "-DAPP_PE_WOW64={}",
+                        image::c_string(format!("i386-windows/{exe}").as_bytes())
+                    ))
+                    .arg(format!(
+                        "-DAPP_PE_AARCH64={}",
+                        image::c_string(format!("aarch64-windows/{exe}").as_bytes())
+                    ))
+                    .args(["dual_launch.c", "-ldl", "-o"])
+                    .arg(app.join("launch")),
+            )?;
+        }
+        fs::write(app.join(".winelib-files"), wow64::dual_arm64_inventory(app)?)?;
+        Ok(())
+    }
+
+    fn package_arm64_single(
+        &self,
+        stage: &Path,
+        app: &Path,
+        name: &str,
+        archive: &Path,
+        sides: &[(PeArch, &Path, &str, &str); 3],
+    ) -> Result<()> {
+        fs::write(stage.join("host.c"), include_str!("dual/host.c"))?;
+        fs::write(stage.join("ntdll.h"), include_str!("ntdll.h"))?;
+        fs::write(stage.join("boot.c"), include_str!("wow64/boot.c"))?;
+        fs::write(stage.join("boot.h"), include_str!("wow64/boot.h"))?;
+        fs::write(
+            stage.join("guest_arm64.S"),
+            include_str!("dual/guest_arm64.S"),
+        )?;
+        if self.selection.base().is_some() {
+            image::single_verifier(stage, self.selection)?;
+        }
+
+        let link_elf = |out: &Path, offsets: [usize; 3]| -> Result<()> {
+            let mut cc = Command::new(self.selection.host_cc());
+            cc.current_dir(stage)
+                .args([
+                    "-std=c11",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-fPIE",
+                    "-pie",
+                    "-Wl,-z,relro,-z,now,-z,defs,-z,separate-code",
+                    "-DDUAL_ARM64",
+                ])
+                .arg(format!(
+                    "-DUNIX_ARCH_DIR={}",
+                    image::c_string(b"aarch64-unix")
+                ))
+                .arg(format!("-DTICKET_OFFSET_WIN64={}u", offsets[0]))
+                .arg(format!("-DTICKET_OFFSET_WOW64={}u", offsets[1]))
+                .arg(format!("-DTICKET_OFFSET_AARCH64={}u", offsets[2]));
+            if let Some(base) = self.selection.base() {
+                cc.arg(format!("-Wl,-Ttext-segment={base:#x}")).args([
+                    "-DCONSTRAINED",
+                    "-DWINELIB_BUILTIN_SHA256",
+                    "-Wl,--export-dynamic-symbol=winelib_verify_image_v3",
+                    "verify.c",
+                ]);
+            }
+            check(
+                cc.args(["host.c", "guest_arm64.S"])
+                    .arg(archive)
+                    .args(["-ldl", "-lpthread", "-lm", "-lrt", "-lutil", "-o"])
+                    .arg(out),
+            )
+        };
+
+        let guest_names = ["guest_win64.exe", "guest_wow64.exe", "guest_aarch64.exe"];
+        for guest in guest_names {
+            fs::write(stage.join(guest), [])?;
+        }
+        let first = stage.join("discovery");
+        link_elf(&first, [0, 0, 0])?;
+
+        let mut offsets = [0usize; 3];
+        for (idx, &(pe_arch, gen_dir, cb_sub, libs)) in sides.iter().enumerate() {
+            let cb_dir = stage.join(cb_sub);
+            fs::create_dir_all(&cb_dir)?;
+            manifest::generate_for(&first, &cb_dir, pe_arch.callback_section())?;
+
+            let compiler = pe_arch.cc();
+            let defines = pe_arch.define_flags(self.selection.laa);
+            let laa: &[&str] = if pe_arch.is_pe64() {
+                &[]
+            } else {
+                wow64::i386_laa_flags(&compiler, self.selection.laa)
+            };
+            let template = stage.join(guest_names[idx]);
+            check(
+                Command::new(&compiler)
+                    .current_dir(stage)
+                    .args(&defines)
+                    .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-DWINELIB_SINGLE"])
+                    .arg("-I")
+                    .arg(&cb_dir)
+                    .arg("-I")
+                    .arg(gen_dir)
+                    .args(laa)
+                    .args(["main.c", "bridge.c", "boot.c", "-lntdll"])
+                    .args(libs.lines())
+                    .arg("-o")
+                    .arg(&template),
+            )?;
+            wow64::check_pe_exe(&template, pe_arch, self.selection.laa)?;
+            offsets[idx] = wow64::ticket_offset(&fs::read(&template)?)?;
+        }
+
+        let output = app.join(format!("{name}.dll"));
+        link_elf(&output, offsets)?;
+        image::check_single(&output, self.selection)?;
+
+        let final_root = stage.join("final");
+        fs::create_dir(&final_root)?;
+        for &(pe_arch, _, cb_sub, _) in sides {
+            let final_cb = final_root.join(cb_sub);
+            fs::create_dir(&final_cb)?;
+            manifest::generate_for(&output, &final_cb, pe_arch.callback_section())?;
+            if fs::read(stage.join(cb_sub).join("callbacks.h"))?
+                != fs::read(final_cb.join("callbacks.h"))?
+            {
+                return Err(format!(
+                    "{} callback manifest changed after embedding PEs",
+                    pe_arch.label()
+                )
+                .into());
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -94,7 +406,7 @@ impl Tools {
         generated: &Path,
         libs: &str,
         cc: impl Fn() -> Command,
-        laa: &str,
+        laa: &[&str],
     ) -> Result<()> {
         let exe = format!("{name}.exe");
         let exe_so = format!("{exe}.so");
@@ -149,7 +461,8 @@ impl Tools {
         )?;
         wow64::stamp_builtin(&bridge)?;
         check(
-            cc().args([laa, "main.c", "bridge.a", "-o"])
+            cc().args(laa)
+                .args(["main.c", "bridge.a", "-o"])
                 .arg(pe.join(&exe)),
         )?;
         wow64::check_exe(&pe.join(&exe), self.selection.laa)?;
@@ -201,7 +514,7 @@ impl Tools {
         generated: &Path,
         libs: &str,
         cc: impl Fn() -> Command,
-        laa: &str,
+        laa: &[&str],
     ) -> Result<()> {
         link::build_spec(
             stage,
@@ -274,7 +587,8 @@ impl Tools {
             cc().arg("-DWINELIB_SINGLE")
                 .arg("-I")
                 .arg(generated)
-                .args([laa, "main.c", "bridge.c", "boot.c", "-lntdll"])
+                .args(laa)
+                .args(["main.c", "bridge.c", "boot.c", "-lntdll"])
                 .args(libs.lines())
                 .args(["-o", "guest.exe"]),
         )?;
@@ -416,6 +730,7 @@ __winelib_v3_dual_mixed:
             target: "dual",
             memory: "mixed",
             laa: true,
+            host_target: None,
         };
         link::extract_entry(&dir, &dir.join("libdemo.a"), selection)?;
         check(Command::new("objcopy").current_dir(&dir).args([

@@ -1,4 +1,5 @@
-/* Linux x86-64 entry for a single-ELF dual (Win64 + WoW64) application.
+/* Linux entry for a single-ELF dual application (2-way Win64+WoW64 on x86-64,
+ * or 3-way Win64/ARM64EC + WoW64 + AArch64 on aarch64).
  * Constructors run once via glibc before main(); user Rust code selects the
  * Windows backend before ntdll.so is loaded or Wine environment variables are read. */
 #define _GNU_SOURCE
@@ -7,6 +8,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <link.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,11 +21,22 @@
 #include "boot.h"
 #include "ntdll.h"
 
-extern const char __wine_spec_nt_header[];
+#ifndef UNIX_ARCH_DIR
+#define UNIX_ARCH_DIR "x86_64-unix"
+#endif
+
 extern int winelib_dual_select(int *);
-extern int winelib_rust_main(int, char **);
 extern int (*const __wine_unix_call_wow64_funcs[3])(void *);
+#ifdef DUAL_ARM64
+extern int (*const __wine_unix_call_funcs[3])(void *);
+extern const unsigned char guest_win64_begin[], guest_win64_end[];
+extern const unsigned char guest_wow64_begin[], guest_wow64_end[];
+extern const unsigned char guest_aarch64_begin[], guest_aarch64_end[];
+#else
+extern const char __wine_spec_nt_header[];
+extern int winelib_rust_main(int, char **);
 extern const unsigned char guest_begin[], guest_end[];
+#endif
 #ifdef CONSTRAINED
 extern int winelib_prepare_image(void);
 extern int winelib_recheck_image(void);
@@ -31,13 +44,16 @@ extern void winelib_enter_wine(int);
 #endif
 
 static unsigned constructors;
+#ifndef DUAL_ARM64
 static pid_t startup_tid;
+#endif
 
 static void __attribute__((constructor)) count_initialization(void)
 {
     ++constructors;
 }
 
+#ifndef DUAL_ARM64
 int __attribute__((force_align_arg_pointer)) winelib_crt_main(int argc, char **argv)
 {
     if (constructors != 1 || gettid() != startup_tid) {
@@ -130,6 +146,7 @@ static int install_alias(const char *alias)
     return handle && handle == dlopen(NULL, RTLD_NOW) &&
            dlsym(handle, "__wine_spec_nt_header") == __wine_spec_nt_header;
 }
+#endif
 
 static int owned(const void *addr, void *base)
 {
@@ -137,20 +154,41 @@ static int owned(const void *addr, void *base)
     return dladdr(addr, &info) && info.dli_fbase == base;
 }
 
-static const struct ticket *bind_application(void)
+static struct binding *alloc_binding_page(void)
+{
+#ifdef MAP_32BIT
+    struct binding *b = mmap(NULL, sizeof(*b), PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (b != MAP_FAILED && (uintptr_t)b && (uintptr_t)b <= INT32_MAX) return b;
+    if (b != MAP_FAILED) munmap(b, sizeof(*b));
+#endif
+#ifdef MAP_FIXED_NOREPLACE
+    for (uintptr_t addr = 0x6ff00000UL; addr >= 0x10000000UL; addr -= 0x10000UL) {
+        struct binding *b = mmap((void *)addr, sizeof(*b), PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (b != MAP_FAILED) {
+            if ((uintptr_t)b == addr && (uintptr_t)b <= INT32_MAX) return b;
+            munmap(b, sizeof(*b));
+        }
+    }
+#endif
+    return NULL;
+}
+
+static const struct ticket *bind_table(int (*const funcs[3])(void *))
 {
     Dl_info owner;
-    if (!dladdr(bind_application, &owner) || !owned(__wine_unix_call_wow64_funcs, owner.dli_fbase))
+    if (!dladdr((const void *)(uintptr_t)bind_table, &owner) ||
+        !owned(funcs, owner.dli_fbase))
         return NULL;
     for (int i = 0; i < 3; i++)
-        if (!owned(__wine_unix_call_wow64_funcs[i], owner.dli_fbase)) return NULL;
+        if (!owned((const void *)(uintptr_t)funcs[i], owner.dli_fbase)) return NULL;
 
     /* Only a locator and a per-launch nonce cross the file boundary. The
      * full 64-bit table handle stays in this process, also for mixed PIE. */
-    struct binding *b = mmap(NULL, sizeof(*b), PROT_READ | PROT_WRITE,
-                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
-    if (b == MAP_FAILED || !(uintptr_t)b || (uintptr_t)b > INT32_MAX) return NULL;
-    b->table = (uintptr_t)__wine_unix_call_wow64_funcs;
+    struct binding *b = alloc_binding_page();
+    if (!b) return NULL;
+    b->table = (uintptr_t)funcs;
     b->ticket.version = 1;
     b->ticket.page = (uintptr_t)b;
     if (getrandom(b->ticket.nonce, sizeof(b->ticket.nonce), 0) != sizeof(b->ticket.nonce) ||
@@ -171,14 +209,14 @@ static int write_all(int fd, const void *data, size_t n)
     return 1;
 }
 
-static int prepare_guest(const struct ticket *ticket)
+static int prepare_guest_image(const unsigned char *begin, const unsigned char *end_ptr,
+                               size_t offset, const struct ticket *ticket)
 {
-    const size_t len = (uintptr_t)guest_end - (uintptr_t)guest_begin;
-    const size_t offset = TICKET_OFFSET;
+    const size_t len = (uintptr_t)end_ptr - (uintptr_t)begin;
     const size_t end = offset + sizeof(*ticket);
     const int seals = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
     const struct ticket empty = { 1, 0, {0} };
-    if (end > len || memcmp(guest_begin + offset, &empty, sizeof(empty))) {
+    if (end > len || memcmp(begin + offset, &empty, sizeof(empty))) {
         errno = EINVAL;
         return -1;
     }
@@ -190,14 +228,14 @@ static int prepare_guest(const struct ticket *ticket)
     if (reader < 0) return -1;
     /* Lock the shared pages before writing; no named-file or swap fallback. */
     const unsigned char *view = mmap(NULL, len, PROT_READ, MAP_SHARED, reader, 0);
-    if (view == MAP_FAILED || mlock(view, len) || !write_all(fd, guest_begin, offset) ||
-        !write_all(fd, ticket, sizeof(*ticket)) || !write_all(fd, guest_begin + end, len - end) ||
+    if (view == MAP_FAILED || mlock(view, len) || !write_all(fd, begin, offset) ||
+        !write_all(fd, ticket, sizeof(*ticket)) || !write_all(fd, begin + end, len - end) ||
         fcntl(fd, F_ADD_SEALS, seals) || close(fd)) return -1;
     struct stat st;
     if (fstat(reader, &st)) return -1;
     if (st.st_nlink || (size_t)st.st_size != len || (fcntl(reader, F_GET_SEALS) != seals) ||
-        memcmp(view, guest_begin, offset) || memcmp(view + offset, ticket, sizeof(*ticket)) ||
-        memcmp(view + end, guest_begin + end, len - end)) {
+        memcmp(view, begin, offset) || memcmp(view + offset, ticket, sizeof(*ticket)) ||
+        memcmp(view + end, begin + end, len - end)) {
         errno = EIO;
         return -1;
     }
@@ -218,6 +256,30 @@ static int is_single_threaded(void)
     return count == 1;
 }
 
+static int maybe_set_winedllpath(const char *pe_subdir)
+{
+    if (getenv("WINEDLLPATH")) return 1;
+    char *exe_real = realpath("/proc/self/exe", NULL);
+    if (!exe_real) return 1;
+    char *slash = strrchr(exe_real, '/');
+    if (slash) {
+        if (slash == exe_real) slash[1] = 0;
+        else *slash = 0;
+        char dll_dir[PATH_MAX];
+        struct stat st;
+        const char *dsep = !strcmp(exe_real, "/") ? "" : "/";
+        if (snprintf(dll_dir, sizeof(dll_dir), "%s%s%s", exe_real, dsep, pe_subdir) < (int)sizeof(dll_dir) &&
+            !stat(dll_dir, &st) && S_ISDIR(st.st_mode)) {
+            if (setenv("WINEDLLPATH", exe_real, 0)) {
+                free(exe_real);
+                return 0;
+            }
+        }
+    }
+    free(exe_real);
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     if (constructors != 1) {
@@ -230,16 +292,60 @@ int main(int argc, char **argv)
     int exit_code = 1;
     int choice = winelib_dual_select(&exit_code);
     if (choice == 0) return exit_code;
+#ifdef DUAL_ARM64
+    if (choice < 1 || choice > 3) {
+        fprintf(stderr, "winelib: dual backend selection failed\n");
+        return 1;
+    }
+#else
     if (choice != 1 && choice != 2) {
         fprintf(stderr, "winelib: dual backend selection failed\n");
         return 1;
     }
+#endif
     if (!is_single_threaded()) {
         fprintf(stderr, "winelib: dual selection must not leave background threads running\n");
         return 1;
     }
 
     char *entry = NULL;
+#ifdef DUAL_ARM64
+    int (*const *funcs)(void *) = NULL;
+    const unsigned char *begin = NULL, *end_ptr = NULL;
+    size_t offset = 0;
+    const char *pe_subdir = NULL;
+    if (choice == 1) {
+        funcs = __wine_unix_call_funcs;
+        begin = guest_win64_begin;
+        end_ptr = guest_win64_end;
+        offset = TICKET_OFFSET_WIN64;
+        pe_subdir = "x86_64-windows";
+    } else if (choice == 2) {
+        funcs = __wine_unix_call_wow64_funcs;
+        begin = guest_wow64_begin;
+        end_ptr = guest_wow64_end;
+        offset = TICKET_OFFSET_WOW64;
+        pe_subdir = "i386-windows";
+    } else {
+        funcs = __wine_unix_call_funcs;
+        begin = guest_aarch64_begin;
+        end_ptr = guest_aarch64_end;
+        offset = TICKET_OFFSET_AARCH64;
+        pe_subdir = "aarch64-windows";
+    }
+    const struct ticket *ticket = bind_table(funcs);
+    if (!ticket) {
+        fputs("winelib: cannot bind the application table\n", stderr);
+        return 1;
+    }
+    int fd = prepare_guest_image(begin, end_ptr, offset, ticket);
+    if (fd < 0) {
+        perror("winelib: cannot prepare locked PE memfd");
+        return 1;
+    }
+    if (!maybe_set_winedllpath(pe_subdir)) return 1;
+    if (asprintf(&entry, "/proc/%ld/fd/%d", (long)getpid(), fd) < 0) return 1;
+#else
     if (choice == 1) {
         char *path = realpath("/proc/self/exe", NULL);
         char alias[sizeof(storage)];
@@ -249,18 +355,20 @@ int main(int argc, char **argv)
         }
         entry = path;
     } else {
-        const struct ticket *ticket = bind_application();
+        const struct ticket *ticket = bind_table(__wine_unix_call_wow64_funcs);
         if (!ticket) {
             fputs("winelib: cannot bind the WoW64 application table\n", stderr);
             return 1;
         }
-        int fd = prepare_guest(ticket);
+        int fd = prepare_guest_image(guest_begin, guest_end, TICKET_OFFSET, ticket);
         if (fd < 0) {
             perror("winelib: cannot prepare locked PE32 memfd");
             return 1;
         }
+        if (!maybe_set_winedllpath("i386-windows")) return 1;
         if (asprintf(&entry, "/proc/%ld/fd/%d", (long)getpid(), fd) < 0) return 1;
     }
+#endif
 #ifdef CONSTRAINED
     if (!winelib_recheck_image()) {
         fprintf(stderr, "winelib: image verification failed after selection\n");
@@ -268,7 +376,7 @@ int main(int argc, char **argv)
     }
 #endif
 
-    void *nt = winelib_load_ntdll("x86_64-unix");
+    void *nt = winelib_load_ntdll(UNIX_ARCH_DIR);
     if (!nt) return 1;
     void (*init)(int, char **) = dlsym(nt, "__wine_main");
     if (!init) {
@@ -284,7 +392,9 @@ int main(int argc, char **argv)
 #ifdef CONSTRAINED
     winelib_enter_wine(choice == 2);
 #endif
+#ifndef DUAL_ARM64
     startup_tid = gettid();
+#endif
     init(argc + 1, args);
     fprintf(stderr, "winelib: Wine startup unexpectedly returned\n");
     return 1;
