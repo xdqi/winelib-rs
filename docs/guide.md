@@ -151,9 +151,10 @@ prefix. Use `cargo winelib run --single-elf` for the disposable sandbox.
 
 ## Dual-target, macOS, and Linux ARM64 targets
 
-- **`--target dual` (Linux x86-64 and Linux AArch64):** Compiles multiple
-  Windows backends into one ELF64 application so user code can select the
-  active backend in Linux before Wine loads `ntdll.so`. Enable
+- **`--target dual` (Linux x86-64, macOS x86-64, and Linux AArch64):** Compiles
+  multiple Windows backends into one host application (ELF64 on Linux, Mach-O
+  on macOS) so user code can select the active backend before Wine loads
+  `ntdll.so`. Enable
   `winelib = { version = "0.3.0", features = ["wow64"] }`, generate bindings
   with `winelib_bindgen::app()` in `build.rs`, and return `winelib::Launch`
   (`Launch::win64`, `Launch::wow64`, `Launch::aarch64` on Linux AArch64, or
@@ -162,11 +163,12 @@ prefix. Use `cargo winelib run --single-elf` for the disposable sandbox.
   `#[winelib::for_abi(win32, win64)]` (or `aarch64`) emits each active
   specialization. Output lives under `winelib/dual/<profile>/<crate>/app/` (or
   `winelib/aarch64/dual/...` on AArch64).
-- **macOS x86-64 (`x86_64-apple-darwin`):** Both `--target x86_64` (PE64,
-  default `native`, `mixed` rejected) and `--target wow64` (PE32, default
-  `mixed`) use paired bridges (`x86_64-unix/winelib_bridge.so` +
-  `x86_64-windows` or `i386-windows` PE modules) packaged from a `cdylib` (or
-  `staticlib` for `--single-elf`). `low31`/`low32` require `--single-elf`.
+- **macOS x86-64 (`x86_64-apple-darwin`):** `--target x86_64` (PE64, default
+  `native`, `mixed` rejected), `--target wow64` (PE32, default `mixed`), and
+  2-way `--target dual` (PE64 + PE32, default `mixed`) all use paired bridges
+  (`x86_64-unix/winelib_bridge.so` + `x86_64-windows` and/or `i386-windows` PE
+  modules) packaged from a `cdylib` (or `staticlib` for `--single-elf`).
+  `low31`/`low32` require `--single-elf`.
 - **Linux ARM64 (`aarch64-unknown-linux-gnu`):** Supports `--target x86_64`
   (ARM64EC PE64, default), `--target aarch64` (pure ARM64 PE64), `--target wow64`
   (PE32), and 3-way `--target dual`. All targets default to 47-bit `mixed` low
