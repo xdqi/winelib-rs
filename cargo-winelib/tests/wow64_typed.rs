@@ -1,9 +1,5 @@
 //! Check the guest address and ownership contracts without loading Wine.
-#![cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_pointer_width = "64"
-))]
+#![cfg(target_pointer_width = "64")]
 
 #[allow(dead_code)]
 mod guest {

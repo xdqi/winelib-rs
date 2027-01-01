@@ -86,8 +86,12 @@ fn exercise(target: &str, memory: &str, laa: bool) {
     assert_eq!(exe.extension().unwrap(), "dll");
     assert_ne!(fs::metadata(exe).unwrap().permissions().mode() & 0o111, 0);
     let bytes = fs::read(exe).unwrap();
-    assert_eq!(b"\x7fELF", &bytes[..4]);
-    assert_eq!(bytes[4], if target == "i386" { 1 } else { 2 });
+    if cfg!(target_os = "macos") {
+        assert_eq!(&bytes[..4], &0xfeed_facfu32.to_le_bytes());
+    } else {
+        assert_eq!(b"\x7fELF", &bytes[..4]);
+        assert_eq!(bytes[4], if target == "i386" { 1 } else { 2 });
+    }
     if wow {
         // A second link must not retain a provider omitted from --dll.
         let bare = checked(&mut cli("run"));
@@ -107,8 +111,9 @@ fn native_x64() {
     exercise("x86_64", "native", false);
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
-#[ignore = "requires i686 Linux Rust std, multilib and i386 Wine"]
+#[ignore = "requires Linux i686 Rust std, multilib and i386 Wine"]
 fn native_i386() {
     exercise("i386", "native", false);
 }

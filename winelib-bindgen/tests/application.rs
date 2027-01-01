@@ -2,7 +2,7 @@
 //! only the Wine entry/dispatch boundary; these are Linux tests, not Wine runs.
 mod support;
 use std::{env, fs, path::Path, process::Command};
-use winelib_bindgen::{builder, wow64_app, Target};
+use winelib_bindgen::{builder, wow64_app};
 
 const CONTRACT: &str = r#"
     pub type HANDLE = *mut core::ffi::c_void;
@@ -65,7 +65,7 @@ fn generate(dir: &Path, target: &str) {
         ])
         .env("WINELIB_GENERATOR_CHILD", "1")
         .env("OUT_DIR", dir)
-        .env("TARGET", Target::X86_64.triple())
+        .env("TARGET", support::runtime_triple())
         .env("WINELIB_TARGET", target)
         .env_remove("WINELIB_MEMORY")
         .status()
@@ -132,6 +132,7 @@ fn fixture(dir: &Path, target: &str) -> Command {
 }
 
 #[test]
+#[cfg(not(target_os = "macos"))]
 fn native_loader_is_shared_and_preserves_last_error() {
     let dir = output("native");
     let mut rustc = fixture(&dir, "x86_64");
@@ -237,7 +238,7 @@ fn paired_c_layout_checks_reject_wrong_offsets() {
     "#,
     )
     .unwrap();
-    let mut cc = Command::new("i686-w64-mingw32-gcc");
+    let mut cc = Command::new(support::mingw32_gcc());
     cc.current_dir(&dir).args([
         "-std=c11",
         "-fsyntax-only",

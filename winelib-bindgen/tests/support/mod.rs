@@ -1,11 +1,51 @@
 //! Compile offline x64 consumers of the actual Winelib runtime. Ask Cargo
 //! for artifact paths: host proc macros and target libraries need not share
 //! a directory, and Cargo 1.101 no longer puts everything in debug/deps.
-use std::{collections::BTreeSet, env, path::Path, process::Command};
+use std::{
+    collections::BTreeSet,
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+};
 use winelib_bindgen::Target;
 
+/// Rust triple used to build and compile the runtime fixtures on this host.
+pub fn runtime_triple() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "x86_64-apple-darwin"
+    } else {
+        Target::X86_64.triple()
+    }
+}
+
+/// Locate the 32-bit MinGW cross compiler, preferring `PATH` and falling back
+/// to `MSYS2_CROSS_PREFIX`, `/opt/msys2-cross` and Homebrew prefixes.
+pub fn mingw32_gcc() -> PathBuf {
+    if let Some(path) = env::var_os("PATH") {
+        for dir in env::split_paths(&path) {
+            let candidate = dir.join("i686-w64-mingw32-gcc");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    let prefixes = [
+        env::var_os("MSYS2_CROSS_PREFIX").map(PathBuf::from),
+        Some(PathBuf::from("/opt/msys2-cross")),
+        Some(PathBuf::from("/opt/homebrew")),
+        Some(PathBuf::from("/usr/local")),
+    ];
+    for prefix in prefixes.into_iter().flatten() {
+        let candidate = prefix.join("bin/i686-w64-mingw32-gcc");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("i686-w64-mingw32-gcc")
+}
+
 pub fn runtime_rustc(dir: &Path, source: &str, backend: &str) -> Command {
-    let triple = Target::X86_64.triple();
+    let triple = runtime_triple();
     let build = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("runtime-{backend}"));
     let mut cargo = Command::new(env!("CARGO"));
     cargo
@@ -52,7 +92,7 @@ pub fn runtime_rustc(dir: &Path, source: &str, backend: &str) -> Command {
                 Some("rlib") if message["target"]["name"] == "winelib" => {
                     assert!(runtime.replace(path.to_owned()).is_none());
                 }
-                Some("rlib" | "so") => {
+                Some("rlib" | "so" | "dylib") => {
                     dependencies.insert(path.parent().unwrap().to_owned());
                 }
                 _ => (),

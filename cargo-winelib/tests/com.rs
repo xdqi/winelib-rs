@@ -7,8 +7,9 @@ fn native_x64() {
     run("x86_64", "native", &[]);
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
-#[ignore = "requires i686 Linux Rust std, multilib and i386 Wine"]
+#[ignore = "requires Linux i686 Rust std, multilib and i386 Wine"]
 fn native_i386() {
     run("i386", "native", &[]);
 }

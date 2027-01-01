@@ -1,6 +1,5 @@
 //! End-to-end callback discovery and startup pairing. The CLI builds real
 //! cdylibs and PE32 bridges; each invocation uses a separate disposable prefix.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::{
     env, fs,
@@ -12,6 +11,7 @@ const CLI: &str = env!("CARGO_BIN_EXE_cargo-winelib");
 const EXE: &str = "i386-windows/paired.exe";
 const DLL: &str = "i386-windows/winelib_bridge.dll";
 const ELF: &str = "x86_64-unix/winelib_bridge.so";
+const SINGLE: &str = "paired.dll";
 const MARKER: &str = "paired main entered";
 
 struct Fixture(PathBuf);
@@ -100,7 +100,8 @@ static DATA: AtomicUsize = AtomicUsize::new(17);
 static BSS: AtomicUsize = AtomicUsize::new(0);
 static RELOCATED: &AtomicUsize = &DATA;
 #[used]
-#[link_section = ".init_array"]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+#[cfg_attr(not(target_os = "macos"), unsafe(link_section = ".init_array"))]
 static EARLY: extern "C" fn() = {
     extern "C" fn before() {
         assert!(!winelib::thread::active());
@@ -142,10 +143,10 @@ fn main() {
     }
 
     fn build(&self, memory: &str) -> PathBuf {
-        let result = Command::new(CLI)
-            .current_dir(&self.0)
+        let single = cfg!(target_os = "macos") && matches!(memory, "low31" | "low32");
+        let mut cmd = Command::new(CLI);
+        cmd.current_dir(&self.0)
             .env("CARGO_TARGET_DIR", self.0.join("out"))
-            .env("RUSTFLAGS", "-C link-arg=-Wl,--icf=all")
             .args([
                 "build",
                 "--target",
@@ -153,22 +154,31 @@ fn main() {
                 "--memory",
                 memory,
                 "--release",
-            ])
-            .output()
-            .unwrap();
+            ]);
+        if single {
+            cmd.arg("--single-elf");
+        }
+        #[cfg(not(target_os = "macos"))]
+        cmd.env("RUSTFLAGS", "-C link-arg=-Wl,--icf=all");
+        let result = cmd.output().unwrap();
         assert!(
             result.status.success(),
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        self.0.join("out/winelib/wow64/release/paired/app")
+        let root = self.0.join("out/winelib/wow64/release/paired");
+        if single {
+            root.join("single/app")
+        } else {
+            root.join("app")
+        }
     }
 
     fn copy(&self, app: &Path, name: &str) -> PathBuf {
         let dir = self.0.join(name);
         fs::create_dir_all(dir.join("x86_64-unix")).unwrap();
         fs::create_dir(dir.join("i386-windows")).unwrap();
-        for path in [EXE, DLL, ELF, "launch"] {
+        for path in [EXE, DLL, ELF, "launch", SINGLE] {
             if app.join(path).is_file() {
                 fs::copy(app.join(path), dir.join(path)).unwrap();
             }
@@ -179,8 +189,12 @@ fn main() {
 
 fn isolated(app: &Path, exe: &str, reject: Option<&str>) {
     let wine = runtime_wine();
+    #[cfg(target_os = "macos")]
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/isolated-run-macos.sh");
+    #[cfg(not(target_os = "macos"))]
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/isolated-run.sh");
     let output = Command::new("bash")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/isolated-run.sh"))
+        .arg(script)
         .arg(app)
         .args([exe, "wow64"])
         .arg(wine)
@@ -211,13 +225,26 @@ fn runtime_wine() -> PathBuf {
     if let Some(root) = env::var_os("WINELIB_WINE_ROOT") {
         return PathBuf::from(root);
     }
-    let loader = env::split_paths(&env::var_os("PATH").unwrap())
+    let mut loaders: Vec<PathBuf> = env::split_paths(&env::var_os("PATH").unwrap())
         .flat_map(|dir| [dir.join("wine64"), dir.join("wine")])
-        .chain([
-            Path::new("/opt/wine-devel/bin/wine").to_path_buf(),
-            Path::new("/opt/wine-staging/bin/wine").to_path_buf(),
-            Path::new("/opt/wine-stable/bin/wine").to_path_buf(),
-        ])
+        .collect();
+    #[cfg(target_os = "macos")]
+    loaders.extend(
+        [
+            "/Applications/Wine Devel.app/Contents/Resources/wine/bin/wine",
+            "/Applications/Wine Staging.app/Contents/Resources/wine/bin/wine",
+            "/Applications/Wine Stable.app/Contents/Resources/wine/bin/wine",
+            "/Applications/Wine Crossover.app/Contents/Resources/wine/bin/wine",
+        ]
+        .map(PathBuf::from),
+    );
+    loaders.extend([
+        Path::new("/opt/wine-devel/bin/wine").to_path_buf(),
+        Path::new("/opt/wine-staging/bin/wine").to_path_buf(),
+        Path::new("/opt/wine-stable/bin/wine").to_path_buf(),
+    ]);
+    let loader = loaders
+        .into_iter()
         .find(|p| p.is_file())
         .unwrap_or_else(|| Path::new("/usr/lib/wine/wine64").to_path_buf())
         .canonicalize()
@@ -320,18 +347,31 @@ fn staged_manifests_and_constrained_launches() {
     let stale = fixture.copy(&rebuilt, "stale");
     fs::write(stale.join(DLL), original).unwrap();
     cases.push((stale, EXE, reject));
-    let low = fixture.build("low31");
-    early_loader(&low, &fixture.0);
-    let swapped = fixture.copy(&low, "swapped");
-    fs::copy(cases[0].0.join(DLL), swapped.join(DLL)).unwrap();
-    cases.push((
-        swapped,
-        "launch",
-        Some("missing or substituted application artifacts"),
-    ));
-    let low = fixture.copy(&low, "constrained");
-    cases.push((low.clone(), EXE, reject)); // bypassed launcher
-    cases.push((low, "launch", None));
+    // macOS requires --single-elf for constrained low31/low32 bundles. They
+    // have no separate launcher, PE bridge or staged ELF to mutate, so launch
+    // both constrained executables instead.
+    #[cfg(target_os = "macos")]
+    for memory in ["low31", "low32"] {
+        let app = fixture.build(memory);
+        let dir = fixture.copy(&app, memory);
+        cases.push((dir, SINGLE, None));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let low = fixture.build("low31");
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        early_loader(&low, &fixture.0);
+        let swapped = fixture.copy(&low, "swapped");
+        fs::copy(cases[0].0.join(DLL), swapped.join(DLL)).unwrap();
+        cases.push((
+            swapped,
+            "launch",
+            Some("missing or substituted application artifacts"),
+        ));
+        let low = fixture.copy(&low, "constrained");
+        cases.push((low.clone(), EXE, reject)); // bypassed launcher
+        cases.push((low, "launch", None));
+    }
     // Removing the callback-bearing dependency and all local registrations
     // must leave an anchor-only manifest, not an absent or stale section.
     fs::write(
@@ -360,6 +400,7 @@ fn staged_manifests_and_constrained_launches() {
 // Exercise the real sealed launcher and staged ELF under a Linux-only ntdll
 // stand-in. This deliberately does not start Wine. The image can be inspected
 // between dlopen and entry without injecting fault hooks into production code.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn early_loader(app: &Path, dir: &Path) {
     fs::create_dir(dir.join("x86_64-unix")).unwrap();
     fs::write(

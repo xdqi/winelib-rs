@@ -11,7 +11,7 @@ fn generate(dir: &Path, case: &str) -> Output {
     Command::new(env::current_exe().unwrap())
         .args(["--exact", "named_com_slots", "--nocapture"])
         .env("COM_BINDGEN_TEST_CASE", case)
-        .env("TARGET", "x86_64-unknown-linux-gnu")
+        .env("TARGET", support::runtime_triple())
         .env("WINELIB_TARGET", "wow64")
         .env("WINELIB_MEMORY", "mixed")
         .env("OUT_DIR", dir)
@@ -144,7 +144,7 @@ fn sdk_rejects_wrong_com_offsets() {
         "#include <windows.h>\n#include \"winelib/bridge.h\"\n",
     )
     .unwrap();
-    let mut cc = Command::new("i686-w64-mingw32-gcc");
+    let mut cc = Command::new(support::mingw32_gcc());
     cc.current_dir(&dir).args([
         "-std=c11",
         "-fsyntax-only",
@@ -250,7 +250,7 @@ fn shared_owners() {
                 if target == "i386" {
                     "i686-unknown-linux-gnu"
                 } else {
-                    "x86_64-unknown-linux-gnu"
+                    support::runtime_triple()
                 },
             )
             .env("WINELIB_TARGET", target)
@@ -274,6 +274,14 @@ fn shared_owners() {
             assert!(pe.contains("offsetof(IObjectCollectionVtbl, GetCount) == 12"));
             assert!(pe.contains("->lpVtbl->GetCount("));
             read("winelib/slot0.rs")
+        } else if target == "x86_64" && cfg!(target_os = "macos") {
+            // macOS x86_64 generates the paired PE64 COM bridge.
+            let code = read("bindings.rs");
+            assert!(code.contains("pub unsafe fn IObjectArray_GetCount"));
+            assert!(code.contains("::winelib::wow64::exchange("));
+            assert!(!code.contains("Ptr32") && !code.contains("winelib_com"));
+            assert!(!read("bindings.imports.txt").contains("winelib_com"));
+            code
         } else {
             let code = read("bindings.rs");
             assert!(code.contains(&format!("unsafe extern \"{abi}\" fn")));
@@ -314,24 +322,26 @@ fn shared_owners() {
         assert!(!result.status.success() && String::from_utf8_lossy(&result.stderr).contains(msg));
         assert_eq!(good, read("bindings.rs"));
     }
-    fs::write(dir.join("check.rs"), include_str!("com/native.rs")).unwrap();
-    let mut rustc = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
-    rustc
-        .current_dir(&dir)
-        .args(["--edition=2021", "-Dwarnings", "check.rs"]);
-    assert!(rustc.status().unwrap().success());
-    assert!(Command::new(dir.join("check")).status().unwrap().success());
-    let bad = rustc
-        .args(["--cfg", "reject_threads", "--emit=metadata"])
-        .output()
-        .unwrap();
-    let diag = String::from_utf8_lossy(&bad.stderr);
-    assert!(
-        !bad.status.success()
-            && diag.contains("cannot be sent")
-            && diag.contains("cannot be shared"),
-        "{diag}"
-    );
+    if cfg!(not(target_os = "macos")) {
+        fs::write(dir.join("check.rs"), include_str!("com/native.rs")).unwrap();
+        let mut rustc = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+        rustc
+            .current_dir(&dir)
+            .args(["--edition=2021", "-Dwarnings", "check.rs"]);
+        assert!(rustc.status().unwrap().success());
+        assert!(Command::new(dir.join("check")).status().unwrap().success());
+        let bad = rustc
+            .args(["--cfg", "reject_threads", "--emit=metadata"])
+            .output()
+            .unwrap();
+        let diag = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            !bad.status.success()
+                && diag.contains("cannot be sent")
+                && diag.contains("cannot be shared"),
+            "{diag}"
+        );
+    }
     for case in ["not-sink", "repeat"] {
         let result = generate("x86_64", case);
         assert!(
@@ -358,7 +368,9 @@ fn shared_owners() {
         );
         assert!(!code.contains("pub trait IObjectCollection_Impl"));
     }
-    reverse_fixture(&dir);
+    if cfg!(not(target_os = "macos")) {
+        reverse_fixture(&dir);
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -486,7 +498,7 @@ fn typed_methods() {
                 if target == "i386" {
                     "i686-unknown-linux-gnu"
                 } else {
-                    "x86_64-unknown-linux-gnu"
+                    support::runtime_triple()
                 },
             )
             .env("WINELIB_TARGET", target)
@@ -548,6 +560,8 @@ fn typed_methods() {
         );
         assert_eq!(fs::read(&path).unwrap(), good);
     }
-    runtime_fixture(&dir, include_str!("com/typed.rs"));
+    if cfg!(not(target_os = "macos")) {
+        runtime_fixture(&dir, include_str!("com/typed.rs"));
+    }
     fs::remove_dir_all(dir).unwrap();
 }

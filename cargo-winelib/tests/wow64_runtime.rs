@@ -10,13 +10,26 @@ fn runtime_wine() -> PathBuf {
     if let Some(root) = env::var_os("WINELIB_WINE_ROOT") {
         return PathBuf::from(root);
     }
-    let loader = env::split_paths(&env::var_os("PATH").unwrap())
+    let mut loaders: Vec<PathBuf> = env::split_paths(&env::var_os("PATH").unwrap())
         .flat_map(|dir| [dir.join("wine64"), dir.join("wine")])
-        .chain([
-            Path::new("/opt/wine-devel/bin/wine").to_path_buf(),
-            Path::new("/opt/wine-staging/bin/wine").to_path_buf(),
-            Path::new("/opt/wine-stable/bin/wine").to_path_buf(),
-        ])
+        .collect();
+    #[cfg(target_os = "macos")]
+    loaders.extend(
+        [
+            "/Applications/Wine Devel.app/Contents/Resources/wine/bin/wine",
+            "/Applications/Wine Staging.app/Contents/Resources/wine/bin/wine",
+            "/Applications/Wine Stable.app/Contents/Resources/wine/bin/wine",
+            "/Applications/Wine Crossover.app/Contents/Resources/wine/bin/wine",
+        ]
+        .map(PathBuf::from),
+    );
+    loaders.extend([
+        Path::new("/opt/wine-devel/bin/wine").to_path_buf(),
+        Path::new("/opt/wine-staging/bin/wine").to_path_buf(),
+        Path::new("/opt/wine-stable/bin/wine").to_path_buf(),
+    ]);
+    let loader = loaders
+        .into_iter()
         .find(|p| p.is_file())
         .unwrap_or_else(|| Path::new("/usr/lib/wine/wine64").to_path_buf())
         .canonicalize()
@@ -35,6 +48,25 @@ fn runtime_wine() -> PathBuf {
         dir = current.parent();
     }
     loader
+}
+
+// Match the CLI's cross-compiler fallback when PATH omits the MinGW tools.
+fn mingw32_gcc() -> PathBuf {
+    let mut dirs: Vec<PathBuf> =
+        env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
+    if let Some(prefix) = env::var_os("MSYS2_CROSS_PREFIX").filter(|p| !p.is_empty()) {
+        dirs.push(PathBuf::from(prefix).join("bin"));
+    }
+    dirs.extend([
+        PathBuf::from("/opt/msys2-cross/bin"),
+        PathBuf::from("/opt/llvm-mingw/bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ]);
+    dirs.into_iter()
+        .map(|dir| dir.join("i686-w64-mingw32-gcc"))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("i686-w64-mingw32-gcc"))
 }
 
 #[test]
@@ -230,7 +262,7 @@ fn main() -> i32 {
         String::from_utf8_lossy(&result.stderr)
     );
     let app = dir.join("target/winelib/wow64/release/exit_check/app");
-    assert!(Command::new("i686-w64-mingw32-gcc")
+    assert!(Command::new(mingw32_gcc())
         .args(["-O2", "-Wall", "-Werror", "-Wl,--large-address-aware"])
         .arg(root.join("cargo-winelib/tests/wow64/late.c"))
         .arg("-o")
@@ -359,7 +391,7 @@ fn reject_missing_or_stale_generated_protocol() {
         "#define WINELIB_BRIDGE_VERSION 3u",
     ] {
         fs::write(dir.join("bridge.h"), format!("NTSYSAPI LONG NTAPI NtCallbackReturn(void*,ULONG,LONG);\n{reply}\n#define WINELIB_LAA 1\n{version}\n#define WINELIB_TAG 1u\n#define WINELIB_COUNT 1u\n#define WINELIB_DISPATCHERS 1u\n")).unwrap();
-        let out = Command::new("i686-w64-mingw32-gcc")
+        let out = Command::new(mingw32_gcc())
             .args(["-std=c11", "-fsyntax-only", "-I"])
             .arg(&dir)
             .arg(&bridge)

@@ -1116,6 +1116,79 @@ mod tests {
     }
 
     #[test]
+    fn macos_dual_app_generates_pe64_and_pe32_bridges() {
+        if env::var_os("WINELIB_MACOS_DUAL_APP_CHILD").is_some() {
+            let mut b64 = builder();
+            b64.filters(["GetCurrentThreadId", "GetCurrentProcessId"]);
+            let mut b32 = builder();
+            b32.filter("GetCurrentThreadId");
+            app()
+                .win64_bindings("win", &b64)
+                .win32_bindings("win", &b32)
+                .write();
+            return;
+        }
+        let dir = env::temp_dir().join(format!("winelib-macos-dual-app-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let output = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--nocapture",
+                "--exact",
+                "builder::app::tests::macos_dual_app_generates_pe64_and_pe32_bridges",
+            ])
+            .env("WINELIB_MACOS_DUAL_APP_CHILD", "1")
+            .env("OUT_DIR", &dir)
+            .env("TARGET", "x86_64-apple-darwin")
+            .env("WINELIB_TARGET", "dual")
+            .env_remove("WINELIB_MEMORY")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("cargo::rustc-cfg=winelib_app"), "{stdout}");
+        assert!(
+            !stdout.contains("cargo::rustc-cfg=winelib_pe64"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("cargo::rustc-cfg=winelib_target=\"dual\""),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("cargo::rustc-cfg=winelib_memory=\"mixed\""),
+            "{stdout}"
+        );
+
+        let winelib_rs = fs::read_to_string(dir.join("winelib.rs")).unwrap();
+        assert!(winelib_rs.contains(r#"matches_selection("dual", "mixed")"#));
+        assert!(winelib_rs.contains("pub mod win64"));
+        assert!(winelib_rs.contains("pub mod win32"));
+        assert!(!winelib_rs.contains("pub mod aarch64"));
+        assert!(winelib_rs.contains("pub use ::winelib::pe64_callback as callback;"));
+        assert!(winelib_rs.contains("pub use ::winelib::native as mem;"));
+        assert!(winelib_rs.contains("pub use ::winelib::wow64_callback as callback;"));
+        assert!(winelib_rs.contains("pub use ::winelib::wow64 as mem;"));
+        assert!(winelib_rs.contains("const __WINELIB_WIN64_TAG: u32 ="));
+        assert!(winelib_rs.contains("const __WINELIB_WIN64_COUNT: u32 = 1;"));
+        assert!(winelib_rs.contains("const __WINELIB_TAG: u32 ="));
+        assert!(winelib_rs.contains("const __WINELIB_COUNT: u32 = 1;"));
+
+        let pe64_h = fs::read_to_string(dir.join("winelib/win64/bridge.h")).unwrap();
+        assert!(pe64_h.contains("#define WINELIB_BRIDGE_VERSION 4u"));
+        let pe32_h = fs::read_to_string(dir.join("winelib/bridge.h")).unwrap();
+        assert!(pe32_h.contains("#define WINELIB_BRIDGE_VERSION 3u"));
+        assert!(dir.join("winelib/win64/slot0.pe64.h").exists());
+        assert!(dir.join("winelib/win64/slot0.rs").exists());
+        assert!(dir.join("winelib/slot0.pe32.h").exists());
+        assert!(dir.join("winelib/slot0.rs").exists());
+        assert!(!dir.join("winelib_pe64.rs").exists());
+        assert!(!dir.join("winelib/aarch64").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn pe64_builder_aggregates_slots_and_is_idempotent() {
         if let Ok(dir_str) = env::var("WINELIB_PE64_BUILDER_CHILD") {
             let dir = Path::new(&dir_str);

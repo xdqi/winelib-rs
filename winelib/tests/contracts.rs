@@ -63,11 +63,15 @@ fn target_graph_switches_without_proc_macro_host_cfg() {
         fn main(){
             let (t,_)=winelib_bindgen::configure();
             if t=="wow64" { winelib_bindgen::wow64_app().bindings("api",winelib_bindgen::builder().filter("GetCurrentThreadId")).write(); }
+            else if std::env::var("TARGET").as_deref()==Ok("x86_64-apple-darwin") {
+                winelib_bindgen::builder().filter("GetCurrentThreadId").write();
+            }
         }
     "#).unwrap();
     let source = r#"
         #[cfg(winelib_target="wow64")] const HOOK:winelib::wow64::Token<fn(u32)->i32>=facade::hook;
-        #[cfg(winelib_target="x86_64")] const HOOK:extern "win64" fn(u32)->i32=facade::hook;
+        #[cfg(all(winelib_target="x86_64", target_os="macos"))] const HOOK:winelib::wow64::Token<fn(u32)->i32>=facade::hook;
+        #[cfg(all(winelib_target="x86_64", not(target_os="macos")))] const HOOK:extern "win64" fn(u32)->i32=facade::hook;
         const _:()=assert!(direct::WIDTH==if cfg!(winelib_target="wow64"){32}else{64});
         const _:()=assert!(direct::LOW==cfg!(any(winelib_memory="low31",winelib_memory="low32")));
         #[winelib::main] fn main(){
@@ -94,6 +98,9 @@ fn target_graph_switches_without_proc_macro_host_cfg() {
             .env("CARGO_TARGET_DIR", project.join("target"))
             .env("WINELIB_TARGET", target)
             .env("WINELIB_MEMORY", memory);
+        if cfg!(target_os = "macos") {
+            cmd.args(["--target", "x86_64-apple-darwin"]);
+        }
         if conflict {
             cmd.args(["--features", "conflict"]);
         }
@@ -188,7 +195,7 @@ fn target_graph_switches_without_proc_macro_host_cfg() {
 fn dual_target_for_abi_macros_and_pure_linux_unit_tests() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let project = env::temp_dir().join(format!("winelib-dual-contracts-{}", std::process::id()));
-    fs::create_dir_all(project.join("src/engine")).unwrap();
+    fs::create_dir_all(project.join("src")).unwrap();
     fs::write(
         project.join("Cargo.toml"),
         format!(
@@ -246,88 +253,76 @@ fn main() {
     )
     .unwrap();
     fs::write(
-        project.join("src/engine/sub.rs"),
-        r#"
-use super::api;
-
-pub const SUB_WIDTH: usize = api::POINTER_WIDTH;
-
-pub fn tag() -> &'static str {
-    api::select_abi! {
-        win32 => "pe32",
-        win64 => "pe64",
-    }
-}
-
-api::on_win64! {
-    pub fn win64_only() -> u32 {
-        let _ = api::side::GetCurrentProcessId;
-        let _ = api::custom::GetCurrentProcessId;
-        64
-    }
-}
-
-api::on_win32! {
-    pub fn win32_only() -> u32 {
-        let _ = api::side::GetTickCount;
-        let _ = api::custom::GetTickCount;
-        32
-    }
-}
-"#,
-    )
-    .unwrap();
-    fs::write(
-        project.join("src/engine/mod.rs"),
-        r#"
-use super::api;
-mod sub;
-
-api::on_win32! {
-    type Slot = winelib::Ptr32<core::ffi::c_void>;
-}
-api::on_win64! {
-    type Slot = *mut core::ffi::c_void;
-}
-
-#[api::callback]
-pub fn on_event(x: u32) -> i32 {
-    x as i32
-}
-
-#[winelib::implement(api::sys::com::IObjectArray)]
-pub struct Items(u32);
-
-impl api::sys::com::IObjectArray_Impl for Items {
-    fn GetCount(&self) -> api::sys::com::Result<u32> {
-        Ok(self.0)
-    }
-    unsafe fn GetAt(&self, _: u32, _: *const api::sys::GUID, _: *mut Slot) -> i32 {
-        -2147467262_i32
-    }
-}
-
-pub fn summary() -> (&'static str, usize, bool, bool) {
-    let _ = on_event;
-    let _ = api::sys::com::Builder::<Items>::new;
-    let _ = winelib::thread::spawn::<fn(), ()>;
-    api::on_win64! {
-        assert_eq!(sub::win64_only(), 64);
-    }
-    api::on_win32! {
-        assert_eq!(sub::win32_only(), 32);
-    }
-    (sub::tag(), sub::SUB_WIDTH, api::IS_WIN64, api::IS_WIN32)
-}
-"#,
-    )
-    .unwrap();
-    fs::write(
         project.join("src/lib.rs"),
         r#"
 #[winelib::for_abi(win32, win64)]
-#[path = "engine/mod.rs"]
-pub mod engine;
+pub mod engine {
+    mod sub {
+        use super::api;
+
+        pub const SUB_WIDTH: usize = api::POINTER_WIDTH;
+
+        pub fn tag() -> &'static str {
+            api::select_abi! {
+                win32 => "pe32",
+                win64 => "pe64",
+            }
+        }
+
+        api::on_win64! {
+            pub fn win64_only() -> u32 {
+                let _ = api::side::GetCurrentProcessId;
+                let _ = api::custom::GetCurrentProcessId;
+                64
+            }
+        }
+
+        api::on_win32! {
+            pub fn win32_only() -> u32 {
+                let _ = api::side::GetTickCount;
+                let _ = api::custom::GetTickCount;
+                32
+            }
+        }
+    }
+
+    api::on_win32! {
+        type Slot = winelib::Ptr32<core::ffi::c_void>;
+    }
+    api::on_win64! {
+        type Slot = *mut core::ffi::c_void;
+    }
+
+    #[api::callback]
+    pub fn on_event(x: u32) -> i32 {
+        x as i32
+    }
+
+    #[winelib::implement(api::sys::com::IObjectArray)]
+    pub struct Items(u32);
+
+    impl api::sys::com::IObjectArray_Impl for Items {
+        fn GetCount(&self) -> api::sys::com::Result<u32> {
+            Ok(self.0)
+        }
+        unsafe fn GetAt(&self, _: u32, _: *const api::sys::GUID, _: *mut Slot) -> i32 {
+            -2147467262_i32
+        }
+    }
+
+    pub fn summary() -> (&'static str, usize, bool, bool) {
+        let _ = on_event;
+        let _ = api::sys::com::Builder::<Items>::new;
+        let _ = winelib::thread::spawn::<fn(), ()>;
+        api::on_win64! {
+            assert_eq!(sub::win64_only(), 64);
+        }
+        api::on_win32! {
+            assert_eq!(sub::win32_only(), 32);
+        }
+        (sub::tag(), sub::SUB_WIDTH, api::IS_WIN64, api::IS_WIN32)
+    }
+}
 
 #[winelib::for_abi(win32, win64)]
 pub fn inline_width() -> usize {
@@ -344,7 +339,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_abis_compile_and_run_pure_linux_unit_tests() {
+    fn both_abis_compile_and_run_pure_host_unit_tests() {
         assert!(cfg!(winelib_target = "dual"));
         assert!(cfg!(winelib_pointer_width = "dual"));
         assert_eq!(inline_width::win32(), 32);
@@ -359,18 +354,19 @@ mod tests {
 
     // 1. Verify dual staticlib compiles cleanly with zero warnings across all 3 memory policies.
     for memory in ["mixed", "low31", "low32"] {
-        let out = Command::new(env!("CARGO"))
-            .current_dir(&project)
-            .args([
-                "rustc",
-                "--offline",
-                "--lib",
-                "--crate-type",
-                "staticlib",
-                "--",
-                "-D",
-                "warnings",
-            ])
+        let mut cmd = Command::new(env!("CARGO"));
+        cmd.current_dir(&project).args([
+            "rustc",
+            "--offline",
+            "--lib",
+            "--crate-type",
+            "staticlib",
+        ]);
+        if cfg!(target_os = "macos") {
+            cmd.args(["--target", "x86_64-apple-darwin"]);
+        }
+        let out = cmd
+            .args(["--", "-D", "warnings"])
             .env("CARGO_TARGET_DIR", project.join("target"))
             .env("WINELIB_TARGET", "dual")
             .env("WINELIB_MEMORY", memory)
@@ -383,10 +379,14 @@ mod tests {
         );
     }
 
-    // 2. Verify pure Linux `cargo test --lib` links and passes with no Wine or duplicate `main`.
-    let test = Command::new(env!("CARGO"))
-        .current_dir(&project)
-        .args(["test", "--offline", "--lib"])
+    // 2. Verify pure host `cargo test --lib` links and passes with no Wine or duplicate `main`.
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.current_dir(&project)
+        .args(["test", "--offline", "--lib"]);
+    if cfg!(target_os = "macos") {
+        cmd.args(["--target", "x86_64-apple-darwin"]);
+    }
+    let test = cmd
         .env("CARGO_TARGET_DIR", project.join("target"))
         .env("WINELIB_TARGET", "dual")
         .env("WINELIB_MEMORY", "mixed")
@@ -394,7 +394,7 @@ mod tests {
         .unwrap();
     assert!(
         test.status.success(),
-        "pure Linux dual cargo test --lib failed:\n{}\n{}",
+        "pure host dual cargo test --lib failed:\n{}\n{}",
         String::from_utf8_lossy(&test.stdout),
         String::from_utf8_lossy(&test.stderr)
     );
@@ -406,9 +406,13 @@ mod tests {
         format!("{lib_src}\n#[global_allocator] static OTHER: std::alloc::System = std::alloc::System;\n"),
     )
     .unwrap();
-    let conflict = Command::new(env!("CARGO"))
-        .current_dir(&project)
-        .args(["rustc", "--offline", "--lib", "--crate-type", "staticlib"])
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.current_dir(&project)
+        .args(["rustc", "--offline", "--lib", "--crate-type", "staticlib"]);
+    if cfg!(target_os = "macos") {
+        cmd.args(["--target", "x86_64-apple-darwin"]);
+    }
+    let conflict = cmd
         .env("CARGO_TARGET_DIR", project.join("target"))
         .env("WINELIB_TARGET", "dual")
         .env("WINELIB_MEMORY", "low31")

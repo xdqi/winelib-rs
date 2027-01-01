@@ -7,8 +7,9 @@ fn unix_and_winsock_share_a_process() {
     check("x86_64", 64);
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
-#[ignore = "requires i686 Rust std, multilib and a 32-bit runtime Wine loader"]
+#[ignore = "requires Linux i686 Rust std, multilib and a 32-bit runtime Wine loader"]
 fn i386_unix_and_winsock_share_a_process() {
     check("i386", 32);
 }

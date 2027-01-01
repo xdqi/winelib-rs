@@ -40,7 +40,7 @@ fn compile_win32_data_on_linux_x64() {
     );
 
     // Checked independently against the i686 MinGW SDK headers. These are
-    // PE32 offsets, even though rustc itself is targeting Linux x86-64.
+    // PE32 offsets, even though rustc itself targets the host x86-64 ABI.
     fs::write(
         dir.join("check.rs"),
         r#"
@@ -91,7 +91,11 @@ fn compile_win32_data_on_linux_x64() {
             "--emit=metadata",
             "-Dwarnings",
             "--target",
-            Target::X86_64.triple(),
+            if cfg!(target_os = "macos") {
+                "x86_64-apple-darwin"
+            } else {
+                Target::X86_64.triple()
+            },
         ])
         .arg(dir.join("check.rs"))
         .arg("--out-dir")

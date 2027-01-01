@@ -12,12 +12,13 @@ fn shared_dll_abi_checks_without_wine() {
 
 fn check(path: &str) {
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
-    let status = Command::new(env!("CARGO"))
-        .current_dir(example)
-        .args(["check", "--lib", "--frozen"])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.current_dir(example)
+        .args(["check", "--lib", "--frozen"]);
+    if cfg!(target_os = "macos") {
+        cmd.args(["--target", "x86_64-apple-darwin"]);
+    }
+    assert!(cmd.status().unwrap().success());
 }
 
 #[test]

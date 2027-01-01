@@ -6,18 +6,17 @@ const SAMPLE: &str = include_str!("../../cargo-winelib/tests/dll/abi/src/contrac
 fn compile(dir: &Path, body: &str) {
     let check = dir.join("check.rs");
     fs::write(&check, body).unwrap();
-    let status = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-        .args([
-            "--edition=2021",
-            "--crate-type=lib",
-            "--emit=metadata",
-            "-Dwarnings",
-        ])
-        .arg(check)
-        .arg("--out-dir")
-        .arg(dir)
-        .status()
-        .unwrap();
+    let mut cmd = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+    cmd.args([
+        "--edition=2021",
+        "--crate-type=lib",
+        "--emit=metadata",
+        "-Dwarnings",
+    ]);
+    if cfg!(target_os = "macos") {
+        cmd.args(["--target", "x86_64-apple-darwin"]);
+    }
+    let status = cmd.arg(check).arg("--out-dir").arg(dir).status().unwrap();
     assert!(status.success());
 }
 

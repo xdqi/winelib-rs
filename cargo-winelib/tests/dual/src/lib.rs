@@ -1,8 +1,20 @@
 use std::{env, sync::Arc, thread, time::Duration};
 
+// Attribute proc macros cannot receive out-of-line `mod` items on stable
+// Rust, so wrap the file in an inline module expanded after ABI selection.
+macro_rules! engine_mod {
+    () => {
+        mod imp {
+            include!("engine/mod.rs");
+        }
+        pub use imp::*;
+    };
+}
+
 #[winelib::for_abi(win32, win64, aarch64)]
-#[path = "engine/mod.rs"]
-mod engine;
+mod engine {
+    engine_mod!();
+}
 
 #[winelib::main]
 fn main() -> winelib::Launch {

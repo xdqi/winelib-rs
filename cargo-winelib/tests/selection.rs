@@ -80,7 +80,22 @@ fn target_and_policy_matrix_is_independent_of_the_build_script_host() {
         );
     }
     assert!(resolve(Some(mac), Some("wow64"), Some("native")).is_err());
-    for target in ["i386", "aarch64", "dual"] {
+    assert_eq!(
+        resolve(Some(mac), Some("dual"), None).unwrap(),
+        ("dual", "mixed")
+    );
+    for memory in ["mixed", "low31", "low32"] {
+        assert_eq!(
+            resolve(Some(mac), Some("dual"), Some(memory)).unwrap(),
+            ("dual", memory)
+        );
+    }
+    let err = resolve(Some(mac), Some("dual"), Some("native")).unwrap_err();
+    assert!(
+        err.contains("not supported on x86_64-apple-darwin"),
+        "{err}"
+    );
+    for target in ["i386", "aarch64"] {
         assert!(resolve(Some(mac), Some(target), None).is_err());
     }
 }
@@ -264,24 +279,49 @@ fn cargo_defaults_cli_overrides_and_rejections_from_outside_the_project() {
             &[("WINELIB_TARGET", "wow64"), ("WINELIB_MEMORY", "low32")],
             "Winelib selection: wow64/low32",
         );
-        for target in ["i386", "dual"] {
-            cli(
-                &["--target", target],
-                &[],
-                "not supported on x86_64-apple-darwin",
-            );
-        }
+        cli(&["--target", "dual"], &[], "Winelib selection: dual/mixed");
+        cli(
+            &["--target", "dual", "--no-large-address-aware"],
+            &[],
+            "Winelib selection: dual/mixed",
+        );
+        cli(
+            &["--target", "dual", "--large-address-aware"],
+            &[],
+            "Winelib selection: dual/mixed",
+        );
+        cli(
+            &["--target", "dual", "--memory", "low31"],
+            &[],
+            "Winelib selection: dual/low31",
+        );
+        cli(
+            &["--target", "dual", "--memory", "low32"],
+            &[],
+            "Winelib selection: dual/low32",
+        );
+        cli(
+            &["--target", "i386"],
+            &[],
+            "not supported on x86_64-apple-darwin",
+        );
         for args in [
             &["--memory", "native"][..],
             &["--target", "x86_64", "--memory", "mixed"],
+            &["--target", "dual", "--memory", "native"],
         ] {
-            cli(args, &[], "unsupported WINELIB_MEMORY");
+            cli(args, &[], "WINELIB_MEMORY");
         }
         for flag in ["--large-address-aware", "--no-large-address-aware"] {
             cli(&["--target", "x86_64", flag], &[], "require --target wow64");
         }
         cli(
-            &["--large-address-aware", "--no-large-address-aware"],
+            &[
+                "--target",
+                "dual",
+                "--large-address-aware",
+                "--no-large-address-aware",
+            ],
             &[],
             "conflicting",
         );
@@ -291,7 +331,29 @@ fn cargo_defaults_cli_overrides_and_rejections_from_outside_the_project() {
             "conflicts with --memory low31",
         );
         cli(
+            &[
+                "--target",
+                "dual",
+                "--memory",
+                "low31",
+                "--large-address-aware",
+            ],
+            &[],
+            "conflicts with --memory low31",
+        );
+        cli(
             &["--memory", "low32", "--no-large-address-aware"],
+            &[],
+            "conflicts with --memory low32",
+        );
+        cli(
+            &[
+                "--target",
+                "dual",
+                "--memory",
+                "low32",
+                "--no-large-address-aware",
+            ],
             &[],
             "conflicts with --memory low32",
         );

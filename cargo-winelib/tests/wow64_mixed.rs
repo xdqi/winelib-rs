@@ -1,9 +1,5 @@
 //! Exercise the Wine version boundaries and named initialization without Wine.
-#![cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_pointer_width = "64"
-))]
+#![cfg(target_pointer_width = "64")]
 
 #[path = "wow64/mixed/native.rs"]
 mod native;
