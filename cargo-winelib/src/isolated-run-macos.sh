@@ -2,7 +2,7 @@
 set -euo pipefail
 app=$1; exe=$2; arch=$3; root=$4
 shift 4
-case $arch in wow64|win64) ;; *) exit 2 ;; esac
+case $arch in wow64|win64|dual) ;; *) exit 2 ;; esac
 
 canon_dir() {
     [[ -d $1 ]] && (cd -P -- "$1" 2>/dev/null && pwd -P)
@@ -95,7 +95,7 @@ done
     echo "Missing Wine x86_64-unix runtime under $root" >&2
     exit 2
 }
-if [[ $arch == wow64 ]]; then
+if [[ $arch == wow64 || $arch == dual ]]; then
     [[ -n $pe32 ]] || {
         echo "Missing Wine i386-windows runtime under $root" >&2
         exit 2
@@ -164,11 +164,11 @@ run_with_timeout() {
 sb_profile='(version 1)(allow default)(deny network-outbound (remote ip))(deny network-inbound (local ip))'
 
 wine_arch=$arch
-if [[ $arch == wow64 ]]; then
+if [[ $arch == wow64 || $arch == dual ]]; then
     wine_ver=$(env -i PATH=/usr/bin:/bin /bin/sh -c 'exec "$1" --version' _ "$loader")
     case $wine_ver in
         wine-10.*) wine_arch=win64 ;;
-        wine-11.*|wine-12.*) ;;
+        wine-11.*|wine-12.*) wine_arch=wow64 ;;
         *) echo "Unknown WoW64 callback protocol: $wine_ver" >&2; exit 6 ;;
     esac
 fi
@@ -195,7 +195,7 @@ run_with_timeout 30 "${clean_env[@]}" /usr/bin/sandbox-exec -p "$sb_profile" "$l
 run_with_timeout 10 "${clean_env[@]}" /bin/sh -c 'exec "$@"' _ "$server" -w
 
 status=0
-if [[ $exe == *.dll ]]; then
+if [[ $arch == dual || $exe == *.dll ]]; then
     run_with_timeout 30 "${clean_env[@]}" "WINEDLLPATH=$app" /usr/bin/sandbox-exec -p "$sb_profile" "$app/$exe" "$@" || status=$?
 else
     run_with_timeout 30 "${clean_env[@]}" "WINEDLLPATH=$app" /usr/bin/sandbox-exec -p "$sb_profile" "$loader" "$app/$exe" "$@" || status=$?

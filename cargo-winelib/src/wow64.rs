@@ -281,6 +281,27 @@ impl Options {
         Ok(())
     }
 
+    pub fn validate_for_dual_macos(&self) -> Result<Vec<(&'static str, PathBuf)>> {
+        let mut seen = BTreeSet::new();
+        let mut staged = Vec::with_capacity(self.dlls.len());
+        for path in &self.dlls {
+            let name = check_dll_filename(path, "PE")?;
+            let lower = name.to_ascii_lowercase();
+            if lower == "winelib_bridge.dll" || lower == "winelib_bridge_ec.dll" {
+                return Err(format!("duplicate or reserved DLL name {name}").into());
+            }
+            let subdir = detect_dll_subdir(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .filter(|subdir| matches!(*subdir, "i386-windows" | "x86_64-windows"))
+                .ok_or_else(|| format!("expected an i386 or x86_64 PE DLL: {}", path.display()))?;
+            if !seen.insert((subdir, lower)) {
+                return Err(format!("duplicate DLL name {name} in {subdir}").into());
+            }
+            staged.push((subdir, path.clone()));
+        }
+        Ok(staged)
+    }
+
     pub fn validate_for_dual_arm64(&self) -> Result<Vec<(&'static str, PathBuf)>> {
         let mut seen = BTreeSet::new();
         let mut staged = Vec::with_capacity(self.dlls.len());
@@ -568,6 +589,7 @@ enum Layout<'a> {
     Single(&'a str),
     Dual(&'a str),
     DualArm64,
+    DualMacos,
 }
 
 fn inventory(app: &Path) -> Result<String> {
@@ -580,6 +602,10 @@ pub(crate) fn dual_inventory(app: &Path, exe_so: &str) -> Result<String> {
 
 pub(crate) fn dual_arm64_inventory(app: &Path) -> Result<String> {
     contents(app, Layout::DualArm64)
+}
+
+pub(crate) fn dual_macos_inventory(app: &Path) -> Result<String> {
+    contents(app, Layout::DualMacos)
 }
 
 fn contents(app: &Path, layout: Layout<'_>) -> Result<String> {
@@ -597,7 +623,9 @@ fn contents(app: &Path, layout: Layout<'_>) -> Result<String> {
                 files.insert(format!("{dll}\n"));
                 continue;
             }
-            Layout::Wow64 | Layout::DualArm64 if dir == "launch" && kind.is_file() => {
+            Layout::Wow64 | Layout::DualArm64 | Layout::DualMacos
+                if dir == "launch" && kind.is_file() =>
+            {
                 files.insert("launch\n".into());
                 continue;
             }
@@ -607,13 +635,16 @@ fn contents(app: &Path, layout: Layout<'_>) -> Result<String> {
             }
             _ => {}
         }
-        let allowed_pe = dir == "i386-windows"
-            || (!matches!(layout, Layout::Dual(_))
-                && (dir == "x86_64-windows" || dir == "aarch64-windows"));
+        let allowed_pe = match layout {
+            Layout::Dual(_) => dir == "i386-windows",
+            Layout::DualMacos => dir == "i386-windows" || dir == "x86_64-windows",
+            _ => dir == "i386-windows" || dir == "x86_64-windows" || dir == "aarch64-windows",
+        };
         let allowed_unix = match layout {
             Layout::Single(_) => false,
             Layout::Dual(_) => dir == "x86_64-unix",
             Layout::DualArm64 => dir == "aarch64-unix",
+            Layout::DualMacos => dir == "x86_64-unix",
             Layout::Wow64 => dir == "x86_64-unix" || dir == "aarch64-unix",
         };
         if !kind.is_dir() || (!allowed_pe && !allowed_unix) {
@@ -678,6 +709,10 @@ pub fn publish_dual(stage: &Path, app: &Path, name: &str) -> Result<()> {
 
 pub fn publish_dual_arm64(stage: &Path, app: &Path) -> Result<()> {
     replace(stage, &stage.join("app"), app, dual_arm64_inventory)
+}
+
+pub fn publish_dual_macos(stage: &Path, app: &Path) -> Result<()> {
+    replace(stage, &stage.join("app"), app, dual_macos_inventory)
 }
 
 // Publish the inventory atomically with the directory, outside the payload.
@@ -1173,6 +1208,134 @@ mod tests {
         assert_eq!(
             find_mingw_gcc_priority_in(&[tool], std::slice::from_ref(&prio), Some(&path_val), &[]),
             prio.join(tool)
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn validates_macos_dual_dlls_inventory_and_publish() {
+        let dir = env::temp_dir().join(format!("winelib-macos-dual-pe-{}", std::process::id()));
+        fs::create_dir_all(dir.join("x86")).unwrap();
+        fs::create_dir_all(dir.join("x64")).unwrap();
+        fs::create_dir_all(dir.join("arm64")).unwrap();
+
+        let make_pe = |machine: [u8; 2], magic: [u8; 2], is_dll_flag: bool| {
+            let mut b = [0u8; 90];
+            b[0..2].copy_from_slice(b"MZ");
+            b[60] = 64;
+            b[64..68].copy_from_slice(b"PE\0\0");
+            b[68..70].copy_from_slice(&machine);
+            b[86] = 0x22;
+            b[87] = if is_dll_flag { 0x20 } else { 0x00 };
+            b[88..90].copy_from_slice(&magic);
+            b
+        };
+
+        let dll_x86 = dir.join("x86/foo.dll");
+        let dll_x64 = dir.join("x64/foo.dll");
+        let dll_a64 = dir.join("arm64/foo.dll");
+        fs::write(&dll_x86, make_pe(*b"\x4c\x01", [0x0b, 0x01], true)).unwrap();
+        fs::write(&dll_x64, make_pe(*b"\x64\x86", [0x0b, 0x02], true)).unwrap();
+        fs::write(&dll_a64, make_pe(*b"\x64\xaa", [0x0b, 0x02], true)).unwrap();
+
+        // 2-way macOS dual accepts i386 and x86_64 DLLs, including equal names
+        // across architectures, and rejects AArch64 or duplicate names.
+        let staged = Options {
+            dlls: vec![dll_x86.clone(), dll_x64.clone()],
+        }
+        .validate_for_dual_macos()
+        .unwrap();
+        assert_eq!(
+            staged.iter().map(|(sub, _)| *sub).collect::<Vec<_>>(),
+            vec!["i386-windows", "x86_64-windows"]
+        );
+        assert!(Options {
+            dlls: vec![dll_a64.clone()],
+        }
+        .validate_for_dual_macos()
+        .unwrap_err()
+        .to_string()
+        .contains("expected an i386 or x86_64 PE DLL"));
+        assert!(Options {
+            dlls: vec![dll_x86.clone(), dll_x86.clone()],
+        }
+        .validate_for_dual_macos()
+        .is_err());
+        let reserved = dir.join("x64/winelib_bridge.dll");
+        fs::write(&reserved, make_pe(*b"\x64\x86", [0x0b, 0x02], true)).unwrap();
+        assert!(Options {
+            dlls: vec![reserved],
+        }
+        .validate_for_dual_macos()
+        .is_err());
+
+        let app = dir.join("app");
+        for sub in ["x86_64-unix", "x86_64-windows", "i386-windows"] {
+            fs::create_dir_all(app.join(sub)).unwrap();
+        }
+        fs::write(app.join("launch"), "x").unwrap();
+        fs::write(app.join("x86_64-unix/winelib_bridge.so"), "x").unwrap();
+        fs::write(app.join("x86_64-windows/demo.exe"), "x").unwrap();
+        fs::write(app.join("x86_64-windows/winelib_bridge.dll"), "x").unwrap();
+        fs::write(app.join("i386-windows/demo.exe"), "x").unwrap();
+        fs::write(app.join("i386-windows/winelib_bridge.dll"), "x").unwrap();
+        let inv = dual_macos_inventory(&app).unwrap();
+        assert_eq!(
+            inv,
+            "i386-windows/demo.exe\n\
+             i386-windows/winelib_bridge.dll\n\
+             launch\n\
+             x86_64-unix/winelib_bridge.so\n\
+             x86_64-windows/demo.exe\n\
+             x86_64-windows/winelib_bridge.dll\n"
+        );
+        // The Unix bridge must be a regular file, not the Linux bundle symlink.
+        fs::remove_file(app.join("x86_64-unix/winelib_bridge.so")).unwrap();
+        std::os::unix::fs::symlink("../demo.exe.so", app.join("x86_64-unix/winelib_bridge.so"))
+            .unwrap();
+        assert!(dual_macos_inventory(&app).is_err());
+        fs::remove_file(app.join("x86_64-unix/winelib_bridge.so")).unwrap();
+        fs::write(app.join("x86_64-unix/winelib_bridge.so"), "x").unwrap();
+        // No third architecture and no Linux .exe.so payload.
+        fs::create_dir_all(app.join("aarch64-windows")).unwrap();
+        assert!(dual_macos_inventory(&app).is_err());
+        fs::remove_dir(app.join("aarch64-windows")).unwrap();
+        fs::write(app.join("demo.exe.so"), "x").unwrap();
+        assert!(dual_macos_inventory(&app).is_err());
+        fs::remove_file(app.join("demo.exe.so")).unwrap();
+
+        let app = dir.join("published");
+        let stage = dir.join("stage");
+        fs::create_dir_all(&stage).unwrap();
+        let publish = |tag: &str| -> Result<()> {
+            let staged_app = stage.join("app");
+            fs::create_dir_all(staged_app.join("x86_64-unix"))?;
+            fs::create_dir_all(staged_app.join("x86_64-windows"))?;
+            fs::create_dir_all(staged_app.join("i386-windows"))?;
+            fs::write(staged_app.join("launch"), tag)?;
+            fs::write(staged_app.join("x86_64-unix/winelib_bridge.so"), tag)?;
+            fs::write(staged_app.join("x86_64-windows/demo.exe"), tag)?;
+            fs::write(staged_app.join("x86_64-windows/winelib_bridge.dll"), tag)?;
+            fs::write(staged_app.join("i386-windows/demo.exe"), tag)?;
+            fs::write(staged_app.join("i386-windows/winelib_bridge.dll"), tag)?;
+            fs::write(
+                staged_app.join(".winelib-files"),
+                dual_macos_inventory(&staged_app)?,
+            )?;
+            publish_dual_macos(&stage, &app)
+        };
+        publish("v1").unwrap();
+        assert_eq!(fs::read_to_string(app.join("launch")).unwrap(), "v1");
+        publish("v2").unwrap();
+        assert_eq!(fs::read_to_string(app.join("launch")).unwrap(), "v2");
+        let _ = fs::remove_dir_all(stage.join("previous"));
+        // Extra files in the published bundle must block replacement.
+        fs::write(app.join("i386-windows/custom.dll"), "keep").unwrap();
+        assert!(publish("v3").is_err());
+        assert_eq!(fs::read_to_string(app.join("launch")).unwrap(), "v2");
+        assert_eq!(
+            fs::read_to_string(app.join("i386-windows/custom.dll")).unwrap(),
+            "keep"
         );
         fs::remove_dir_all(dir).unwrap();
     }

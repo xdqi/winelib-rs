@@ -27,8 +27,9 @@
 //!   applications. `--target wow64` pairs a 64-bit host application with a PE32
 //!   bridge; macOS x86-64 `--target x86_64` and Linux ARM64 `--target x86_64` /
 //!   `--target aarch64` use paired PE64 bridges; `--target dual` compiles
-//!   multiple backends into one ELF64 application for runtime selection. Use
-//!   `--dll PATH` repeatedly to stage trusted PE dependencies explicitly.
+//!   multiple backends into one executable (ELF64 on Linux, Mach-O on macOS)
+//!   for runtime selection. Use `--dll PATH` repeatedly to stage trusted PE
+//!   dependencies explicitly.
 //! - `--memory` selects `native` (Linux native targets and macOS `x86_64`),
 //!   `mixed` (WoW64, Linux AArch64 targets, and `dual`; rejected on macOS
 //!   `x86_64`), or `low31` / `low32` (64-bit hosts; on macOS, `low31` and
@@ -58,7 +59,7 @@ use std::{
 };
 use winelib_bindgen::Target;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "cargo winelib <build|run> [--target x86_64|aarch64|i386|wow64|dual] [--host-target TRIPLE] [--memory native|mixed|low31|low32] [--single-elf] [--release] [--manifest-path PATH] [--frozen] [-- <args>...]\nPaired targets: [--dll PATH]... (WoW64/dual/macOS x86_64/Linux ARM64) [--large-address-aware|--no-large-address-aware] (WoW64/dual only)";
+const HELP: &str = "cargo winelib <build|run> [--target x86_64|aarch64|i386|wow64|dual] [--host-target TRIPLE] [--memory native|mixed|low31|low32] [--single-elf] [--release] [--manifest-path PATH] [--frozen] [-- <args>...]\nPaired targets: [--dll PATH]... (WoW64/dual/macOS x86_64/Linux ARM64) [--large-address-aware|--no-large-address-aware] (WoW64/dual only; macOS dual low31/low32 require --single-elf)";
 fn check(c: &mut Command) -> Result<()> {
     let status = c.status()?;
     if !status.success() {
@@ -159,9 +160,12 @@ fn run() -> Result<()> {
     let paired = wow64 || pe64;
     let dual = selection.is_dual();
     let arm64_dual = selection.is_arm64_dual();
+    let macos_dual = selection.is_macos_dual();
     let has_wow64 = selection.has_wow64();
     if arm64_dual {
         options.validate_for_dual_arm64()?;
+    } else if macos_dual {
+        options.validate_for_dual_macos()?;
     } else if has_wow64 {
         options.validate_for(wow64::PeArch::I386)?;
     } else if pe64 {
@@ -258,7 +262,7 @@ fn run() -> Result<()> {
     let mut runtimes = std::collections::BTreeSet::new();
     let mut artifact = None;
     let mut out_dir = None;
-    let use_cdylib = !single && (paired || arm64_dual);
+    let use_cdylib = !single && (paired || arm64_dual || macos_dual);
     let suffix = if use_cdylib {
         if cfg!(target_os = "macos") {
             ".dylib"
@@ -324,6 +328,8 @@ fn run() -> Result<()> {
                 if !single {
                     return if arm64_dual {
                         wow64::publish_dual_arm64(&staging, &app)
+                    } else if macos_dual {
+                        wow64::publish_dual_macos(&staging, &app)
                     } else {
                         wow64::publish_dual(&staging, &app, name)
                     };

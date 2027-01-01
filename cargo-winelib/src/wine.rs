@@ -266,8 +266,13 @@ fn from_libdir(libdir: &Path, root: Option<&OsStr>, target: &str) -> Result<Wine
         |explicit| Ok(explicit.to_owned()),
     )?;
     let wine = validate_with_libdir(&root, libdir.to_owned(), target, true).ok_or_else(|| {
+        let missing = if matches!(target, "wow64" | "dual") {
+            "runtime loader, wineserver or PE32 modules"
+        } else {
+            "runtime loader or wineserver"
+        };
         format!(
-            "Wine installation {} has no runtime loader, wineserver or PE32 modules for {target}",
+            "Wine installation {} has no {missing} for {target}",
             root.display()
         )
     })?;
@@ -533,6 +538,30 @@ mod tests {
         .unwrap();
         assert_eq!(by_libdir.root, l.0);
         assert_eq!(by_libdir.unix_libdir, libdir);
+    }
+
+    #[test]
+    fn libdir_error_only_mentions_pe32_when_required() {
+        let l = layout("libdir-message");
+        let libdir = l.0.join("custom/wine");
+        touch(&libdir.join("x86_64-unix/ntdll.so"));
+        tool(&l.0.join("bin/wineserver"));
+        let error = |target| {
+            select(
+                Some(libdir.as_os_str()),
+                Some(l.0.as_os_str()),
+                None,
+                OsStr::new(""),
+                target,
+            )
+            .err()
+            .unwrap()
+            .to_string()
+        };
+        let native = error("x86_64");
+        assert!(!native.contains("PE32"), "{native}");
+        let wow64 = error("wow64");
+        assert!(wow64.contains("PE32"), "{wow64}");
     }
 
     #[test]

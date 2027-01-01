@@ -161,9 +161,9 @@ fn discover_macho(macho: &[u8], kind_sec: CallbackSection) -> Result<Vec<Descrip
                     || !addr.is_multiple_of(8)
                     || !offset.is_multiple_of(8)
                     || addr < vmaddr
-                    || !addr.checked_add(size).is_some_and(|e| e <= vm_end)
+                    || addr.checked_add(size).is_none_or(|e| e > vm_end)
                     || offset < fileoff
-                    || !offset.checked_add(size).is_some_and(|e| e <= file_end)
+                    || offset.checked_add(size).is_none_or(|e| e > file_end)
                 {
                     return Err(
                         "duplicate, malformed or incorrectly mapped callback section".into(),

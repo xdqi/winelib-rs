@@ -198,6 +198,10 @@ impl Selection {
         self.is_macos() && self.target == "x86_64"
     }
 
+    pub fn is_macos_dual(self) -> bool {
+        self.is_macos() && self.target == "dual"
+    }
+
     pub fn is_linux_arm64(self) -> bool {
         self.host_target == Some("aarch64-unknown-linux-gnu")
     }
@@ -215,7 +219,7 @@ impl Selection {
     }
 
     pub fn has_pe64_unix(self) -> bool {
-        self.is_pe64() || self.is_arm64_dual()
+        self.is_pe64() || self.is_arm64_dual() || self.is_macos_dual()
     }
 
     pub fn is_cross(self) -> bool {
@@ -310,7 +314,10 @@ impl Selection {
     pub fn check_artifact(self, file: &Path) -> Result<bool> {
         self.check_symbols(
             file,
-            self.target == "wow64" || self.is_pe64() || self.is_arm64_dual(),
+            self.target == "wow64"
+                || self.is_pe64()
+                || self.is_arm64_dual()
+                || self.is_macos_dual(),
             false,
         )
     }
@@ -357,7 +364,9 @@ impl Selection {
             if !lines.contains(&"winelib_dual_select") {
                 return Err("missing dual selection entry; use #[winelib::main]".into());
             }
-            if !self.is_arm64_dual() {
+            // macOS dual has no native main: it exports the dual selector and
+            // both paired Unix tables instead of winelib_rust_main.
+            if !self.is_arm64_dual() && !self.is_macos_dual() {
                 let rust_entry = if linked { "winelib_rust_main" } else { "main" };
                 if !lines.contains(&rust_entry) {
                     return Err(format!(
@@ -459,6 +468,136 @@ mod tests {
         let dual_low31 = Selection::new_for_host(host, Some("dual"), Some("low31"), None).unwrap();
         assert!(!dual_low31.laa);
         assert_eq!(dual_low31.base(), Some(0x3100_0000));
+    }
+
+    #[test]
+    fn macos_dual_selection_policy_and_derived_values() {
+        let host = normalize_host_target(Some("x86_64-apple-darwin")).unwrap();
+        let mixed = Selection::new_for_host(host, Some("dual"), None, None).unwrap();
+        assert_eq!((mixed.target, mixed.memory), ("dual", "mixed"));
+        assert!(mixed.is_macos());
+        assert!(mixed.is_macos_dual());
+        assert!(!mixed.is_macos_pe64());
+        assert!(mixed.is_dual());
+        assert!(mixed.has_wow64());
+        assert!(mixed.has_pe64_unix());
+        assert!(mixed.laa);
+        assert_eq!(mixed.base(), None);
+        assert_eq!(mixed.marker(), "__winelib_v3_dual_mixed");
+        assert_eq!(mixed.rust_triple(), "x86_64-apple-darwin");
+        assert_eq!(mixed.unix_arch_dir(), "x86_64-unix");
+        assert_eq!(mixed.arch(), Target::X86_64);
+        assert!(!mixed.is_cross());
+
+        let no_laa =
+            Selection::new_for_host(host, Some("dual"), Some("mixed"), Some(false)).unwrap();
+        assert!(!no_laa.laa);
+        assert!(
+            Selection::new_for_host(host, Some("dual"), Some("mixed"), Some(true))
+                .unwrap()
+                .laa
+        );
+
+        let low31 = Selection::new_for_host(host, Some("dual"), Some("low31"), None).unwrap();
+        assert!(!low31.laa);
+        assert_eq!(low31.base(), Some(0x3100_0000));
+        assert_eq!(low31.marker(), "__winelib_v3_dual_low31");
+        assert!(Selection::new_for_host(host, Some("dual"), Some("low31"), Some(true)).is_err());
+
+        let low32 = Selection::new_for_host(host, Some("dual"), Some("low32"), None).unwrap();
+        assert!(low32.laa);
+        assert_eq!(low32.base(), Some(0xb100_0000));
+        assert_eq!(low32.marker(), "__winelib_v3_dual_low32");
+        assert!(Selection::new_for_host(host, Some("dual"), Some("low32"), Some(false)).is_err());
+
+        assert!(Selection::new_for_host(host, Some("dual"), Some("native"), None).is_err());
+        assert!(!Selection::new_for_host(host, Some("wow64"), None, None)
+            .unwrap()
+            .is_macos_dual());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_dual_symbol_validation_requires_both_tables_without_main() {
+        let dir = env::temp_dir().join(format!("winelib-sel-dual-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let src = dir.join("bridge.c");
+        let dylib = dir.join("libbridge.dylib");
+
+        let host = normalize_host_target(Some("x86_64-apple-darwin")).unwrap();
+        let sel = Selection::new_for_host(host, Some("dual"), Some("mixed"), None).unwrap();
+        assert!(sel.is_macos_dual());
+
+        let marker = sel.marker();
+        let valid = format!(
+            "int {marker} = 0;\n\
+             int winelib_dual_select(int *c) {{ *c = 0; return 0; }}\n\
+             void *const __wine_unix_call_funcs[3] = {{0}};\n\
+             void *const __wine_unix_call_wow64_funcs[3] = {{0}};\n"
+        );
+        fs::write(&src, &valid).unwrap();
+        let compile = || {
+            let status = Command::new("cc")
+                .args(["-arch", "x86_64", "-shared"])
+                .arg(&src)
+                .arg("-o")
+                .arg(&dylib)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        compile();
+        assert!(sel.check_artifact(&dylib).unwrap());
+
+        fs::write(
+            &src,
+            format!(
+                "int {marker} = 0;\n\
+                 int winelib_dual_select(int *c) {{ *c = 0; return 0; }}\n\
+                 void *const __wine_unix_call_funcs[3] = {{0}};\n"
+            ),
+        )
+        .unwrap();
+        compile();
+        assert!(sel
+            .check_artifact(&dylib)
+            .unwrap_err()
+            .to_string()
+            .contains("missing WoW64 Unix table"));
+
+        fs::write(
+            &src,
+            format!(
+                "int {marker} = 0;\n\
+                 int winelib_dual_select(int *c) {{ *c = 0; return 0; }}\n\
+                 void *const __wine_unix_call_wow64_funcs[3] = {{0}};\n"
+            ),
+        )
+        .unwrap();
+        compile();
+        assert!(sel
+            .check_artifact(&dylib)
+            .unwrap_err()
+            .to_string()
+            .contains("missing PE64 Unix table"));
+
+        fs::write(
+            &src,
+            format!(
+                "int {marker} = 0;\n\
+                 void *const __wine_unix_call_funcs[3] = {{0}};\n\
+                 void *const __wine_unix_call_wow64_funcs[3] = {{0}};\n"
+            ),
+        )
+        .unwrap();
+        compile();
+        assert!(sel
+            .check_artifact(&dylib)
+            .unwrap_err()
+            .to_string()
+            .contains("missing dual selection entry"));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(target_os = "macos")]
