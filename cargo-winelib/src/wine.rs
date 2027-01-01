@@ -45,21 +45,31 @@ fn is_64_bit(target: &str) -> bool {
     target != "i386"
 }
 
+fn arch_unix_for(host_aarch64: bool, target: &str) -> &'static str {
+    if !is_64_bit(target) {
+        "i386-unix"
+    } else if host_aarch64 || target == "aarch64" {
+        "aarch64-unix"
+    } else {
+        "x86_64-unix"
+    }
+}
+
 /// The WineHQ 10 split keeps ELF64 in lib64/wine; i386 goes to lib32/wine.
 fn arch_unix(target: &str) -> &'static str {
-    if is_64_bit(target) {
-        "x86_64-unix"
-    } else {
-        "i386-unix"
+    arch_unix_for(cfg!(all(target_os = "linux", target_arch = "aarch64")), target)
+}
+
+fn multiarch_for(target: &str) -> &'static str {
+    match arch_unix(target) {
+        "aarch64-unix" => "lib/aarch64-linux-gnu",
+        "i386-unix" => "lib/i386-linux-gnu",
+        _ => "lib/x86_64-linux-gnu",
     }
 }
 
 fn libdirs(root: &Path, target: &str) -> Vec<PathBuf> {
-    let multiarch = if is_64_bit(target) {
-        "lib/x86_64-linux-gnu"
-    } else {
-        "lib/i386-linux-gnu"
-    };
+    let multiarch = multiarch_for(target);
     let wide = if is_64_bit(target) { "lib64" } else { "lib32" };
     [
         PathBuf::from("lib/wine"),
@@ -168,12 +178,16 @@ fn loader_root(loader: &Path) -> Option<PathBuf> {
     let dir = if dir.is_empty() { "/" } else { dir };
     [
         "/lib/wine/x86_64-unix",
+        "/lib/wine/aarch64-unix",
         "/lib/wine/i386-unix",
         "/lib64/wine/x86_64-unix",
+        "/lib64/wine/aarch64-unix",
         "/lib32/wine/i386-unix",
         "/lib/x86_64-linux-gnu/wine/x86_64-unix",
+        "/lib/aarch64-linux-gnu/wine/aarch64-unix",
         "/lib/i386-linux-gnu/wine/i386-unix",
         "/lib/x86_64-linux-gnu/wine",
+        "/lib/aarch64-linux-gnu/wine",
         "/lib/i386-linux-gnu/wine",
         "/lib/wine",
         "/lib64/wine",
@@ -213,11 +227,7 @@ fn libdir_root(libdir: &Path, target: &str) -> Result<PathBuf> {
     let dir = libdir.to_str().ok_or("WINE_LIBDIR is not valid UTF-8")?;
     let dir = dir.trim_end_matches('/');
     let wide = if is_64_bit(target) { "lib64" } else { "lib32" };
-    let multiarch = if is_64_bit(target) {
-        "lib/x86_64-linux-gnu"
-    } else {
-        "lib/i386-linux-gnu"
-    };
+    let multiarch = multiarch_for(target);
     let root = [
         format!("/{wide}/wine"),
         format!("/{multiarch}/wine"),
@@ -817,5 +827,27 @@ mod tests {
         assert_eq!(by_symlink.root, bundle_root);
         assert_eq!(by_symlink.loader, bundle_root.join("bin/wine"));
         assert_eq!(by_symlink.unix_libdir, bundle_root.join("lib/wine"));
+    }
+
+    #[test]
+    fn aarch64_unix_and_debian_multiarch_discovery() {
+        let l = layout("aarch64-wine");
+        let libdir = l.0.join("lib/aarch64-linux-gnu/wine");
+        touch(&libdir.join("aarch64-unix/ntdll.so"));
+        tool(&l.0.join("bin/wine"));
+        tool(&l.0.join("bin/wineserver"));
+        let wine = discover(&l.0, "aarch64").unwrap();
+        assert_eq!(wine.root, l.0);
+        assert_eq!(wine.unix_libdir, libdir);
+        let by_libdir = select(
+            Some(libdir.as_os_str()),
+            None,
+            None,
+            OsStr::new(""),
+            "aarch64",
+        )
+        .unwrap();
+        assert_eq!(by_libdir.root, l.0);
+        assert_eq!(by_libdir.unix_libdir, libdir);
     }
 }

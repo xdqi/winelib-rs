@@ -57,8 +57,11 @@ static char *winelib_ntdll_under(const char *a, const char *b, const char *c)
 static const char *const *winelib_ntdll_subdirs(const char *arch_dir)
 {
     static const char *const x86_64[] = { "lib/wine", "lib64/wine", "lib/x86_64-linux-gnu/wine", NULL };
+    static const char *const aarch64[] = { "lib/wine", "lib64/wine", "lib/aarch64-linux-gnu/wine", NULL };
     static const char *const i386[] = { "lib/wine", "lib32/wine", "lib/i386-linux-gnu/wine", NULL };
-    return strcmp(arch_dir, "i386-unix") ? x86_64 : i386;
+    if (!strcmp(arch_dir, "i386-unix")) return i386;
+    if (!strcmp(arch_dir, "aarch64-unix")) return aarch64;
+    return x86_64;
 }
 
 /* First <root>/<subdir>/<arch_dir>/ntdll.so that is a regular file. */
