@@ -477,7 +477,7 @@ macro_rules! callback_section {
         hidden_ad = $hidden_ad:literal
     ) => {
         mod $mod_name {
-            use super::{Descriptor, Section, __CallbackAdapter};
+            use super::{__CallbackAdapter, Descriptor, Section};
 
             #[used]
             #[cfg_attr(target_os = "macos", unsafe(link_section = $cb_macho))]

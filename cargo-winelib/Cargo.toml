@@ -14,4 +14,4 @@ exclude = ["/tests/"]
 
 [dependencies]
 serde_json = "1"
-winelib-bindgen = { version = "=0.3.0", path = "../winelib-bindgen" }
+winelib-bindgen = { version = "=0.3.1", path = "../winelib-bindgen" }

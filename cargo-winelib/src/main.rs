@@ -1,7 +1,7 @@
 //! Link a Rust library into a Linux or macOS application started by Wine.
 //!
 //! Install with `cargo install cargo-winelib --locked`. Start with the
-//! [application guide](https://docs.rs/winelib/0.3.0/winelib/) for `Cargo.toml`,
+//! [application guide](https://docs.rs/winelib/0.3.1/winelib/) for `Cargo.toml`,
 //! `build.rs` and `src/lib.rs`. Run from the application directory:
 //!
 //! ```sh
@@ -16,7 +16,7 @@
 //! it. Build only trusted projects and DLLs.
 //!
 //! The CLI is MIT-licensed. Wine startup and bridge code compiled into the
-//! application has its own [license and linking exception](https://github.com/xdqi/winelib-rs/blob/v0.3.0/LICENSE).
+//! application has its own [license and linking exception](https://github.com/xdqi/winelib-rs/blob/v0.3.1/LICENSE).
 //!
 //! # Selection
 //!
@@ -41,7 +41,7 @@
 //!   paired PE targets); no Wine installation is used. `run` discovers a
 //!   runtime Wine and honors `WINELIB_WINE_ROOT` (the Wine installation prefix,
 //!   not the Wine user prefix). See the
-//!   [setup and linking guide](https://github.com/xdqi/winelib-rs/blob/v0.3.0/docs/guide.md#quick-start).
+//!   [setup and linking guide](https://github.com/xdqi/winelib-rs/blob/v0.3.1/docs/guide.md#quick-start).
 mod dual;
 mod image;
 mod link;

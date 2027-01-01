@@ -487,7 +487,7 @@ mod tests {
         assert_eq!(mixed.rust_triple(), "x86_64-apple-darwin");
         assert_eq!(mixed.unix_arch_dir(), "x86_64-unix");
         assert_eq!(mixed.arch(), Target::X86_64);
-        assert!(!mixed.is_cross());
+        assert_eq!(mixed.is_cross(), !cfg!(target_os = "macos"));
 
         let no_laa =
             Selection::new_for_host(host, Some("dual"), Some("mixed"), Some(false)).unwrap();

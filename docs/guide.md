@@ -7,7 +7,7 @@
 On Linux (x86-64 or AArch64 GNU) or macOS (x86-64) with Rust 1.93 or later, install the Cargo subcommand for your own project:
 
 ```sh
-cargo install cargo-winelib --version 0.3.0 --locked
+cargo install cargo-winelib --version 0.3.1 --locked
 ```
 
 Add `winelib` and `winelib-bindgen` as shown in [Using native Winelib from another package](#using-native-winelib-from-another-package) or [WoW64 application calls](#application-calls). `winelib` re-exports the macros from `winelib-macros`; no separate macro dependency is needed.
@@ -155,7 +155,7 @@ prefix. Use `cargo winelib run --single-elf` for the disposable sandbox.
   multiple Windows backends into one host application (ELF64 on Linux, Mach-O
   on macOS) so user code can select the active backend before Wine loads
   `ntdll.so`. Enable
-  `winelib = { version = "0.3.0", features = ["wow64"] }`, generate bindings
+  `winelib = { version = "0.3.1", features = ["wow64"] }`, generate bindings
   with `winelib_bindgen::app()` in `build.rs`, and return `winelib::Launch`
   (`Launch::win64`, `Launch::wow64`, `Launch::aarch64` on Linux AArch64, or
   `Launch::exit`) from `#[winelib::main]`. Under `dual`, `#[winelib::callback]`
@@ -234,10 +234,10 @@ Select `wow64` as in [hello-wow64](../hello-wow64/) and enable the matching runt
 crate-type = ["cdylib"]
 
 [dependencies]
-winelib = { version = "0.3.0", features = ["wow64"] }
+winelib = { version = "0.3.1", features = ["wow64"] }
 
 [build-dependencies]
-winelib-bindgen = "0.3.0"
+winelib-bindgen = "0.3.1"
 ```
 
 ```rust
@@ -406,10 +406,10 @@ Start with [hello-wine](../hello-wine/). Use a `staticlib` target and add the ge
 crate-type = ["staticlib"]
 
 [dependencies]
-winelib = "0.3.0"
+winelib = "0.3.1"
 
 [build-dependencies]
-winelib-bindgen = "0.3.0"
+winelib-bindgen = "0.3.1"
 ```
 
 Add [build.rs](../hello-wine/build.rs) beside your package manifest:

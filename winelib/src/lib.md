@@ -13,24 +13,24 @@ ordinary Linux or macOS process. The bindings are experimental and unsafe.
 | Windows ARM64 | Linux AArch64 | `--target aarch64` | `mixed` |
 | Win32 | Linux i686 | `--target i386` | `native` |
 | Win32 from a 64-bit application | Linux x86-64 / macOS x86-64 / Linux AArch64 | `--target wow64` | `mixed` |
-| Runtime-selected multi-ABI | Linux x86-64 / Linux AArch64 | `--target dual` | `mixed` |
+| Runtime-selected multi-ABI | Linux x86-64 / Linux AArch64 / macOS x86-64 | `--target dual` | `mixed` |
 
 Native Linux x86-64 and i386 calls use matching pointer widths. Native i386
 needs 32-bit Unix Wine and a multilib toolchain. Paired modes (`wow64`,
 macOS `x86_64`, and Linux AArch64 `x86_64`/`aarch64`/`wow64`) keep Rust, its
 `usize` and the application stack 64-bit, dispatching calls through a generated
 PE32 or PE64 bridge on the same thread without a 32-bit host userspace.
-`--target dual` compiles multiple backends into one ELF64 application so user
+`--target dual` compiles multiple backends into one application (ELF64 or Mach-O) so user
 code can choose `Launch::win64`, `Launch::wow64` (and `Launch::aarch64` on
 Linux AArch64) or `Launch::exit` before Wine loads `ntdll.so`.
 
 ## Run the repository examples
 
 - [hello-wine] calls `GetSystemTime` and `GetCurrentThreadId` on the startup
-  thread and a [Wine worker](thread). Its [build script](https://github.com/xdqi/winelib-rs/blob/v0.3.0/hello-wine/build.rs)
+  thread and a [Wine worker](thread). Its [build script](https://github.com/xdqi/winelib-rs/blob/v0.3.1/hello-wine/build.rs)
   generates native imports, included directly by the application.
 - [hello-wow64] calls `GetSystemTime` through a PE32 bridge, allocates low
-  buffers and handles window and timer callbacks. Its [build script](https://github.com/xdqi/winelib-rs/blob/v0.3.0/hello-wow64/build.rs)
+  buffers and handles window and timer callbacks. Its [build script](https://github.com/xdqi/winelib-rs/blob/v0.3.1/hello-wow64/build.rs)
   registers modules for `#[winelib::main]`. A sample DLL is optional.
 
 These are **separate applications**. Building requires only the host toolchain
@@ -55,7 +55,7 @@ itself is **not** sandboxed. Use `build` instead of `run` to link only.
 ## Support both backends in your own application
 
 This is a minimal adaptation of the `GetSystemTime` call shared by [hello-wine]
-and [hello-wow64]. It uses the [COM example's target selection](https://github.com/xdqi/winelib-rs/blob/v0.3.0/cargo-winelib/tests/com/build.rs)
+and [hello-wow64]. It uses the [COM example's target selection](https://github.com/xdqi/winelib-rs/blob/v0.3.1/cargo-winelib/tests/com/build.rs)
 so one application can build for either backend. All files below belong to
 **your application**. Do not edit `winelib` or either repository example.
 
@@ -66,10 +66,10 @@ In your library package's `Cargo.toml`, add:
 crate-type = ["cdylib"]
 
 [dependencies]
-winelib = { version = "0.3.0", features = ["wow64"] }
+winelib = { version = "0.3.1", features = ["wow64"] }
 
 [build-dependencies]
-winelib-bindgen = "0.3.0"
+winelib-bindgen = "0.3.1"
 ```
 
 Create `build.rs`. [winelib-bindgen] generates `GetSystemTime` and its
@@ -117,7 +117,7 @@ selects the Rust crate type for each link step (`staticlib` for native,
 `cdylib` for paired WoW64) and prints the launcher path.
 
 ```sh
-cargo install cargo-winelib --locked --version 0.3.0
+cargo install cargo-winelib --locked --version 0.3.1
 cargo fetch
 cargo winelib build --target x86_64 --release --frozen
 cargo winelib build --target wow64 --release --frozen
@@ -160,23 +160,23 @@ For development set `WINELIB_TARGET` and optionally `WINELIB_MEMORY` under
   unwind across Windows, callback or stack-switch boundaries.
 - **DLL lifetime.** Match the declared ABI to the actual DLL. Stop callbacks,
   end borrows and finish outstanding work before unloading. See the
-  [generator's dynamic loader guide](https://docs.rs/winelib-bindgen/0.3.0/winelib_bindgen/#custom-dlls).
+  [generator's dynamic loader guide](https://docs.rs/winelib-bindgen/0.3.1/winelib_bindgen/#custom-dlls).
 
 ## Linking and distribution
 
 The `winelib` runtime uses `LGPL-2.1-or-later WITH GCC-exception-2.0`.
-The [linking exception](https://github.com/xdqi/winelib-rs/blob/v0.3.0/LINKING-EXCEPTION)
+The [linking exception](https://github.com/xdqi/winelib-rs/blob/v0.3.1/LINKING-EXCEPTION)
 lets you distribute your application under your own terms whether you link the
 runtime statically or dynamically. It also covers Wine startup, dispatch and
-callback code supplied by winelib-rs. The [LGPL](https://github.com/xdqi/winelib-rs/blob/v0.3.0/LICENSE-LGPL-2.1)
+callback code supplied by winelib-rs. The [LGPL](https://github.com/xdqi/winelib-rs/blob/v0.3.1/LICENSE-LGPL-2.1)
 still applies to modifying the runtime or distributing it separately.
 
 The build tools and standalone layout helpers use the MIT license. See the
-[license map](https://github.com/xdqi/winelib-rs/blob/v0.3.0/LICENSE) for the
+[license map](https://github.com/xdqi/winelib-rs/blob/v0.3.1/LICENSE) for the
 boundary between the tools and the runtime code they emit. Wine and other
 third-party code have their own licenses.
 
-[hello-wine]: https://github.com/xdqi/winelib-rs/tree/v0.3.0/hello-wine
-[hello-wow64]: https://github.com/xdqi/winelib-rs/tree/v0.3.0/hello-wow64
-[winelib-bindgen]: https://docs.rs/winelib-bindgen/0.3.0/winelib_bindgen/
-[runner requirements]: https://github.com/xdqi/winelib-rs/blob/v0.3.0/docs/guide.md#from-a-source-checkout
+[hello-wine]: https://github.com/xdqi/winelib-rs/tree/v0.3.1/hello-wine
+[hello-wow64]: https://github.com/xdqi/winelib-rs/tree/v0.3.1/hello-wow64
+[winelib-bindgen]: https://docs.rs/winelib-bindgen/0.3.1/winelib_bindgen/
+[runner requirements]: https://github.com/xdqi/winelib-rs/blob/v0.3.1/docs/guide.md#from-a-source-checkout

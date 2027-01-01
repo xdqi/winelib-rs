@@ -1,4 +1,4 @@
-//! Procedural macros for [winelib](https://docs.rs/winelib/0.3.0/winelib/).
+//! Procedural macros for [winelib](https://docs.rs/winelib/0.3.1/winelib/).
 //!
 //! Applications should depend on `winelib`, **not** directly on this crate.
 //! The runtime re-exports the implementation appropriate for the application,
@@ -16,7 +16,7 @@
 //! The standalone [`macro@callback`] has no runtime scope check. It is not
 //! the application callback selected by `winelib`.
 //!
-//! The macros themselves are MIT-licensed. The [runtime linking exception](https://github.com/xdqi/winelib-rs/blob/v0.3.0/LICENSE)
+//! The macros themselves are MIT-licensed. The [runtime linking exception](https://github.com/xdqi/winelib-rs/blob/v0.3.1/LICENSE)
 //! covers the Wine entry points and callback adapters they emit, not your
 //! own function bodies.
 

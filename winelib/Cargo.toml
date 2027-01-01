@@ -20,7 +20,7 @@ wow64 = []
 
 [dependencies]
 libc = "0.2"
-winelib-macros = { version = "=0.3.0", path = "../winelib-macros" }
+winelib-macros = { version = "=0.3.1", path = "../winelib-macros" }
 
 [target.'cfg(any(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"), all(target_os = "linux", target_arch = "aarch64")))'.dependencies]
 allocator-api2 = "0.4"

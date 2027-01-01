@@ -35,21 +35,21 @@ cargo winelib build --manifest-path hello-wine/Cargo.toml --release --frozen
 
 ## Use in your project
 
-Install the CLI with `cargo install cargo-winelib --version 0.3.0 --locked`.
+Install the CLI with `cargo install cargo-winelib --version 0.3.1 --locked`.
 Add `winelib` as a dependency and `winelib-bindgen` as a build dependency.
 
-- [Runtime and application setup](https://docs.rs/winelib/0.3.0/winelib/)
-- [Binding generator](https://docs.rs/winelib-bindgen/0.3.0/winelib_bindgen/)
-- [Testing and validation](https://github.com/xdqi/winelib-rs/blob/v0.3.0/docs/testing.md)
+- [Runtime and application setup](https://docs.rs/winelib/0.3.1/winelib/)
+- [Binding generator](https://docs.rs/winelib-bindgen/0.3.1/winelib_bindgen/)
+- [Testing and validation](https://github.com/xdqi/winelib-rs/blob/v0.3.1/docs/testing.md)
 
 ## License
 
-`cargo-winelib`, `winelib-bindgen` and `winelib-macros` are [MIT](https://github.com/xdqi/winelib-rs/blob/v0.3.0/LICENSE-MIT) tools.
-Only the [Wine runtime code](https://github.com/xdqi/winelib-rs/blob/v0.3.0/LICENSE), including the runtime parts emitted by the tools,
-uses `LGPL-2.1-or-later WITH GCC-exception-2.0`. The [linking exception](https://github.com/xdqi/winelib-rs/blob/v0.3.0/LINKING-EXCEPTION)
+`cargo-winelib`, `winelib-bindgen` and `winelib-macros` are [MIT](https://github.com/xdqi/winelib-rs/blob/v0.3.1/LICENSE-MIT) tools.
+Only the [Wine runtime code](https://github.com/xdqi/winelib-rs/blob/v0.3.1/LICENSE), including the runtime parts emitted by the tools,
+uses `LGPL-2.1-or-later WITH GCC-exception-2.0`. The [linking exception](https://github.com/xdqi/winelib-rs/blob/v0.3.1/LINKING-EXCEPTION)
 lets you distribute linked applications under your own terms. Third-party
 licenses still apply.
 
-[hello-wine]: https://github.com/xdqi/winelib-rs/tree/v0.3.0/hello-wine
-[hello-wow64]: https://github.com/xdqi/winelib-rs/tree/v0.3.0/hello-wow64
-[application guide]: https://github.com/xdqi/winelib-rs/blob/v0.3.0/docs/guide.md
+[hello-wine]: https://github.com/xdqi/winelib-rs/tree/v0.3.1/hello-wine
+[hello-wow64]: https://github.com/xdqi/winelib-rs/tree/v0.3.1/hello-wow64
+[application guide]: https://github.com/xdqi/winelib-rs/blob/v0.3.1/docs/guide.md
