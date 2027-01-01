@@ -16,9 +16,11 @@ const RESERVED_MODULES: &[&str] = &[
     "mem",
     "IS_WIN64",
     "IS_WIN32",
+    "IS_AARCH64",
     "POINTER_WIDTH",
     "on_win64",
     "on_win32",
+    "on_aarch64",
     "select_abi",
 ];
 
@@ -27,8 +29,10 @@ const RESERVED_MODULES: &[&str] = &[
 pub enum TargetAbi {
     /// 32-bit Windows (`i386` native or `wow64` / `dual` PE32 bridge).
     Win32,
-    /// 64-bit Windows (`x86_64` native or `dual` Win64 side).
+    /// 64-bit x86-64 Windows (`x86_64` native, macOS PE64, or ARM64EC PE64).
     Win64,
+    /// 64-bit pure ARM64 Windows (`aarch64` PE64 on Linux ARM64).
+    Aarch64,
 }
 
 impl TargetAbi {
@@ -37,17 +41,23 @@ impl TargetAbi {
         matches!(self, Self::Win32)
     }
 
-    /// Returns `true` for the 64-bit Windows ABI (`win64`).
+    /// Returns `true` for the 64-bit x86-64 Windows ABI (`win64`).
     pub const fn is_win64(self) -> bool {
         matches!(self, Self::Win64)
+    }
+
+    /// Returns `true` for the 64-bit pure ARM64 Windows ABI (`aarch64`).
+    pub const fn is_aarch64(self) -> bool {
+        matches!(self, Self::Aarch64)
     }
 }
 
 /// Select system and/or dynamic bindings for a single-target or `dual` application.
 ///
-/// Generates `OUT_DIR/winelib.rs` with symmetric `win64` and/or `win32` trees
-/// (and `OUT_DIR/winelib/bridge.h` + `bridge.libs` whenever a paired WoW64 PE32
-/// side is active). `#[winelib::main]` includes `OUT_DIR/winelib.rs` automatically.
+/// Generates `OUT_DIR/winelib.rs` with symmetric `win64`, `aarch64`, and/or
+/// `win32` trees (and paired bridge headers under `OUT_DIR/winelib/` whenever a
+/// bridged side is active). `#[winelib::main]` includes `OUT_DIR/winelib.rs`
+/// automatically.
 ///
 /// ```no_run
 /// winelib_bindgen::app()
@@ -58,18 +68,20 @@ pub fn app() -> App {
     App::default()
 }
 
-/// Unified application binding registry across `x86_64`, `i386`, `wow64` and `dual`.
+/// Unified application binding registry across `x86_64`, `aarch64`, `i386`, `wow64` and `dual`.
 #[derive(Clone, Default)]
 pub struct App {
     win64: Vec<(String, Bindgen)>,
     win32: Vec<(String, Bindgen)>,
+    aarch64: Vec<(String, Bindgen)>,
 }
 
 impl App {
-    /// Register `module` on every active ABI side (`win64` and/or `win32`).
+    /// Register `module` on every active ABI side (`win64`, `win32`, and `aarch64`).
     pub fn bindings(&mut self, module: &str, bindings: &Bindgen) -> &mut Self {
         self.win64_bindings(module, bindings);
-        self.win32_bindings(module, bindings)
+        self.win32_bindings(module, bindings);
+        self.aarch64_bindings(module, bindings)
     }
 
     /// Register `module` on the `win64` (`x86_64` / `dual`) side only.
@@ -84,7 +96,13 @@ impl App {
         self
     }
 
-    /// Register `module` on both ABI sides using one callback that receives a
+    /// Register `module` on the pure ARM64 (`aarch64` / ARM64 `dual`) side only.
+    pub fn aarch64_bindings(&mut self, module: &str, bindings: &Bindgen) -> &mut Self {
+        self.aarch64.push((module.to_owned(), bindings.clone()));
+        self
+    }
+
+    /// Register `module` on all ABI sides using one callback that receives a
     /// fresh [`Bindgen`] for each [`TargetAbi`].
     pub fn bindings_with(
         &mut self,
@@ -95,13 +113,16 @@ impl App {
         configure(TargetAbi::Win64, &mut win64);
         let mut win32 = Bindgen::default();
         configure(TargetAbi::Win32, &mut win32);
+        let mut aarch64 = Bindgen::default();
+        configure(TargetAbi::Aarch64, &mut aarch64);
         self.win64.push((module.to_owned(), win64));
         self.win32.push((module.to_owned(), win32));
+        self.aarch64.push((module.to_owned(), aarch64));
         self
     }
 
     /// Write `OUT_DIR/winelib.rs` plus the active side(s)' Rust modules and
-    /// (for `wow64` and `dual`) PE32 bridge headers under `OUT_DIR/winelib/`.
+    /// paired bridge headers under `OUT_DIR/winelib/`.
     ///
     /// # Panics
     ///
@@ -114,10 +135,20 @@ impl App {
         println!("cargo::rustc-check-cfg=cfg(winelib_app)");
         println!("cargo::rustc-cfg=winelib_app");
         let out = env::var_os("OUT_DIR").expect("app requires Cargo's OUT_DIR");
-        let pe64 = target == "x86_64" && super::is_macos_pe64_target();
-        self.generate_for(Path::new(&out), target, memory, pe64)
-            .unwrap_or_else(|e| panic!("winelib-bindgen: {e}"));
-        if pe64 {
+        let is_arm64 = super::is_linux_aarch64_target();
+        let paired_win64 =
+            matches!(target, "x86_64" | "dual") && (super::is_macos_pe64_target() || is_arm64);
+        let paired_aarch64 = matches!(target, "aarch64" | "dual") && is_arm64;
+        self.generate_for_host(
+            Path::new(&out),
+            target,
+            memory,
+            paired_win64,
+            paired_aarch64,
+            is_arm64,
+        )
+        .unwrap_or_else(|e| panic!("winelib-bindgen: {e}"));
+        if (target == "x86_64" && paired_win64) || (target == "aarch64" && paired_aarch64) {
             println!("cargo::rustc-cfg=winelib_pe64");
         }
     }
@@ -132,6 +163,7 @@ impl App {
         self.generate_for(out, target, memory, false)
     }
 
+    #[cfg(test)]
     fn generate_for(
         &self,
         out: &Path,
@@ -139,20 +171,40 @@ impl App {
         memory: &str,
         paired_win64: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if paired_win64 && target != "x86_64" {
-            return Err("paired Win64 app requires WINELIB_TARGET=x86_64".into());
+        self.generate_for_host(out, target, memory, paired_win64, false, false)
+    }
+
+    fn generate_for_host(
+        &self,
+        out: &Path,
+        target: &str,
+        memory: &str,
+        paired_win64: bool,
+        paired_aarch64: bool,
+        use_low_mem: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if paired_win64 && !matches!(target, "x86_64" | "dual") {
+            return Err("paired Win64 app requires WINELIB_TARGET=x86_64 or dual".into());
+        }
+        if paired_aarch64 && !matches!(target, "aarch64" | "dual") {
+            return Err("paired AArch64 app requires WINELIB_TARGET=aarch64 or dual".into());
         }
         validate_side("win64", &self.win64, paired_win64)?;
         validate_side("win32", &self.win32, true)?;
-        let (need_win64, need_win32, paired_win32) = match target {
-            "x86_64" => (true, false, false),
-            "i386" => (false, true, false),
-            "wow64" => (false, true, true),
-            "dual" => (true, true, true),
+        validate_side("aarch64", &self.aarch64, paired_aarch64)?;
+        let (need_win64, need_aarch64, need_win32, paired_win32) = match target {
+            "x86_64" => (true, false, false, false),
+            "aarch64" => (false, true, false, false),
+            "i386" => (false, false, true, false),
+            "wow64" => (false, false, true, true),
+            "dual" => (true, paired_aarch64, true, true),
             _ => return Err(format!("unsupported WINELIB_TARGET {target:?}").into()),
         };
         if need_win64 && self.win64.is_empty() {
             return Err("app requires at least one win64 binding".into());
+        }
+        if need_aarch64 && self.aarch64.is_empty() {
+            return Err("app requires at least one aarch64 binding".into());
         }
         if need_win32 && self.win32.is_empty() {
             return Err("app requires at least one win32 binding".into());
@@ -162,6 +214,7 @@ impl App {
         let mut rust = format!(
             "const _: () = assert!(::winelib::matches_selection({target:?}, {memory:?}));\n"
         );
+        let mem_mod = if use_low_mem { "wow64" } else { "native" };
         if need_win64 && !paired_win64 {
             rust.push_str(
                 r#"#[allow(unused_imports, dead_code)]
@@ -170,9 +223,11 @@ pub mod win64 {
     pub use ::winelib::native as mem;
     pub const IS_WIN64: bool = true;
     pub const IS_WIN32: bool = false;
+    pub const IS_AARCH64: bool = false;
     pub const POINTER_WIDTH: usize = 64;
     pub use ::winelib::__winelib_keep as on_win64;
     pub use ::winelib::__winelib_drop as on_win32;
+    pub use ::winelib::__winelib_drop as on_aarch64;
     pub use ::winelib::__winelib_select_win64 as select_abi;
 "#,
             );
@@ -191,31 +246,94 @@ pub mod win64 {
             rust.push_str("}\n");
         }
         if need_win64 && paired_win64 {
-            rust.push_str(
+            let (bridge_dir, rel_prefix) = if target == "dual" {
+                let d = dir.join("win64");
+                fs::create_dir_all(&d)?;
+                (d, "winelib/win64")
+            } else {
+                (dir.clone(), "winelib")
+            };
+            writeln!(
+                rust,
                 r#"#[allow(unused_imports, dead_code)]
-pub mod win64 {
-    pub use ::winelib::wow64_callback as callback;
-    pub use ::winelib::native as mem;
+pub mod win64 {{
+    pub use ::winelib::pe64_callback as callback;
+    pub use ::winelib::{mem_mod} as mem;
     pub const IS_WIN64: bool = true;
     pub const IS_WIN32: bool = false;
+    pub const IS_AARCH64: bool = false;
     pub const POINTER_WIDTH: usize = 64;
     pub use ::winelib::__winelib_keep as on_win64;
     pub use ::winelib::__winelib_drop as on_win32;
-    pub use ::winelib::__winelib_select_win64 as select_abi;
-"#,
-            );
+    pub use ::winelib::__winelib_drop as on_aarch64;
+    pub use ::winelib::__winelib_select_win64 as select_abi;"#
+            )?;
             let mut body = String::new();
             let (tag, count) = generate_paired_with(
-                &dir,
+                &bridge_dir,
+                rel_prefix,
                 &self.win64,
                 "    ",
                 &mut body,
                 crate::Paired::Pe64,
                 Some(memory),
+                use_low_mem,
             )?;
             rust.push_str(&body);
             rust.push_str("}\n");
-            write_changed(&out.join("winelib_pe64.rs"), pe64_entry_file(tag, count))?;
+            if target == "dual" {
+                writeln!(
+                    rust,
+                    "#[allow(dead_code)]\nconst __WINELIB_WIN64_TAG: u32 = {tag};\n#[allow(dead_code)]\nconst __WINELIB_WIN64_COUNT: u32 = {count};"
+                )?;
+            } else {
+                write_changed(&out.join("winelib_pe64.rs"), pe64_entry_file(tag, count))?;
+            }
+        }
+        if need_aarch64 {
+            let (bridge_dir, rel_prefix) = if target == "dual" {
+                let d = dir.join("aarch64");
+                fs::create_dir_all(&d)?;
+                (d, "winelib/aarch64")
+            } else {
+                (dir.clone(), "winelib")
+            };
+            writeln!(
+                rust,
+                r#"#[allow(unused_imports, dead_code)]
+pub mod aarch64 {{
+    pub use ::winelib::aarch64_callback as callback;
+    pub use ::winelib::{mem_mod} as mem;
+    pub const IS_WIN64: bool = false;
+    pub const IS_WIN32: bool = false;
+    pub const IS_AARCH64: bool = true;
+    pub const POINTER_WIDTH: usize = 64;
+    pub use ::winelib::__winelib_drop as on_win64;
+    pub use ::winelib::__winelib_drop as on_win32;
+    pub use ::winelib::__winelib_keep as on_aarch64;
+    pub use ::winelib::__winelib_select_aarch64 as select_abi;"#
+            )?;
+            let mut body = String::new();
+            let (tag, count) = generate_paired_with(
+                &bridge_dir,
+                rel_prefix,
+                &self.aarch64,
+                "    ",
+                &mut body,
+                crate::Paired::Pe64Aarch64,
+                Some(memory),
+                use_low_mem,
+            )?;
+            rust.push_str(&body);
+            rust.push_str("}\n");
+            if target == "dual" {
+                writeln!(
+                    rust,
+                    "#[allow(dead_code)]\nconst __WINELIB_AARCH64_TAG: u32 = {tag};\n#[allow(dead_code)]\nconst __WINELIB_AARCH64_COUNT: u32 = {count};"
+                )?;
+            } else {
+                write_changed(&out.join("winelib_pe64.rs"), pe64_entry_file(tag, count))?;
+            }
         }
         if need_win32 && !paired_win32 {
             rust.push_str(
@@ -225,9 +343,11 @@ pub mod win32 {
     pub use ::winelib::native as mem;
     pub const IS_WIN64: bool = false;
     pub const IS_WIN32: bool = true;
+    pub const IS_AARCH64: bool = false;
     pub const POINTER_WIDTH: usize = 32;
     pub use ::winelib::__winelib_drop as on_win64;
     pub use ::winelib::__winelib_keep as on_win32;
+    pub use ::winelib::__winelib_drop as on_aarch64;
     pub use ::winelib::__winelib_select_win32 as select_abi;
 "#,
             );
@@ -253,20 +373,24 @@ pub mod win32 {
     pub use ::winelib::wow64 as mem;
     pub const IS_WIN64: bool = false;
     pub const IS_WIN32: bool = true;
+    pub const IS_AARCH64: bool = false;
     pub const POINTER_WIDTH: usize = 32;
     pub use ::winelib::__winelib_drop as on_win64;
     pub use ::winelib::__winelib_keep as on_win32;
+    pub use ::winelib::__winelib_drop as on_aarch64;
     pub use ::winelib::__winelib_select_win32 as select_abi;
 "#,
             );
             let mut body = String::new();
             let (tag, count) = generate_paired_with(
                 &dir,
+                "winelib",
                 &self.win32,
                 "    ",
                 &mut body,
                 crate::Paired::Pe32,
                 None,
+                true,
             )?;
             rust.push_str(&body);
             rust.push_str("}\n");
@@ -316,7 +440,7 @@ fn validate_side(
 fn bridge_ext(width: crate::Paired) -> &'static str {
     match width {
         crate::Paired::Pe32 => "pe32",
-        crate::Paired::Pe64 => "pe64",
+        crate::Paired::Pe64 | crate::Paired::Pe64Aarch64 => "pe64",
     }
 }
 
@@ -369,13 +493,16 @@ fn pe64_entry_file(tag: u32, count: u32) -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn generate_paired_with(
     dir: &Path,
+    rel_prefix: &str,
     entries: &[(String, Bindgen)],
     indent: &str,
     rust: &mut String,
     width: crate::Paired,
     memory: Option<&str>,
+    use_low_mem: bool,
 ) -> Result<(u32, u32), Box<dyn std::error::Error>> {
     let count = u32::try_from(entries.len())?;
     let ext = bridge_ext(width);
@@ -383,19 +510,25 @@ fn generate_paired_with(
     let mut table = Vec::new();
     let mut pair = Pairing {
         width,
+        use_low_mem,
         ..Default::default()
+    };
+    let consumer = if use_low_mem && width.is_64() {
+        Target::Aarch64
+    } else {
+        Target::X86_64
     };
     for (slot, (name, binding)) in entries.iter().enumerate() {
         pair.slot = slot;
         binding
             .clone()
-            .target(Target::X86_64)
+            .target(consumer)
             .output(dir.join(format!("slot{slot}.rs")))
             .generate(Some(&mut pair), None)?;
         writeln!(
             rust,
             r#"{indent}#[allow(dead_code, non_camel_case_types, non_snake_case, non_upper_case_globals, clippy::upper_case_acronyms, clippy::type_complexity)]
-{indent}pub mod {name} {{ include!("winelib/slot{slot}.rs"); }}"#
+{indent}pub mod {name} {{ include!("{rel_prefix}/slot{slot}.rs"); }}"#
         )?;
         push_bridge_slot(&mut header, &mut table, slot, binding.dynamic.as_deref(), ext)?;
     }
@@ -413,6 +546,14 @@ fn generate_paired_with(
             4u32,
             calls::tag(format!(
                 "app-v4:{}:worker-handshake:{rust}:{header}:{:?}",
+                memory.unwrap_or_default(),
+                pair.keys
+            )),
+        ),
+        crate::Paired::Pe64Aarch64 => (
+            4u32,
+            calls::tag(format!(
+                "app-v4-aarch64:{}:worker-handshake:{rust}:{header}:{:?}",
                 memory.unwrap_or_default(),
                 pair.keys
             )),
@@ -460,7 +601,10 @@ fn normalize_path(path: &Path) -> io::Result<PathBuf> {
 
 pub(super) fn write_pe64_builder(
     binding: &Bindgen,
+    backend: &str,
     memory: &str,
+    width: crate::Paired,
+    use_low_mem: bool,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let output_raw = match &binding.output {
         Some(path) => path.clone(),
@@ -475,14 +619,17 @@ pub(super) fn write_pe64_builder(
             .ok_or("output path requires a parent directory")?
             .to_path_buf(),
     };
-    write_pe64_builder_with(binding, &out_root, &output_key, memory)
+    write_pe64_builder_with(binding, &out_root, &output_key, backend, memory, width, use_low_mem)
 }
 
 fn write_pe64_builder_with(
     binding: &Bindgen,
     out_root: &Path,
     output_key: &Path,
+    backend: &str,
     memory: &str,
+    width: crate::Paired,
+    use_low_mem: bool,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let mut sessions = PE64_SESSION
         .lock()
@@ -502,11 +649,12 @@ fn write_pe64_builder_with(
     let dir = out_root.join("winelib");
     let mut pairing = Pairing {
         slot,
-        width: crate::Paired::Pe64,
+        width,
+        use_low_mem,
         header_path: Some(dir.join(format!("slot{slot}.rs"))),
         ..Default::default()
     };
-    let mut changed = binding.generate(Some(&mut pairing), Some(("x86_64", memory)))?;
+    let mut changed = binding.generate(Some(&mut pairing), Some((backend, memory)))?;
     let (header_key, code_key) = pairing.keys.pop().ok_or("missing PE64 pairing key")?;
     let entry = Pe64Slot {
         output: output_key.to_path_buf(),
@@ -531,7 +679,11 @@ fn write_pe64_builder_with(
         slot_keys.push((&item.output, item.header_key, item.code_key));
         push_bridge_slot(&mut header, &mut table, idx, item.dynamic.as_deref(), "pe64")?;
     }
-    let tag = calls::tag(format!("builder-v4:{memory}:{header}:{slot_keys:?}"));
+    let tag_kind = match width {
+        crate::Paired::Pe64Aarch64 => "builder-v4-aarch64",
+        _ => "builder-v4",
+    };
+    let tag = calls::tag(format!("{tag_kind}:{memory}:{header}:{slot_keys:?}"));
     changed |= write_bridge_files(&dir, header, 4, tag, count, &table, &libraries)?;
     changed |= write_changed(&out_root.join("winelib_pe64.rs"), pe64_entry_file(tag, count))?;
     Ok(changed)
@@ -615,8 +767,16 @@ impl Wow64App {
         let mut rust = format!(
             "const _: () = assert!(::winelib::matches_selection(\"wow64\", {memory:?}));\n"
         );
-        let (tag, count) =
-            generate_paired_with(&dir, &self.0, "", &mut rust, crate::Paired::Pe32, None)?;
+        let (tag, count) = generate_paired_with(
+            &dir,
+            "winelib",
+            &self.0,
+            "",
+            &mut rust,
+            crate::Paired::Pe32,
+            None,
+            true,
+        )?;
         writeln!(
             rust,
             "#[allow(dead_code)]\nconst __WINELIB_TAG: u32 = {tag};\n#[allow(dead_code)]\nconst __WINELIB_COUNT: u32 = {count};"
@@ -630,6 +790,7 @@ impl Wow64App {
 pub(super) struct Pairing {
     pub(super) slot: usize,
     pub(super) width: crate::Paired,
+    pub(super) use_low_mem: bool,
     pub(super) header_path: Option<PathBuf>,
     libraries: BTreeSet<String>,
     keys: Vec<(u32, u32)>,
@@ -870,7 +1031,7 @@ mod tests {
         let winelib_rs = fs::read_to_string(pe64_dir.join("winelib.rs")).unwrap();
         assert!(winelib_rs.contains(r#"matches_selection("x86_64", "native")"#));
         assert!(winelib_rs.contains("pub mod win64"));
-        assert!(winelib_rs.contains("pub use ::winelib::wow64_callback as callback;"));
+        assert!(winelib_rs.contains("pub use ::winelib::pe64_callback as callback;"));
         assert!(winelib_rs.contains("pub use ::winelib::native as mem;"));
         assert!(winelib_rs.contains("pub mod win"));
         assert!(winelib_rs.contains("pub mod sample"));
@@ -897,6 +1058,31 @@ mod tests {
         assert!(!slot0_rs.contains("matches_selection"));
         assert!(pe64_dir.join("winelib/slot0.pe64.h").exists());
         assert!(pe64_dir.join("winelib/slot1.pe64.h").exists());
+
+        // Linux ARM64 3-way dual emits isolated win32, win64, and aarch64 bridges
+        // and routes mem to ::winelib::wow64 on every side.
+        let arm64_dual = root.join("arm64-dual");
+        app()
+            .bindings("win", &sys)
+            .bindings("sample", &dyn_api)
+            .generate_for_host(&arm64_dual, "dual", "mixed", true, true, true)
+            .unwrap();
+        let arm64_rs = fs::read_to_string(arm64_dual.join("winelib.rs")).unwrap();
+        assert!(arm64_rs.contains("pub mod win64"));
+        assert!(arm64_rs.contains("pub mod aarch64"));
+        assert!(arm64_rs.contains("pub mod win32"));
+        assert!(arm64_rs.contains("pub use ::winelib::pe64_callback as callback;"));
+        assert!(arm64_rs.contains("pub use ::winelib::aarch64_callback as callback;"));
+        assert!(arm64_rs.contains("pub use ::winelib::wow64_callback as callback;"));
+        assert!(arm64_rs.contains("const __WINELIB_WIN64_TAG: u32 ="));
+        assert!(arm64_rs.contains("const __WINELIB_AARCH64_TAG: u32 ="));
+        assert!(arm64_rs.contains("const __WINELIB_TAG: u32 ="));
+        assert!(arm64_dual.join("winelib/bridge.h").exists());
+        assert!(arm64_dual.join("winelib/win64/bridge.h").exists());
+        assert!(arm64_dual.join("winelib/aarch64/bridge.h").exists());
+        let aarch64_slot = fs::read_to_string(arm64_dual.join("winelib/aarch64/slot0.rs")).unwrap();
+        assert!(aarch64_slot.contains("pub use ::winelib::wow64 as mem;"));
+        assert!(aarch64_slot.contains("::winelib::thread::require_aarch64();"));
 
         let _ = fs::remove_dir_all(&root);
     }

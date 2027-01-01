@@ -4,11 +4,13 @@ use syn::{punctuated::Punctuated, Attribute, Expr, ExprLit, Lit, Meta, Token};
 /// Target of the application, independent of the host running the generator.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Target {
-    /// Linux x86-64, for native Win64 or a 64-bit consumer of PE32 data.
+    /// Linux x86-64, for native Win64 or a 64-bit consumer of PE32/PE64 data.
     #[default]
     X86_64,
     /// Linux i686, for native Win32 calls with 32-bit Unix Wine.
     I386,
+    /// Linux AArch64, for pure native ARM64 (`0xaa64`) Windows calls or a 64-bit consumer.
+    Aarch64,
 }
 
 impl FromStr for Target {
@@ -18,8 +20,9 @@ impl FromStr for Target {
         match value {
             "x86_64" | "x86_64-unknown-linux-gnu" | "x86_64-apple-darwin" => Ok(Self::X86_64),
             "i386" | "i686" | "i686-unknown-linux-gnu" => Ok(Self::I386),
+            "aarch64" | "aarch64-unknown-linux-gnu" => Ok(Self::Aarch64),
             _ => Err(format!(
-                "unsupported target {value}; expected x86_64 (Linux GNU / macOS) or i386 (Linux GNU)"
+                "unsupported target {value}; expected x86_64 (Linux GNU / macOS), aarch64 (Linux GNU) or i386 (Linux GNU)"
             )),
         }
     }
@@ -31,13 +34,14 @@ impl Target {
         match self {
             Self::X86_64 => "x86_64-unknown-linux-gnu",
             Self::I386 => "i686-unknown-linux-gnu",
+            Self::Aarch64 => "aarch64-unknown-linux-gnu",
         }
     }
 
     /// `WINEARCH` value for a matching native prefix (`win64` or `win32`).
     pub fn wine_arch(self) -> &'static str {
         match self {
-            Self::X86_64 => "win64",
+            Self::X86_64 | Self::Aarch64 => "win64",
             Self::I386 => "win32",
         }
     }
@@ -46,12 +50,13 @@ impl Target {
         match self {
             Self::X86_64 => "x86_64",
             Self::I386 => "x86",
+            Self::Aarch64 => "aarch64",
         }
     }
 
     pub(crate) fn width(self) -> &'static str {
         match self {
-            Self::X86_64 => "64",
+            Self::X86_64 | Self::Aarch64 => "64",
             Self::I386 => "32",
         }
     }

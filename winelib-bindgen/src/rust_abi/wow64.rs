@@ -112,10 +112,8 @@ impl Pair {
         };
         let (output, result) = calls::return_clause(output, result);
         let doc = super::export_doc(mask != 0);
-        let require: syn::Path = match self.width {
-            crate::Paired::Pe32 => parse_quote!(::winelib::thread::require_wow64),
-            crate::Paired::Pe64 => parse_quote!(::winelib::thread::require_native),
-        };
+        let require_ident = ident(self.width.require_fn())?;
+        let require: syn::Path = parse_quote!(::winelib::thread::#require_ident);
         Ok(parse_quote! {
             #[doc = #doc]
             /// A failed checked conversion or unrecoverable bridge error aborts.
@@ -248,6 +246,7 @@ impl Contract {
         let prefix = match width {
             crate::Paired::Pe32 => "dll-v2",
             crate::Paired::Pe64 => "dll-pe64-v4",
+            crate::Paired::Pe64Aarch64 => "dll-pe64-aarch64-v4",
         };
         let mut key = format!("{prefix}:{name}:{fingerprint}");
         for symbol in self.exports.keys() {
@@ -311,10 +310,7 @@ impl Contract {
             code.push_str(&prettyplease::unparse(&check_aliases));
         }
         let methods: syn::File = parse_quote! { #(#methods)* };
-        let (require, active) = match width {
-            crate::Paired::Pe32 => ("require_wow64", "active_wow64"),
-            crate::Paired::Pe64 => ("require_native", "active_native"),
-        };
+        let (require, active) = (width.require_fn(), width.active_fn());
         let (available_field, available_init) = if optional.is_empty() {
             ("", "")
         } else {
@@ -331,7 +327,7 @@ impl Contract {
                  /// consumed even on failure; do not retry a possibly completed unload.\n\
                  pub fn close(mut self) -> winelib_error::Result<()> { self.__release() }"
             }
-            crate::Paired::Pe64 => "",
+            crate::Paired::Pe64 | crate::Paired::Pe64Aarch64 => "",
         };
         let host = include_str!("dll.rs.in")
             .replace("@SLOT@", &app_slot.to_string())

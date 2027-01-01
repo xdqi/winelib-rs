@@ -160,11 +160,11 @@ impl Types {
                     "i32" => "int32_t",
                     "usize" => match self.width {
                         Paired::Pe32 => "uint32_t",
-                        Paired::Pe64 => "uint64_t",
+                        Paired::Pe64 | Paired::Pe64Aarch64 => "uint64_t",
                     },
                     "isize" => match self.width {
                         Paired::Pe32 => "int32_t",
-                        Paired::Pe64 => "int64_t",
+                        Paired::Pe64 | Paired::Pe64Aarch64 => "int64_t",
                     },
                     "u64" => "uint64_t",
                     "i64" => "int64_t",
@@ -200,7 +200,7 @@ impl Types {
                 if !app {
                     return Ok(match self.width {
                         Paired::Pe32 => parse_quote!(u32),
-                        Paired::Pe64 => parse_quote!(u64),
+                        Paired::Pe64 | Paired::Pe64Aarch64 => parse_quote!(u64),
                     });
                 }
                 let args = f
@@ -216,7 +216,9 @@ impl Types {
                 return Ok(if stored {
                     match self.width {
                         Paired::Pe32 => parse_quote!(::winelib::wow64::Callback32<#signature>),
-                        Paired::Pe64 => parse_quote!(::winelib::wow64::Callback64<#signature>),
+                        Paired::Pe64 | Paired::Pe64Aarch64 => {
+                            parse_quote!(::winelib::wow64::Callback64<#signature>)
+                        }
                     }
                 } else if nullable {
                     parse_quote!(Option<::winelib::wow64::Token<#signature>>)
@@ -284,7 +286,7 @@ impl Types {
         }
         Ok(match (self.width, slot) {
             (Paired::Pe32, Slot::Pointer) => parse_quote!(u64::from((#expr).addr())),
-            (Paired::Pe64, Slot::Pointer) => {
+            (Paired::Pe64 | Paired::Pe64Aarch64, Slot::Pointer) => {
                 if matches!(meaning, Meaning::Callback(..)) {
                     parse_quote!((#expr).addr())
                 } else {
@@ -304,7 +306,7 @@ impl Types {
     // typed but non-callable; unlike incoming callbacks they need no identity.
     pub fn result(&self, ty: &Type, value: Expr, site: &str) -> Result<(Type, Expr), String> {
         let output = self.surface(ty)?;
-        if self.width == Paired::Pe64 {
+        if self.width.is_64() {
             let expr = match self.meaning(ty)? {
                 Meaning::Handle(_) => unreachable!("PE64 does not project handles"),
                 Meaning::Callback(..) => {

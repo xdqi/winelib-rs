@@ -29,6 +29,7 @@ pub(crate) enum Paired {
     #[default]
     Pe32,
     Pe64,
+    Pe64Aarch64,
 }
 
 impl Paired {
@@ -36,13 +37,50 @@ impl Paired {
         match self {
             Self::Pe32 => Target::I386,
             Self::Pe64 => Target::X86_64,
+            Self::Pe64Aarch64 => Target::Aarch64,
         }
     }
 
     pub(crate) const fn ptr_size(self) -> usize {
         match self {
             Self::Pe32 => 4,
-            Self::Pe64 => 8,
+            Self::Pe64 | Self::Pe64Aarch64 => 8,
+        }
+    }
+
+    pub(crate) const fn is_64(self) -> bool {
+        matches!(self, Self::Pe64 | Self::Pe64Aarch64)
+    }
+
+    pub(crate) const fn callback_macro(self) -> &'static str {
+        match self {
+            Self::Pe32 => "wow64_callback",
+            Self::Pe64 => "pe64_callback",
+            Self::Pe64Aarch64 => "aarch64_callback",
+        }
+    }
+
+    pub(crate) const fn require_fn(self) -> &'static str {
+        match self {
+            Self::Pe32 => "require_wow64",
+            Self::Pe64 => "require_native",
+            Self::Pe64Aarch64 => "require_aarch64",
+        }
+    }
+
+    pub(crate) const fn active_fn(self) -> &'static str {
+        match self {
+            Self::Pe32 => "active_wow64",
+            Self::Pe64 => "active_native",
+            Self::Pe64Aarch64 => "active_aarch64",
+        }
+    }
+
+    pub(crate) const fn proto_tag(self) -> &'static str {
+        match self {
+            Self::Pe32 => "wow64-v2",
+            Self::Pe64 => "pe64-v4",
+            Self::Pe64Aarch64 => "pe64-aarch64-v4",
         }
     }
 }
@@ -104,6 +142,7 @@ impl VisitMut for Abi {
         *abi = match self.target {
             Target::X86_64 => parse_quote!(extern "win64"),
             Target::I386 => parse_quote!(extern "stdcall"),
+            Target::Aarch64 => parse_quote!(extern "C"),
         };
         self.count += 1;
     }
@@ -312,7 +351,7 @@ fn render(mut file: syn::File, target: Target) -> String {
             )))]
             compile_error!("these Winelib bindings require x86_64-unknown-linux-gnu or x86_64-apple-darwin");
         },
-        Target::I386 => {
+        Target::I386 | Target::Aarch64 => {
             let arch = target.arch();
             let width = target.width();
             let message = format!("these Winelib bindings require {}", target.triple());
@@ -321,6 +360,35 @@ fn render(mut file: syn::File, target: Target) -> String {
                 compile_error!(#message);
             }
         }
+    };
+    file.items.insert(0, header);
+    format!(
+        "// @generated from WinMD by winelib-bindgen. Do not edit.\n{}",
+        prettyplease::unparse(&file)
+    )
+}
+
+fn render_paired(mut file: syn::File, width: Paired) -> String {
+    let header: Item = match width {
+        Paired::Pe32 | Paired::Pe64 => parse_quote! {
+            #[cfg(not(all(
+                any(
+                    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")),
+                    all(target_os = "macos", target_arch = "x86_64"),
+                ),
+                target_pointer_width = "64",
+            )))]
+            compile_error!("these paired Winelib bindings require x86_64/aarch64 Linux GNU or x86_64 macOS");
+        },
+        Paired::Pe64Aarch64 => parse_quote! {
+            #[cfg(not(all(
+                target_os = "linux",
+                target_env = "gnu",
+                target_arch = "aarch64",
+                target_pointer_width = "64",
+            )))]
+            compile_error!("these AArch64 Winelib bindings require aarch64-unknown-linux-gnu");
+        },
     };
     file.items.insert(0, header);
     format!(

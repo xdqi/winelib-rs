@@ -1,7 +1,7 @@
 //! Select PE32 or PE64 declarations and lower them for a 64-bit host process.
 pub(crate) use crate::projection::Mode;
 use crate::projection::Types;
-use crate::{render, Import, Paired, Target};
+use crate::{render_paired, Import, Paired, Target};
 use std::collections::BTreeSet;
 use syn::{parse_quote, Attribute, Field, Item};
 
@@ -130,7 +130,7 @@ pub(super) fn lower_paired(
     }
     file.items.extend(checks);
     // Natural i64/f64 alignment on x86-64 already matches Windows x86 and x64.
-    let code = render(file, Target::X86_64);
+    let code = render_paired(file, width);
     Ok(Guest {
         code,
         names,

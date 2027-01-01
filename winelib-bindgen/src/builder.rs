@@ -187,8 +187,9 @@ impl Bindgen {
             if self.target.is_some_and(|t| Ok(t) != backend.parse()) {
                 return Err("explicit binding target conflicts with the application".into());
             }
-            if backend == "x86_64" && is_macos_pe64_target() {
-                let changed = app::write_pe64_builder(self, memory)?;
+            if let Some(width) = paired_pe64_for_backend(backend) {
+                let use_low_mem = is_linux_aarch64_target();
+                let changed = app::write_pe64_builder(self, backend, memory, width, use_low_mem)?;
                 println!("cargo::rustc-cfg=winelib_pe64");
                 return Ok(changed);
             }
@@ -214,12 +215,12 @@ impl Bindgen {
                 .join("bindings.rs"),
         };
         if (self.guest32 || app.as_ref().is_some_and(|a| a.width == crate::Paired::Pe32))
-            && target != Target::X86_64
+            && !matches!(target, Target::X86_64 | Target::Aarch64)
         {
-            return Err("Win32 guest bindings require a Linux x86-64 consumer".into());
+            return Err("Win32 guest bindings require a 64-bit consumer".into());
         }
-        if app.is_some() && target != Target::X86_64 {
-            return Err("paired guest bindings require an x86-64 consumer".into());
+        if app.is_some() && !matches!(target, Target::X86_64 | Target::Aarch64) {
+            return Err("paired guest bindings require a 64-bit consumer".into());
         }
         if (!self.implementations.is_empty() || !self.typed.is_empty())
             && self.com_outputs.is_none()
@@ -338,6 +339,7 @@ impl Bindgen {
                     let guest_name = match width {
                         crate::Paired::Pe32 => "Win32 x86 guest",
                         crate::Paired::Pe64 => "Win64 PE64 guest",
+                        crate::Paired::Pe64Aarch64 => "Win64 AArch64 PE64 guest",
                     };
                     return Err(format!("missing {name} for {guest_name}").into());
                 }
@@ -384,8 +386,22 @@ impl Bindgen {
     }
 }
 
-fn is_macos_pe64_target() -> bool {
+pub(super) fn is_macos_pe64_target() -> bool {
     env::var("TARGET").as_deref() == Ok("x86_64-apple-darwin")
+}
+
+pub(super) fn is_linux_aarch64_target() -> bool {
+    env::var("TARGET").as_deref() == Ok("aarch64-unknown-linux-gnu")
+}
+
+fn paired_pe64_for_backend(backend: &str) -> Option<crate::Paired> {
+    match backend {
+        "x86_64" if is_macos_pe64_target() || is_linux_aarch64_target() => {
+            Some(crate::Paired::Pe64)
+        }
+        "aarch64" if is_linux_aarch64_target() => Some(crate::Paired::Pe64Aarch64),
+        _ => None,
+    }
 }
 
 fn native_prelude(code: &mut String, selection: Option<(&str, &str)>) {
@@ -393,6 +409,17 @@ fn native_prelude(code: &mut String, selection: Option<(&str, &str)>) {
         code.push_str(&format!(
             r#"
 #[allow(unused_imports)] pub use ::winelib::native as mem;
+const _: () = assert!(::winelib::matches_selection({backend:?}, {memory:?}));
+"#
+        ));
+    }
+}
+
+fn low_mem_prelude(code: &mut String, selection: Option<(&str, &str)>) {
+    if let Some((backend, memory)) = selection {
+        code.push_str(&format!(
+            r#"
+#[allow(unused_imports)] pub use ::winelib::wow64 as mem;
 const _: () = assert!(::winelib::matches_selection({backend:?}, {memory:?}));
 "#
         ));
@@ -412,12 +439,18 @@ fn write_pair(
             guest::add_pointer(&mut code, true);
             code.push_str("\n#[allow(unused_imports)] pub use ::winelib::wow64 as mem;\n");
         }
-        crate::Paired::Pe64 => {
+        crate::Paired::Pe64 | crate::Paired::Pe64Aarch64 => {
             if with_errors {
                 guest::add_errors(&mut code, true);
             }
             if selection.is_some() {
-                native_prelude(&mut code, selection);
+                if app.use_low_mem {
+                    low_mem_prelude(&mut code, selection);
+                } else {
+                    native_prelude(&mut code, selection);
+                }
+            } else if app.use_low_mem {
+                code.push_str("\n#[allow(unused_imports)] pub use ::winelib::wow64 as mem;\n");
             } else {
                 code.push_str("\n#[allow(unused_imports)] pub use ::winelib::native as mem;\n");
             }
@@ -426,7 +459,7 @@ fn write_pair(
     app.register(&pe, &code);
     let ext = match app.width {
         crate::Paired::Pe32 => "pe32",
-        crate::Paired::Pe64 => "pe64",
+        crate::Paired::Pe64 | crate::Paired::Pe64Aarch64 => "pe64",
     };
     let header_base = app.header_path.as_deref().unwrap_or(output);
     if let Some(parent) = header_base.parent().filter(|p| !p.as_os_str().is_empty()) {

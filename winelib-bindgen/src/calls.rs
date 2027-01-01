@@ -20,19 +20,19 @@ impl Slot {
         match (self, width) {
             (Self::Integer(name), _) => name,
             (Self::Pointer, Paired::Pe32) => "ptr32",
-            (Self::Pointer, Paired::Pe64) => "ptr64",
+            (Self::Pointer, Paired::Pe64 | Paired::Pe64Aarch64) => "ptr64",
         }
     }
 }
 
 pub(crate) fn reply_header(width: Paired) -> String {
     let raw = include_str!("reply.h.in");
-    match width {
-        Paired::Pe32 => raw.to_owned(),
-        Paired::Pe64 => raw
-            .replace("WINELIB_WOW64_REPLY_V2", "WINELIB_PE64_REPLY_V4")
+    if width.is_64() {
+        raw.replace("WINELIB_WOW64_REPLY_V2", "WINELIB_PE64_REPLY_V4")
             .replace("sizeof(void *) == 4", "sizeof(void *) == 8")
-            .replace("\"PE32 reply v2\"", "\"PE64 reply v4\""),
+            .replace("\"PE32 reply v2\"", "\"PE64 reply v4\"")
+    } else {
+        raw.to_owned()
     }
 }
 
@@ -149,10 +149,7 @@ fn method(
         }
     };
     let signature = encodings.join(",");
-    let proto = match width {
-        Paired::Pe32 => "wow64-v2",
-        Paired::Pe64 => "pe64-v4",
-    };
+    let proto = width.proto_tag();
     let tag = tag(format!(
         "{proto}:{name}:{lib}!{export}({signature})->{encoding}"
     ));
@@ -163,7 +160,11 @@ fn method(
     let doc = match width {
         Paired::Pe32 => "Dispatch a Windows call through the paired PE32 bridge on this thread.",
         Paired::Pe64 => "Dispatch a Windows call through the paired PE64 bridge on this thread.",
+        Paired::Pe64Aarch64 => {
+            "Dispatch a Windows call through the paired AArch64 PE64 bridge on this thread."
+        }
     };
+    let require = syn::Ident::new(width.require_fn(), name.span());
     let rust = parse_quote! {
         #[doc = #doc]
         /// The result is the API's own return value. A bridge failure aborts.
@@ -173,6 +174,7 @@ fn method(
         /// affinity, callback registration and guest memory lifetimes.
         #[allow(non_snake_case, clippy::too_many_arguments, clippy::type_complexity)]
         pub unsafe fn #name(#inputs) #ret {
+            ::winelib::thread::#require();
             let __reply = #call;
             #value
         }
@@ -235,7 +237,9 @@ pub(super) fn generate(
     if methods.is_empty() {
         return Err(match width {
             Paired::Pe32 => "wow64 requires at least one Win32 function".into(),
-            Paired::Pe64 => "pe64 requires at least one Windows function".into(),
+            Paired::Pe64 | Paired::Pe64Aarch64 => {
+                "pe64 requires at least one Windows function".into()
+            }
         });
     }
     let host = parse_quote! { #(#methods)* };
