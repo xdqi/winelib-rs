@@ -221,7 +221,19 @@ pub fn implement(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// active Winelib scope and stack pair; delivery can terminate the process.
 #[proc_macro_attribute]
 pub fn wow64_callback(attr: TokenStream, item: TokenStream) -> TokenStream {
-    callback::expand(attr, item)
+    callback::expand(attr, item, callback::CallbackKind::Pe32)
+}
+
+/// Declare a paired PE64 (`x86_64` / ARM64EC) callback as `#[winelib::callback]`.
+#[proc_macro_attribute]
+pub fn pe64_callback(attr: TokenStream, item: TokenStream) -> TokenStream {
+    callback::expand(attr, item, callback::CallbackKind::Pe64)
+}
+
+/// Declare a paired pure ARM64 PE64 (`aarch64`) callback as `#[winelib::callback]`.
+#[proc_macro_attribute]
+pub fn aarch64_callback(attr: TokenStream, item: TokenStream) -> TokenStream {
+    callback::expand(attr, item, callback::CallbackKind::Aarch64)
 }
 
 /// Declare a native Windows callback as `#[winelib::callback]`.
@@ -272,7 +284,7 @@ pub fn native_main(attr: TokenStream, item: TokenStream) -> TokenStream {
 pub fn dual_main(attr: TokenStream, item: TokenStream) -> TokenStream {
     entry(attr, item, EntryKind::Dual)
 }
-/// Enter an x86-64 macOS Rust application through its generated PE64 bridge.
+/// Enter a paired PE64 (`x86_64` / ARM64EC) Rust application through its generated PE64 bridge.
 ///
 /// Use `#[winelib::main] fn main()` in the final application. Generate the
 /// bindings with `winelib_bindgen::builder().write()` or `app().write()` in
@@ -283,12 +295,27 @@ pub fn pe64_main(attr: TokenStream, item: TokenStream) -> TokenStream {
     entry(attr, item, EntryKind::Pe64)
 }
 
+/// Enter a paired pure ARM64 (`aarch64`) Rust application through its generated PE64 bridge.
+#[proc_macro_attribute]
+pub fn aarch64_main(attr: TokenStream, item: TokenStream) -> TokenStream {
+    entry(attr, item, EntryKind::Aarch64)
+}
+
+/// Export a 3-way Linux ARM64 dual-target entry point (`fn main() -> winelib::Launch`)
+/// for `WINELIB_TARGET=dual` on `aarch64-unknown-linux-gnu`.
+#[proc_macro_attribute]
+pub fn dual_arm64_main(attr: TokenStream, item: TokenStream) -> TokenStream {
+    entry(attr, item, EntryKind::DualArm64)
+}
+
 #[derive(Clone, Copy)]
 enum EntryKind {
     Native,
     Wow64,
     Dual,
+    DualArm64,
     Pe64,
+    Aarch64,
 }
 
 fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
@@ -350,10 +377,43 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
                 [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
             };
         },
+        EntryKind::DualArm64 => quote! {
+            include!(concat!(env!("OUT_DIR"), "/winelib.rs"));
+            #[cfg(not(test))]
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn winelib_dual_select(code_out: *mut i32) -> i32 {
+                unsafe { ::winelib::dual::select(main, code_out) }
+            }
+            #[cfg(not(test))]
+            #[unsafe(no_mangle)]
+            pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
+                unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
+                    unsafe {
+                        ::winelib::dual::start_pe64(
+                            data,
+                            __WINELIB_WIN64_TAG,
+                            __WINELIB_WIN64_COUNT,
+                            __WINELIB_AARCH64_TAG,
+                            __WINELIB_AARCH64_COUNT,
+                            main,
+                        )
+                    }
+                }
+                [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
+            };
+            #[cfg(not(test))]
+            #[unsafe(no_mangle)]
+            pub static __wine_unix_call_wow64_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
+                unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
+                    unsafe { ::winelib::dual::start_wow64(data, __WINELIB_TAG, __WINELIB_COUNT, main) }
+                }
+                [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
+            };
+        },
         EntryKind::Pe64 => quote! {
             #[allow(unexpected_cfgs)]
             #[cfg(not(winelib_pe64))]
-            ::core::compile_error!("macOS x86_64 requires winelib-bindgen bindings (builder().write() or app().write())");
+            ::core::compile_error!("paired PE64 target requires winelib-bindgen bindings (builder().write() or app().write())");
             #[allow(unexpected_cfgs)]
             #[cfg(winelib_app)]
             include!(concat!(env!("OUT_DIR"), "/winelib.rs"));
@@ -366,6 +426,26 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
             pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
                 unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
                     unsafe { ::winelib::wow64::start_pe64(data, __WINELIB_TAG, __WINELIB_COUNT, main) }
+                }
+                [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
+            };
+        },
+        EntryKind::Aarch64 => quote! {
+            #[allow(unexpected_cfgs)]
+            #[cfg(not(winelib_pe64))]
+            ::core::compile_error!("paired aarch64 target requires winelib-bindgen bindings (builder().write() or app().write())");
+            #[allow(unexpected_cfgs)]
+            #[cfg(winelib_app)]
+            include!(concat!(env!("OUT_DIR"), "/winelib.rs"));
+            #[allow(unexpected_cfgs)]
+            #[cfg(winelib_pe64)]
+            include!(concat!(env!("OUT_DIR"), "/winelib_pe64.rs"));
+            #[allow(unexpected_cfgs)]
+            #[cfg(all(not(test), winelib_pe64))]
+            #[unsafe(no_mangle)]
+            pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
+                unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
+                    unsafe { ::winelib::wow64::start_aarch64(data, __WINELIB_TAG, __WINELIB_COUNT, main) }
                 }
                 [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
             };
@@ -461,29 +541,43 @@ fn project(record: &mut syn::ExprStruct) -> syn::Result<()> {
     Ok(())
 }
 
-/// Select the `win32` specialization of `#[winelib::for_abi(win32, win64)]`.
+/// Select the `win32` specialization of `#[winelib::for_abi(win32, win64, aarch64)]`.
 ///
 /// On i386 and WoW64 the selected sibling module is available as `api`.
 /// A function `make` becomes `make::win32()`; an inline or `#[path = "..."]`
 /// module `m` becomes `m::win32`. Omitting the active ABI is a compile error.
 #[proc_macro_attribute]
 pub fn for_win32(attr: TokenStream, item: TokenStream) -> TokenStream {
-    specialize(attr, item, Some("win32"))
+    specialize(attr, item, &["win32"])
 }
-/// Select the `win64` specialization of `#[winelib::for_abi(win32, win64)]`.
+/// Select the `win64` specialization of `#[winelib::for_abi(win32, win64, aarch64)]`.
 ///
-/// On native x86-64 the selected sibling module is available as `api`.
-/// A function `make` becomes `make::win64()`; an inline or `#[path = "..."]`
-/// module `m` becomes `m::win64`. Both i386 and WoW64 select `win32` instead.
+/// On `x86_64` (native or ARM64EC/macOS PE64) the selected sibling module is
+/// available as `api`. A function `make` becomes `make::win64()`; an inline or
+/// `#[path = "..."]` module `m` becomes `m::win64`.
 #[proc_macro_attribute]
 pub fn for_win64(attr: TokenStream, item: TokenStream) -> TokenStream {
-    specialize(attr, item, Some("win64"))
+    specialize(attr, item, &["win64"])
 }
-/// Emit all requested specializations of `#[winelib::for_abi(win32, win64)]`
-/// for `WINELIB_TARGET=dual`.
+/// Select the `aarch64` specialization of `#[winelib::for_abi(win32, win64, aarch64)]`.
+///
+/// On pure Linux ARM64 (`--target aarch64`) the selected sibling module is
+/// available as `api`.
+#[proc_macro_attribute]
+pub fn for_aarch64(attr: TokenStream, item: TokenStream) -> TokenStream {
+    specialize(attr, item, &["aarch64"])
+}
+/// Emit all requested specializations among `win32` and `win64` of
+/// `#[winelib::for_abi(...)]` for x86-64 `WINELIB_TARGET=dual`.
 #[proc_macro_attribute]
 pub fn for_dual(attr: TokenStream, item: TokenStream) -> TokenStream {
-    specialize(attr, item, None)
+    specialize(attr, item, &["win32", "win64"])
+}
+/// Emit all requested specializations among `win32`, `win64` and `aarch64` of
+/// `#[winelib::for_abi(...)]` for Linux ARM64 `WINELIB_TARGET=dual`.
+#[proc_macro_attribute]
+pub fn for_dual_arm64(attr: TokenStream, item: TokenStream) -> TokenStream {
+    specialize(attr, item, &["win32", "win64", "aarch64"])
 }
 
 fn extract_path_attr(
@@ -521,28 +615,26 @@ fn extract_path_attr(
     Ok((path, rest))
 }
 
-fn specialize(attr: TokenStream, item: TokenStream, selected: Option<&str>) -> TokenStream {
+fn specialize(attr: TokenStream, item: TokenStream, available: &[&str]) -> TokenStream {
     use syn::{punctuated::Punctuated, Ident, Item, Token};
     let labels = parse_macro_input!(attr with Punctuated::<Ident,Token![,]>::parse_terminated);
     let mut seen = std::collections::BTreeSet::new();
     for label in &labels {
-        if !(label == "win32" || label == "win64") || !seen.insert(label.to_string()) {
+        if !(label == "win32" || label == "win64" || label == "aarch64")
+            || !seen.insert(label.to_string())
+        {
             return Error::new_spanned(label, "unknown or duplicate Windows ABI")
                 .to_compile_error()
                 .into();
         }
     }
-    let chosen: Vec<&Ident> = if let Some(target) = selected {
-        let Some(label) = labels.iter().find(|l| *l == target) else {
-            return quote!(compile_error!("no requested Windows ABI is available");).into();
-        };
-        vec![label]
-    } else {
-        if labels.is_empty() {
-            return quote!(compile_error!("no requested Windows ABI is available");).into();
-        }
-        labels.iter().collect()
-    };
+    let chosen: Vec<&Ident> = labels
+        .iter()
+        .filter(|label| available.iter().any(|allowed| *label == allowed))
+        .collect();
+    if chosen.is_empty() {
+        return quote!(compile_error!("no requested Windows ABI is available");).into();
+    }
     match parse_macro_input!(item as Item) {
         Item::Fn(mut f) => {
             let name = f.sig.ident.clone();

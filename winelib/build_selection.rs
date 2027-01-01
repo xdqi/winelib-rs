@@ -27,29 +27,52 @@ pub fn resolve(
     target: Option<&str>,
     memory: Option<&str>,
 ) -> Result<(&'static str, &'static str), String> {
-    let (native, is_macos) = match rust_target {
-        None | Some("x86_64-unknown-linux-gnu") => ("x86_64", false),
-        Some("i686-unknown-linux-gnu") => ("i386", false),
-        Some("x86_64-apple-darwin") => ("x86_64", true),
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Host {
+        LinuxX86_64,
+        LinuxI686,
+        MacosX86_64,
+        LinuxAarch64,
+    }
+    let (native, host) = match rust_target {
+        None | Some("x86_64-unknown-linux-gnu") => ("x86_64", Host::LinuxX86_64),
+        Some("i686-unknown-linux-gnu") => ("i386", Host::LinuxI686),
+        Some("x86_64-apple-darwin") => ("x86_64", Host::MacosX86_64),
+        Some("aarch64-unknown-linux-gnu") => ("x86_64", Host::LinuxAarch64),
         Some(other) => {
             return Err(format!(
-                "unsupported Rust TARGET={other}; expected Linux GNU x86 or x86-64, or x86_64-apple-darwin"
+                "unsupported Rust TARGET={other}; expected Linux GNU x86, x86-64 or aarch64, or x86_64-apple-darwin"
             ))
         }
     };
     let target = match target.unwrap_or(native) {
         "wow64" => "wow64",
         "x86_64" => "x86_64",
-        t if is_macos => {
+        "aarch64" if host == Host::LinuxAarch64 => "aarch64",
+        t if host == Host::MacosX86_64 => {
             return Err(format!(
                 "WINELIB_TARGET={t} is not supported on x86_64-apple-darwin; macOS currently supports x86_64 (PE64 bridge) and wow64 (PE32 bridge)"
+            ))
+        }
+        "i386" if host == Host::LinuxAarch64 => {
+            return Err(
+                "WINELIB_TARGET=i386 is not supported on aarch64-unknown-linux-gnu; use wow64 for 32-bit Windows DLLs"
+                    .into(),
+            )
+        }
+        "aarch64" => {
+            return Err(format!(
+                "WINELIB_TARGET=aarch64 requires Rust TARGET=aarch64-unknown-linux-gnu{}",
+                rust_target
+                    .map(|t| format!(" (got {t})"))
+                    .unwrap_or_default()
             ))
         }
         "i386" => "i386",
         "dual" => "dual",
         other => {
             return Err(format!(
-                "unsupported WINELIB_TARGET={other:?}; expected x86_64, i386, wow64 or dual"
+                "unsupported WINELIB_TARGET={other:?}; expected x86_64, aarch64, i386, wow64 or dual"
             ))
         }
     };
@@ -60,17 +83,25 @@ pub fn resolve(
             ));
         }
     }
-    let default = if matches!(target, "wow64" | "dual") {
+    let default = if host == Host::LinuxAarch64 || matches!(target, "wow64" | "dual") {
         "mixed"
     } else {
         "native"
     };
-    let memory = match (target, memory.unwrap_or(default)) {
-        ("i386" | "x86_64", "native") => "native",
-        ("wow64" | "dual", "mixed") => "mixed",
-        ("x86_64" | "wow64" | "dual", "low31") => "low31",
-        ("x86_64" | "wow64" | "dual", "low32") => "low32",
-        (_, other) => {
+    let memory = match (host, target, memory.unwrap_or(default)) {
+        (Host::LinuxAarch64, _, "mixed") => "mixed",
+        (Host::LinuxAarch64, _, "low31") => "low31",
+        (Host::LinuxAarch64, _, "low32") => "low32",
+        (Host::LinuxAarch64, _, "native") => {
+            return Err(format!(
+                "WINELIB_MEMORY=\"native\" is not supported on aarch64-unknown-linux-gnu for WINELIB_TARGET={target}; use mixed, low31 or low32"
+            ))
+        }
+        (_, "i386" | "x86_64", "native") => "native",
+        (_, "wow64" | "dual", "mixed") => "mixed",
+        (_, "x86_64" | "wow64" | "dual", "low31") => "low31",
+        (_, "x86_64" | "wow64" | "dual", "low32") => "low32",
+        (_, _, other) => {
             return Err(format!(
                 "unsupported WINELIB_MEMORY={other:?} for WINELIB_TARGET={target}"
             ))
@@ -83,7 +114,7 @@ pub fn resolve(
 /// This is not the Rust pointer width when the backend is `wow64` or `dual`.
 pub fn pointer_width(target: &str) -> &'static str {
     match target {
-        "x86_64" => "64",
+        "x86_64" | "aarch64" => "64",
         "dual" => "dual",
         _ => "32",
     }
@@ -119,7 +150,7 @@ pub fn configure() -> (&'static str, &'static str) {
     for (key, values, selected) in [
         (
             "winelib_target",
-            r#""x86_64", "i386", "wow64", "dual""#,
+            r#""x86_64", "aarch64", "i386", "wow64", "dual""#,
             target,
         ),
         (
@@ -186,9 +217,34 @@ mod tests {
             ("wow64", "low32")
         );
         assert!(resolve(Some("x86_64-apple-darwin"), Some("wow64"), Some("native")).is_err());
-        for unsupported in ["i386", "dual", "other"] {
+        for unsupported in ["i386", "dual", "aarch64", "other"] {
             let err = resolve(Some("x86_64-apple-darwin"), Some(unsupported), None).unwrap_err();
             assert!(err.contains("is not supported on x86_64-apple-darwin"), "{err}");
         }
+        assert!(resolve(Some("x86_64-unknown-linux-gnu"), Some("aarch64"), None).is_err());
+        assert!(resolve(None, Some("aarch64"), None).is_err());
+    }
+
+    #[test]
+    fn resolves_linux_aarch64_targets() {
+        let host = Some("aarch64-unknown-linux-gnu");
+        assert_eq!(resolve(host, None, None).unwrap(), ("x86_64", "mixed"));
+        for target in ["x86_64", "aarch64", "wow64", "dual"] {
+            assert_eq!(resolve(host, Some(target), None).unwrap(), (target, "mixed"));
+            for mem in ["mixed", "low31", "low32"] {
+                assert_eq!(
+                    resolve(host, Some(target), Some(mem)).unwrap(),
+                    (target, mem)
+                );
+            }
+            let err = resolve(host, Some(target), Some("native")).unwrap_err();
+            assert!(err.contains("native"), "{err}");
+        }
+        let err = resolve(host, Some("i386"), None).unwrap_err();
+        assert!(err.contains("i386"), "{err}");
+        assert_eq!(pointer_width("x86_64"), "64");
+        assert_eq!(pointer_width("aarch64"), "64");
+        assert_eq!(pointer_width("wow64"), "32");
+        assert_eq!(pointer_width("dual"), "dual");
     }
 }

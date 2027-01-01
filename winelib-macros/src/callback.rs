@@ -1,10 +1,17 @@
-//! WoW64 callback expansion. Resolve aliases through target-side trait impls,
-//! not the spelling of the type seen by this proc macro.
+//! Paired bridge callback expansion. Resolve aliases through target-side trait
+//! impls, not the spelling of the type seen by this proc macro.
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{parse_macro_input, Error, FnArg, ItemFn, ReturnType};
 
-pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
+#[derive(Clone, Copy)]
+pub enum CallbackKind {
+    Pe32,
+    Pe64,
+    Aarch64,
+}
+
+pub fn expand(attr: TokenStream, item: TokenStream, kind: CallbackKind) -> TokenStream {
     parse_macro_input!(attr as syn::parse::Nothing);
     let ItemFn {
         attrs,
@@ -45,7 +52,29 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
         ReturnType::Type(_, ty) => quote!(#ty),
     };
     let signature = quote!(fn(#(#types),*) -> #ret);
-    let word = quote!(::winelib::wow64::__CallbackWord);
+    let (word, cb_elf, ad_elf, cb_macho, ad_macho) = match kind {
+        CallbackKind::Pe32 => (
+            quote!(::winelib::wow64::__CallbackWord),
+            "winelib_cb",
+            "winelib_ad",
+            "__DATA_CONST,__winelib_cb",
+            "__DATA,__winelib_ad",
+        ),
+        CallbackKind::Pe64 => (
+            quote!(::winelib::wow64::__CallbackWord64),
+            "winelib_cb64",
+            "winelib_ad64",
+            "__DATA_CONST,__winelib_cb64",
+            "__DATA,__winelib_ad64",
+        ),
+        CallbackKind::Aarch64 => (
+            quote!(::winelib::wow64::__CallbackWord64),
+            "winelib_cba64",
+            "winelib_ada64",
+            "__DATA_CONST,__winelib_cba64",
+            "__DATA,__winelib_ada64",
+        ),
+    };
     let indexes = 0..types.len();
     let call = quote!(__winelib_body(#(<#types as #word>::decode(__words[#indexes])?),*));
     let call = if unsafety.is_some() {
@@ -67,8 +96,8 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                     <#ret as #word>::KIND, &[#(<#types as #word>::KIND),*],
                 );
             #[cfg_attr(not(test), used)]
-            #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA_CONST,__winelib_cb"))]
-            #[cfg_attr(not(target_os = "macos"), unsafe(link_section = "winelib_cb"))]
+            #[cfg_attr(target_os = "macos", unsafe(link_section = #cb_macho))]
+            #[cfg_attr(not(target_os = "macos"), unsafe(link_section = #cb_elf))]
             static __INFO: ::winelib::wow64::__CallbackDescriptor = __RECORD;
 
             unsafe fn __winelib_invoke(
@@ -94,8 +123,8 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             // Keep relocations out of the read-only descriptor section. Linkers
             // need not give these two sections the same relative order.
             #[cfg_attr(not(test), used)]
-            #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__winelib_ad"))]
-            #[cfg_attr(not(target_os = "macos"), unsafe(link_section = "winelib_ad"))]
+            #[cfg_attr(target_os = "macos", unsafe(link_section = #ad_macho))]
+            #[cfg_attr(not(target_os = "macos"), unsafe(link_section = #ad_elf))]
             static __ADAPTER: ::winelib::wow64::__CallbackAdapter = unsafe {
                 ::winelib::wow64::__CallbackAdapter::new(&__INFO, __RECORD, __winelib_invoke)
             };

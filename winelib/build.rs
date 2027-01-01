@@ -20,7 +20,7 @@ fn main() {
     assert!(version.status.success());
     println!("cargo::rustc-check-cfg=cfg(winelib_allocator_ext)");
     let version = String::from_utf8_lossy(&version.stdout);
-    if matches!(target, "wow64" | "dual") && version.contains("-nightly") {
+    if (matches!(target, "wow64" | "dual") || memory == "mixed") && version.contains("-nightly") {
         println!("cargo::rustc-cfg=winelib_nightly");
         // Newer nightlies split off the still-unstable allocator extensions.
         if version
