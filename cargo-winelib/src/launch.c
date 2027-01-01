@@ -338,7 +338,6 @@ void winelib_enter_wine(int wow64)
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <link.h>
-#include <openssl/sha.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -347,6 +346,94 @@ void winelib_enter_wine(int wow64)
 #include <sys/stat.h>
 #include <limits.h>
 #include <unistd.h>
+#ifdef WINELIB_BUILTIN_SHA256
+#define SHA256_DIGEST_LENGTH 32
+static void winelib_sha256_block(uint32_t h[8], const unsigned char b[64])
+{
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+        0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+        0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+        0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+        0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+        0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+        0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+        0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+    };
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) {
+        w[i] = ((uint32_t)b[i * 4] << 24) | ((uint32_t)b[i * 4 + 1] << 16) |
+               ((uint32_t)b[i * 4 + 2] << 8) | (uint32_t)b[i * 4 + 3];
+    }
+    for (int i = 16; i < 64; ++i) {
+        uint32_t s0 = ((w[i - 15] >> 7) | (w[i - 15] << 25)) ^
+                      ((w[i - 15] >> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >> 3);
+        uint32_t s1 = ((w[i - 2] >> 17) | (w[i - 2] << 15)) ^
+                      ((w[i - 2] >> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h[0], bb = h[1], c = h[2], d = h[3];
+    uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 64; ++i) {
+        uint32_t S1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+        uint32_t S0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
+        uint32_t maj = (a & bb) ^ (a & c) ^ (bb & c);
+        uint32_t t2 = S0 + maj;
+        hh = g; g = f; f = e; e = d + t1;
+        d = c; c = bb; bb = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += bb; h[2] += c; h[3] += d;
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+
+static int winelib_sha256(const void *data, size_t len, unsigned char out[32])
+{
+    uint32_t h[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+    };
+    const unsigned char *p = (const unsigned char *)data;
+    size_t rem = len;
+    while (rem >= 64) {
+        winelib_sha256_block(h, p);
+        p += 64;
+        rem -= 64;
+    }
+    unsigned char tail[128];
+    memset(tail, 0, sizeof(tail));
+    if (rem) memcpy(tail, p, rem);
+    tail[rem] = 0x80u;
+    size_t pad = rem < 56 ? 64 : 128;
+    uint64_t bits = (uint64_t)len * 8ULL;
+    for (int i = 0; i < 8; ++i)
+        tail[pad - 1 - (size_t)i] = (unsigned char)(bits >> (i * 8));
+    winelib_sha256_block(h, tail);
+    if (pad == 128) winelib_sha256_block(h, tail + 64);
+    for (int i = 0; i < 8; ++i) {
+        out[i * 4] = (unsigned char)(h[i] >> 24);
+        out[i * 4 + 1] = (unsigned char)(h[i] >> 16);
+        out[i * 4 + 2] = (unsigned char)(h[i] >> 8);
+        out[i * 4 + 3] = (unsigned char)h[i];
+    }
+    return 1;
+}
+#else
+#include <openssl/sha.h>
+static int winelib_sha256(const void *data, size_t len, unsigned char out[SHA256_DIGEST_LENGTH])
+{
+    return SHA256((const unsigned char *)data, len, out) != NULL;
+}
+#endif
 
 struct artifact {
     const char *name;
@@ -356,6 +443,12 @@ struct artifact {
     ino_t ino;
 };
 #include "launch.h"
+#ifndef UNIX_ARCH_DIR
+#define UNIX_ARCH_DIR "x86_64-unix"
+#endif
+#ifndef PAIRED_LAUNCH
+#define PAIRED_LAUNCH WOW64
+#endif
 #ifndef SINGLE_ELF
 #include "ntdll.h"
 #endif
@@ -364,7 +457,7 @@ struct artifact {
 #endif
 #ifdef SINGLE_ELF
 #include <sys/auxv.h>
-#if !WOW64
+#if !defined(WINELIB_NO_NATIVE_SPEC) && !WOW64
 extern const char __wine_spec_pe_header[];
 #define NATIVE_PE_HEADER (((uintptr_t)__wine_spec_pe_header + 65535UL) & ~65535UL)
 #endif
@@ -374,8 +467,10 @@ static void *image;
 static int ready;
 #ifdef DUAL
 static int wine_started;
+#ifndef WINELIB_NO_NATIVE_SPEC
 static int dual_wow64;
-#ifndef SINGLE_ELF
+#endif
+#if !defined(SINGLE_ELF) && defined(BRIDGE_LINK_TARGET)
 static char *bridge_dir;
 static char *bridge_link;
 #endif
@@ -391,16 +486,18 @@ static int check_files(const char *dir)
         int fd = open(f->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd < 0) return 0;
         struct stat st;
-        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+            (uintmax_t)st.st_size > (uintmax_t)SIZE_MAX) {
             close(fd);
             return 0;
         }
-        void *data = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        size_t map_len = (size_t)st.st_size;
+        void *data = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
         close(fd);
         if (data == MAP_FAILED) return 0;
         unsigned char digest[SHA256_DIGEST_LENGTH];
-        int ok = SHA256(data, st.st_size, digest) != NULL;
-        munmap(data, st.st_size);
+        int ok = winelib_sha256(data, map_len, digest);
+        munmap(data, map_len);
 #ifdef SINGLE_ELF
         if (dir && !i) {
             struct stat self;
@@ -416,10 +513,10 @@ static int check_files(const char *dir)
             f->ino = st.st_ino;
         }
     }
-#if defined(DUAL) && !defined(SINGLE_ELF)
+#if defined(DUAL) && !defined(SINGLE_ELF) && defined(BRIDGE_LINK_TARGET)
     if (dir) {
-        if (asprintf(&bridge_dir, "%s/x86_64-unix", dir) < 0 ||
-            asprintf(&bridge_link, "%s/x86_64-unix/winelib_bridge.so", dir) < 0)
+        if (asprintf(&bridge_dir, "%s/%s", dir, UNIX_ARCH_DIR) < 0 ||
+            asprintf(&bridge_link, "%s/%s/%s", dir, UNIX_ARCH_DIR, BRIDGE_LINK_NAME) < 0)
             return 0;
     }
     struct stat dir_st, link_st, target_st;
@@ -457,7 +554,7 @@ static int mapped(const ElfW(Phdr) *load, uintptr_t addr, uintptr_t last,
         if (end <= cursor) continue;
         if (start > cursor) break;
         uintptr_t next = end < last + 1 ? end : last + 1;
-#if !WOW64
+#if !defined(WINELIB_NO_NATIVE_SPEC) && !WOW64
         /* Native Wine installs the PE header in the spec's .init padding.
          * This is not Rust code or data. No exception before Wine starts. */
 #ifdef DUAL
@@ -571,7 +668,11 @@ int winelib_recheck_image(void)
 
 void winelib_enter_wine(int wow64)
 {
+#ifndef WINELIB_NO_NATIVE_SPEC
     dual_wow64 = wow64 != 0;
+#else
+    (void)wow64;
+#endif
     wine_started = 1;
 }
 #endif
@@ -627,10 +728,17 @@ int main(int argc, char **argv)
     int exit_code = 1;
     int choice = select_fn(&exit_code);
     if (choice == 0) return exit_code;
+#ifdef DUAL_ARM64
+    if (choice < 1 || choice > 3) {
+        fprintf(stderr, "winelib: dual backend selection failed\n");
+        return 1;
+    }
+#else
     if (choice != 1 && choice != 2) {
         fprintf(stderr, "winelib: dual backend selection failed\n");
         return 1;
     }
+#endif
     if (!is_single_threaded()) {
         fprintf(stderr, "winelib: dual selection must not leave background threads running\n");
         return 1;
@@ -640,7 +748,7 @@ int main(int argc, char **argv)
         return 1;
     }
     int wow64 = choice == 2;
-    void *nt = winelib_load_ntdll("x86_64-unix");
+    void *nt = winelib_load_ntdll(UNIX_ARCH_DIR);
     if (!nt) return 1;
     void (*init)(int, char **) = dlsym(nt, "__wine_main");
     if (!init) {
@@ -648,13 +756,23 @@ int main(int argc, char **argv)
         return 1;
     }
     char **args = calloc((size_t)argc + 2, sizeof(char *));
+#ifdef DUAL_ARM64
+    if (!args || setenv("WINELOADERNOEXEC", "1", 1) ||
+        setenv("WINEDLLPATH", dir, 1) ||
+        (wow64 && setenv("WINEARCH", "wow64", 0))) return 1;
+    args[0] = argv[0];
+    args[1] = strdup(files[choice].path);
+#else
     if (!args || setenv("WINELOADERNOEXEC", "1", 1) ||
         (wow64 && (setenv("WINEARCH", "wow64", 0) || setenv("WINEDLLPATH", dir, 1)))) return 1;
     args[0] = argv[0];
     args[1] = strdup(files[wow64].path);
+#endif
     if (!args[1]) return 1;
     for (int i = 1; i < argc; ++i) args[i + 1] = argv[i];
+#ifndef WINELIB_NO_NATIVE_SPEC
     dual_wow64 = wow64;
+#endif
     ready = 1;
     wine_started = 1;
     init(argc + 1, args);
@@ -671,7 +789,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "winelib: missing or substituted application artifacts\n");
         return 1;
     }
-    void *nt = winelib_load_ntdll("x86_64-unix");
+    void *nt = winelib_load_ntdll(UNIX_ARCH_DIR);
     if (!nt) return 1;
     void (*init)(int, char **) = dlsym(nt, "__wine_main");
     if (!init) {
@@ -689,9 +807,9 @@ int main(int argc, char **argv)
     }
     char **args = calloc((size_t)argc + 2, sizeof(char *));
     if (!args || setenv("WINELOADERNOEXEC", "1", 1) ||
-        (WOW64 && setenv("WINEDLLPATH", dir, 1))) return 1;
+        (PAIRED_LAUNCH && setenv("WINEDLLPATH", dir, 1))) return 1;
     args[0] = argv[0];
-    args[1] = strdup(files[WOW64].path);
+    args[1] = strdup(files[PAIRED_LAUNCH].path);
     if (!args[1]) return 1;
     for (int i = 1; i < argc; ++i) args[i + 1] = argv[i];
     ready = 1;

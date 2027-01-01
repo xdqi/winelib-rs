@@ -17,9 +17,28 @@ const TARGET: &str = "WINELIB_TARGET";
 const MEMORY: &str = "WINELIB_MEMORY";
 
 #[cfg(target_os = "macos")]
-const HOST_TARGET: Option<&str> = Some("x86_64-apple-darwin");
-#[cfg(not(target_os = "macos"))]
-const HOST_TARGET: Option<&str> = None;
+const DEFAULT_HOST_TARGET: Option<&str> = Some("x86_64-apple-darwin");
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const DEFAULT_HOST_TARGET: Option<&str> = Some("aarch64-unknown-linux-gnu");
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "linux", target_arch = "aarch64")
+)))]
+const DEFAULT_HOST_TARGET: Option<&str> = None;
+
+pub fn normalize_host_target(host: Option<&str>) -> Result<Option<&'static str>> {
+    match host {
+        None => Ok(DEFAULT_HOST_TARGET),
+        Some("aarch64" | "aarch64-unknown-linux-gnu") => Ok(Some("aarch64-unknown-linux-gnu")),
+        Some("x86_64" | "x86_64-unknown-linux-gnu") => Ok(Some("x86_64-unknown-linux-gnu")),
+        Some("i686" | "i686-unknown-linux-gnu") => Ok(Some("i686-unknown-linux-gnu")),
+        Some("x86_64-apple-darwin") => Ok(Some("x86_64-apple-darwin")),
+        Some(other) => Err(format!(
+            "unsupported --host-target {other:?}; expected x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, i686-unknown-linux-gnu or x86_64-apple-darwin"
+        )
+        .into()),
+    }
+}
 
 fn input(key: &str) -> Result<Option<String>> {
     env::var_os(key)
@@ -62,21 +81,24 @@ pub struct Selection {
     pub target: &'static str,
     pub memory: &'static str,
     pub laa: bool,
+    pub host_target: Option<&'static str>,
 }
 
 impl Selection {
     pub fn discover(
         manifest: &Path,
         lock: &str,
+        host_target: Option<&str>,
         target: Option<&str>,
         memory: Option<&str>,
         laa: Option<bool>,
     ) -> Result<(Self, Value)> {
+        let host = normalize_host_target(host_target)?;
         // An explicit backend resets *both* inputs, even if the development
         // selection has the same target. Pass overrides to the probe so a
         // conflicting force=true cannot silently undo them in the real build.
         let (target, memory) = if target.is_some() {
-            let (t, m) = resolve(HOST_TARGET, target, memory)?;
+            let (t, m) = resolve(host, target, memory)?;
             (Some(t.to_owned()), Some(m.to_owned()))
         } else {
             (input(TARGET)?, memory.map(str::to_owned).or(input(MEMORY)?))
@@ -120,7 +142,8 @@ impl Selection {
             }
         }
         Ok((
-            Self::new(
+            Self::new_for_host(
+                host,
                 effective_target.as_deref(),
                 effective_memory.as_deref(),
                 laa,
@@ -129,8 +152,18 @@ impl Selection {
         ))
     }
 
+    #[cfg(test)]
     fn new(target: Option<&str>, memory: Option<&str>, laa: Option<bool>) -> Result<Self> {
-        let (target, memory) = resolve(HOST_TARGET, target, memory)?;
+        Self::new_for_host(DEFAULT_HOST_TARGET, target, memory, laa)
+    }
+
+    pub(crate) fn new_for_host(
+        host_target: Option<&'static str>,
+        target: Option<&str>,
+        memory: Option<&str>,
+        laa: Option<bool>,
+    ) -> Result<Self> {
+        let (target, memory) = resolve(host_target, target, memory)?;
         let laa = match (target, memory, laa) {
             ("wow64" | "dual", "mixed", value) => value.unwrap_or(true),
             ("wow64" | "dual", "low31", Some(true)) | ("wow64" | "dual", "low32", Some(false)) => {
@@ -148,6 +181,7 @@ impl Selection {
             target,
             memory,
             laa,
+            host_target,
         })
     }
 
@@ -159,26 +193,95 @@ impl Selection {
         matches!(self.target, "wow64" | "dual")
     }
 
+    pub fn is_macos(self) -> bool {
+        self.host_target == Some("x86_64-apple-darwin")
+    }
+
     pub fn is_macos_pe64(self) -> bool {
-        cfg!(target_os = "macos") && self.target == "x86_64"
+        self.is_macos() && self.target == "x86_64"
+    }
+
+    pub fn is_linux_arm64(self) -> bool {
+        self.host_target == Some("aarch64-unknown-linux-gnu")
+    }
+
+    pub fn is_arm64_pe64(self) -> bool {
+        self.is_linux_arm64() && matches!(self.target, "x86_64" | "aarch64")
+    }
+
+    pub fn is_arm64_dual(self) -> bool {
+        self.is_linux_arm64() && self.target == "dual"
+    }
+
+    pub fn is_pe64(self) -> bool {
+        self.is_macos_pe64() || self.is_arm64_pe64()
+    }
+
+    pub fn has_pe64_unix(self) -> bool {
+        self.is_pe64() || self.is_arm64_dual()
+    }
+
+    pub fn is_cross(self) -> bool {
+        let native_triple = if cfg!(target_os = "macos") {
+            "x86_64-apple-darwin"
+        } else if cfg!(target_arch = "aarch64") {
+            "aarch64-unknown-linux-gnu"
+        } else if cfg!(target_arch = "x86") {
+            "i686-unknown-linux-gnu"
+        } else {
+            "x86_64-unknown-linux-gnu"
+        };
+        match self.host_target {
+            Some(t) => {
+                t != native_triple
+                    && !(native_triple == "x86_64-unknown-linux-gnu"
+                        && t == "i686-unknown-linux-gnu")
+            }
+            None => false,
+        }
     }
 
     pub fn arch(self) -> Target {
-        if self.target == "i386" {
+        if self.is_linux_arm64() {
+            Target::Aarch64
+        } else if self.target == "i386" {
             Target::I386
         } else {
             Target::X86_64
         }
     }
 
-    pub fn rust_triple(self) -> &'static str {
-        #[cfg(target_os = "macos")]
-        {
-            "x86_64-apple-darwin"
+    pub fn unix_arch_dir(self) -> &'static str {
+        match self.arch() {
+            Target::I386 => "i386-unix",
+            Target::X86_64 => "x86_64-unix",
+            Target::Aarch64 => "aarch64-unix",
         }
-        #[cfg(not(target_os = "macos"))]
-        {
+    }
+
+    pub fn rust_triple(self) -> &'static str {
+        if self.is_macos() {
+            "x86_64-apple-darwin"
+        } else {
             self.arch().triple()
+        }
+    }
+
+    pub fn host_cc(self) -> String {
+        if self.is_linux_arm64() && self.is_cross() {
+            env::var("CC_aarch64_unknown_linux_gnu")
+                .or_else(|_| env::var("WINELIB_AARCH64_CC"))
+                .unwrap_or_else(|_| "aarch64-linux-gnu-gcc".into())
+        } else {
+            "cc".into()
+        }
+    }
+
+    pub fn host_nm(self) -> String {
+        if self.is_linux_arm64() && self.is_cross() {
+            env::var("WINELIB_AARCH64_NM").unwrap_or_else(|_| "aarch64-linux-gnu-nm".into())
+        } else {
+            "nm".into()
         }
     }
 
@@ -192,6 +295,15 @@ impl Selection {
 
     pub fn configure(self, cmd: &mut Command) {
         cmd.env(TARGET, self.target).env(MEMORY, self.memory);
+        if self.is_linux_arm64()
+            && self.is_cross()
+            && env::var_os("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER").is_none()
+        {
+            cmd.env(
+                "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER",
+                self.host_cc(),
+            );
+        }
     }
 
     pub fn marker(self) -> String {
@@ -199,11 +311,15 @@ impl Selection {
     }
 
     pub fn check_artifact(self, file: &Path) -> Result<bool> {
-        self.check_symbols(file, self.target == "wow64" || self.is_macos_pe64(), false)
+        self.check_symbols(
+            file,
+            self.target == "wow64" || self.is_pe64() || self.is_arm64_dual(),
+            false,
+        )
     }
 
     pub fn check_symbols(self, file: &Path, dynamic: bool, linked: bool) -> Result<bool> {
-        let mut cmd = Command::new("nm");
+        let mut cmd = Command::new(self.host_nm());
         #[cfg(not(target_os = "macos"))]
         if dynamic {
             cmd.arg("-D");
@@ -215,12 +331,9 @@ impl Selection {
         let lines: Vec<&str> = symbols
             .lines()
             .map(|line| {
-                #[cfg(target_os = "macos")]
-                {
+                if self.is_macos() {
                     line.strip_prefix('_').unwrap_or(line)
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
+                } else {
                     line
                 }
             })
@@ -240,20 +353,23 @@ impl Selection {
         if self.has_wow64() && !lines.contains(&"__wine_unix_call_wow64_funcs") {
             return Err("missing WoW64 Unix table; use #[winelib::main]".into());
         }
-        if self.is_macos_pe64() && !lines.contains(&"__wine_unix_call_funcs") {
+        if self.has_pe64_unix() && !lines.contains(&"__wine_unix_call_funcs") {
             return Err("missing PE64 Unix table; use #[winelib::main]".into());
         }
         if self.is_dual() {
             if !lines.contains(&"winelib_dual_select") {
                 return Err("missing dual selection entry; use #[winelib::main]".into());
             }
-            let rust_entry = if linked { "winelib_rust_main" } else { "main" };
-            if !lines.contains(&rust_entry) {
-                return Err(
-                    format!("missing dual Rust entry {rust_entry}; use #[winelib::main]").into(),
-                );
+            if !self.is_arm64_dual() {
+                let rust_entry = if linked { "winelib_rust_main" } else { "main" };
+                if !lines.contains(&rust_entry) {
+                    return Err(
+                        format!("missing dual Rust entry {rust_entry}; use #[winelib::main]")
+                            .into(),
+                    );
+                }
             }
-        } else if self.target != "wow64" && !self.is_macos_pe64() && !lines.contains(&"main") {
+        } else if self.target != "wow64" && !self.is_pe64() && !lines.contains(&"main") {
             return Err("missing native main; use #[winelib::main]".into());
         }
         Ok(!markers.is_empty())
@@ -314,6 +430,35 @@ mod tests {
         assert!(wow.has_wow64());
         assert!(!wow.laa);
         assert!(!wow.is_macos_pe64());
+    }
+
+    #[test]
+    fn linux_arm64_selection_policy_and_triples() {
+        let host = normalize_host_target(Some("aarch64-unknown-linux-gnu")).unwrap();
+        let default = Selection::new_for_host(host, None, None, None).unwrap();
+        assert_eq!(default.target, "x86_64");
+        assert_eq!(default.memory, "mixed");
+        assert!(default.is_linux_arm64());
+        assert!(default.is_pe64());
+        assert!(default.has_pe64_unix());
+        assert_eq!(default.arch(), Target::Aarch64);
+        assert_eq!(default.rust_triple(), "aarch64-unknown-linux-gnu");
+        assert_eq!(default.unix_arch_dir(), "aarch64-unix");
+
+        for target in ["x86_64", "aarch64", "wow64", "dual"] {
+            let sel = Selection::new_for_host(host, Some(target), None, None).unwrap();
+            assert_eq!(sel.memory, "mixed");
+            assert_eq!(sel.has_wow64(), matches!(target, "wow64" | "dual"));
+            assert_eq!(sel.is_pe64(), matches!(target, "x86_64" | "aarch64"));
+            assert_eq!(sel.has_pe64_unix(), matches!(target, "x86_64" | "aarch64" | "dual"));
+            assert_eq!(sel.is_arm64_dual(), target == "dual");
+            assert!(Selection::new_for_host(host, Some(target), Some("native"), None).is_err());
+        }
+        assert!(Selection::new_for_host(host, Some("i386"), None, None).is_err());
+        assert!(Selection::new_for_host(host, Some("aarch64"), Some("mixed"), Some(true)).is_err());
+        let dual_low31 = Selection::new_for_host(host, Some("dual"), Some("low31"), None).unwrap();
+        assert!(!dual_low31.laa);
+        assert_eq!(dual_low31.base(), Some(0x3100_0000));
     }
 
     #[cfg(target_os = "macos")]

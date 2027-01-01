@@ -10,15 +10,47 @@ use std::{collections::BTreeSet, fmt::Write, fs, path::Path};
 mod wire;
 use wire::{__CallbackDescriptor as Descriptor, kind};
 
-pub fn generate(so: &Path, stage: &Path) -> Result<()> {
-    generate_for(so, stage, false)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallbackSection {
+    /// PE32 (`wow64` and `dual` WoW64 side): `winelib_cb` / `winelib_ad`.
+    Pe32,
+    /// PE64 (`x86_64` on macOS/ARM64EC and `dual` Win64 side): `winelib_cb64` / `winelib_ad64`.
+    Pe64,
+    /// Pure ARM64 PE64 (`aarch64` and ARM64 `dual` AArch64 side): `winelib_cba64` / `winelib_ada64`.
+    Aarch64,
 }
 
-pub fn generate_for(object: &Path, out: &Path, pe64: bool) -> Result<()> {
+impl CallbackSection {
+    pub fn is_pe64(self) -> bool {
+        !matches!(self, Self::Pe32)
+    }
+
+    fn elf_names(self) -> (&'static [u8], &'static [u8]) {
+        match self {
+            Self::Pe32 => (b"winelib_cb", b"winelib_ad"),
+            Self::Pe64 => (b"winelib_cb64", b"winelib_ad64"),
+            Self::Aarch64 => (b"winelib_cba64", b"winelib_ada64"),
+        }
+    }
+
+    fn macho_names(self) -> (&'static [u8], &'static [u8]) {
+        match self {
+            Self::Pe32 => (b"__winelib_cb", b"__winelib_ad"),
+            Self::Pe64 => (b"__winelib_cb64", b"__winelib_ad64"),
+            Self::Aarch64 => (b"__winelib_cba64", b"__winelib_ada64"),
+        }
+    }
+}
+
+pub fn generate(so: &Path, stage: &Path) -> Result<()> {
+    generate_for(so, stage, CallbackSection::Pe32)
+}
+
+pub fn generate_for(object: &Path, out: &Path, section: CallbackSection) -> Result<()> {
     let image = fs::read(object)?;
-    let records =
-        discover(&image).map_err(|e| format!("{}: WoW64 callbacks: {e}", object.display()))?;
-    fs::write(out.join("callbacks.h"), render(&records, pe64)?)?;
+    let records = discover(&image, section)
+        .map_err(|e| format!("{}: Winelib callbacks: {e}", object.display()))?;
+    fs::write(out.join("callbacks.h"), render(&records, section.is_pe64())?)?;
     Ok(())
 }
 
@@ -26,13 +58,13 @@ fn section<'a>(data: &'a [u8], sh: &[u8]) -> Result<&'a [u8]> {
     range(data, wide(sh, 24), wide(sh, 32))
 }
 
-fn discover(image: &[u8]) -> Result<Vec<Descriptor>> {
+fn discover(image: &[u8], kind_sec: CallbackSection) -> Result<Vec<Descriptor>> {
     if image.starts_with(b"\x7fELF") {
-        discover_elf(image)
+        discover_elf(image, kind_sec)
     } else if image.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {
-        discover_macho(image)
+        discover_macho(image, kind_sec)
     } else {
-        Err("expected a linked x86-64 ELF or Mach-O image".into())
+        Err("expected a linked 64-bit ELF or Mach-O image".into())
     }
 }
 
@@ -43,7 +75,8 @@ fn macho_name(field: &[u8]) -> &[u8] {
     }
 }
 
-fn discover_macho(macho: &[u8]) -> Result<Vec<Descriptor>> {
+fn discover_macho(macho: &[u8], kind_sec: CallbackSection) -> Result<Vec<Descriptor>> {
+    let (cb_name, ad_name) = kind_sec.macho_names();
     if macho.len() < 32
         || word(macho, 0) != 0xfeed_facf
         || word(macho, 4) != 0x0100_0007
@@ -105,10 +138,14 @@ fn discover_macho(macho: &[u8]) -> Result<Vec<Descriptor>> {
                 let offset = u64::from(word(s, 48));
                 let align = word(s, 52);
 
-                let (slot, expected_seg, writable) = match (sect_segname, sectname) {
-                    (b"__DATA_CONST", b"__winelib_cb") => (&mut descriptors, b"__DATA_CONST".as_slice(), false),
-                    (b"__DATA", b"__winelib_ad") => (&mut adapters, b"__DATA".as_slice(), true),
-                    _ => continue,
+                let (slot, expected_seg, writable) = if sect_segname == b"__DATA_CONST"
+                    && sectname == cb_name
+                {
+                    (&mut descriptors, b"__DATA_CONST".as_slice(), false)
+                } else if sect_segname == b"__DATA" && sectname == ad_name {
+                    (&mut adapters, b"__DATA".as_slice(), true)
+                } else {
+                    continue;
                 };
                 let prot_ok = if writable {
                     initprot & 4 == 0 && initprot & 2 != 0
@@ -134,12 +171,23 @@ fn discover_macho(macho: &[u8]) -> Result<Vec<Descriptor>> {
         cursor += cmdsize;
     }
 
-    let data = descriptors.ok_or("missing __winelib_cb section")?;
-    let routes = adapters.ok_or("missing __winelib_ad section")?;
+    let data = descriptors.ok_or_else(|| {
+        format!(
+            "missing {} section",
+            String::from_utf8_lossy(cb_name)
+        )
+    })?;
+    let routes = adapters.ok_or_else(|| {
+        format!(
+            "missing {} section",
+            String::from_utf8_lossy(ad_name)
+        )
+    })?;
     decode(data, routes)
 }
 
-fn discover_elf(elf: &[u8]) -> Result<Vec<Descriptor>> {
+fn discover_elf(elf: &[u8], kind_sec: CallbackSection) -> Result<Vec<Descriptor>> {
+    let (cb_name, ad_name) = kind_sec.elf_names();
     let programs: Vec<_> = loads(elf)?.collect();
     if half(elf, 58) != 64 || half(elf, 60) >= 0xff00 {
         return Err("invalid ELF section table".into());
@@ -161,10 +209,12 @@ fn discover_elf(elf: &[u8]) -> Result<Vec<Descriptor>> {
             .iter()
             .position(|&b| b == 0)
             .ok_or("unterminated section name")?];
-        let (slot, flags) = match name {
-            b"winelib_cb" => (&mut descriptors, 2),
-            b"winelib_ad" => (&mut adapters, 3),
-            _ => continue,
+        let (slot, flags) = if name == cb_name {
+            (&mut descriptors, 2)
+        } else if name == ad_name {
+            (&mut adapters, 3)
+        } else {
+            continue;
         };
         let va = wide(sh, 16);
         let offset = wide(sh, 24);
@@ -193,8 +243,18 @@ fn discover_elf(elf: &[u8]) -> Result<Vec<Descriptor>> {
         }
         *slot = Some(section(elf, sh)?);
     }
-    let data = descriptors.ok_or("missing winelib_cb section")?;
-    let routes = adapters.ok_or("missing winelib_ad section")?;
+    let data = descriptors.ok_or_else(|| {
+        format!(
+            "missing {} section",
+            String::from_utf8_lossy(cb_name)
+        )
+    })?;
+    let routes = adapters.ok_or_else(|| {
+        format!(
+            "missing {} section",
+            String::from_utf8_lossy(ad_name)
+        )
+    })?;
     decode(data, routes)
 }
 
@@ -396,7 +456,7 @@ mod tests {
     fn linked_sections_must_be_present_bounded_and_correctly_mapped() {
         std::hint::black_box(&EMPTY);
         let mut elf = fs::read(std::env::current_exe().unwrap()).unwrap();
-        assert_eq!(discover(&elf).unwrap(), [Descriptor::ANCHOR]);
+        assert_eq!(discover(&elf, CallbackSection::Pe32).unwrap(), [Descriptor::ANCHOR]);
         let shoff = wide(&elf, 40) as usize;
         let strings = section(&elf, &elf[shoff + 64 * half(&elf, 62)..]).unwrap();
         let find = |name: &[u8]| {
@@ -416,7 +476,10 @@ mod tests {
         let mut reject = |at: usize, bytes: &[u8]| {
             let old = elf[at..at + bytes.len()].to_owned();
             elf[at..at + bytes.len()].copy_from_slice(bytes);
-            assert!(discover(&elf).is_err(), "accepted mutation at {at:#x}");
+            assert!(
+                discover(&elf, CallbackSection::Pe32).is_err(),
+                "accepted mutation at {at:#x}"
+            );
             elf[at..at + bytes.len()].copy_from_slice(&old);
         };
         reject(32, &u64::MAX.to_le_bytes()); // program table overflow
@@ -498,7 +561,8 @@ mod macho_tests {
         buf[at..at + name.len()].copy_from_slice(name);
     }
 
-    fn sample_macho() -> (Vec<u8>, Descriptor) {
+    fn sample_macho(kind_sec: CallbackSection) -> (Vec<u8>, Descriptor) {
+        let (cb_name, ad_name) = kind_sec.macho_names();
         let mut record = [0u8; wire::SIZE];
         record[..4].copy_from_slice(&wire::VERSION.to_le_bytes());
         record[5] = 1;
@@ -527,8 +591,8 @@ mod macho_tests {
         put_u32(&mut macho, 96, 1); // nsects
         put_u32(&mut macho, 100, 0x10); // SG_READ_ONLY
 
-        // section_64 #0: __winelib_cb at offset 104
-        put_name(&mut macho, 104, b"__winelib_cb");
+        // section_64 #0: callback descriptors at offset 104
+        put_name(&mut macho, 104, cb_name);
         put_name(&mut macho, 120, b"__DATA_CONST");
         put_u64(&mut macho, 136, 0x1000); // addr
         put_u64(&mut macho, 144, (wire::SIZE * 2) as u64); // size
@@ -548,19 +612,19 @@ mod macho_tests {
         put_u32(&mut macho, 248, 1); // nsects
         put_u32(&mut macho, 252, 0); // flags
 
-        // section_64 #1: __winelib_ad at offset 256
-        put_name(&mut macho, 256, b"__winelib_ad");
+        // section_64 #1: callback adapters at offset 256
+        put_name(&mut macho, 256, ad_name);
         put_name(&mut macho, 272, b"__DATA");
         put_u64(&mut macho, 288, 0x2000); // addr
         put_u64(&mut macho, 296, ((wire::SIZE + 16) * 2) as u64); // size
         put_u32(&mut macho, 304, 0x2000); // offset
         put_u32(&mut macho, 308, 3); // log2 align = 8 bytes
 
-        // Payload for __winelib_cb
+        // Payload for callback descriptors
         macho[0x1000..0x1000 + wire::SIZE].copy_from_slice(&record);
         macho[0x1000 + wire::SIZE..0x1000 + 2 * wire::SIZE].copy_from_slice(&Descriptor::ANCHOR.0);
 
-        // Payload for __winelib_ad (pointer + descriptor + pointer)
+        // Payload for callback adapters (pointer + descriptor + pointer)
         let stride = wire::SIZE + 16;
         macho[0x2000 + 8..0x2000 + 8 + wire::SIZE].copy_from_slice(&record);
         macho[0x2000 + stride + 8..0x2000 + stride + 8 + wire::SIZE]
@@ -571,20 +635,32 @@ mod macho_tests {
 
     #[test]
     fn discovers_valid_macho_and_rejects_malformed_segments() {
-        let (mut macho, rec) = sample_macho();
-        assert_eq!(discover(&macho).unwrap(), [rec, Descriptor::ANCHOR]);
+        for kind_sec in [
+            CallbackSection::Pe32,
+            CallbackSection::Pe64,
+            CallbackSection::Aarch64,
+        ] {
+            let (mut macho, rec) = sample_macho(kind_sec);
+            assert_eq!(discover(&macho, kind_sec).unwrap(), [rec, Descriptor::ANCHOR]);
+            let other = match kind_sec {
+                CallbackSection::Pe32 => CallbackSection::Pe64,
+                CallbackSection::Pe64 => CallbackSection::Pe32,
+                CallbackSection::Aarch64 => CallbackSection::Pe64,
+            };
+            assert!(discover(&macho, other).is_err());
 
-        // MH_EXECUTE and strictly read-only __DATA_CONST (initprot=1, flags=0) are valid.
-        put_u32(&mut macho, 12, 2);
-        put_u32(&mut macho, 92, 1);
-        put_u32(&mut macho, 100, 0);
-        assert_eq!(discover(&macho).unwrap(), [rec, Descriptor::ANCHOR]);
+            // MH_EXECUTE and strictly read-only __DATA_CONST (initprot=1, flags=0) are valid.
+            put_u32(&mut macho, 12, 2);
+            put_u32(&mut macho, 92, 1);
+            put_u32(&mut macho, 100, 0);
+            assert_eq!(discover(&macho, kind_sec).unwrap(), [rec, Descriptor::ANCHOR]);
+        }
 
-        let (base, _) = sample_macho();
+        let (base, _) = sample_macho(CallbackSection::Pe32);
         let reject = |mutate: &dyn Fn(&mut Vec<u8>)| {
             let mut bad = base.clone();
             mutate(&mut bad);
-            assert!(discover(&bad).is_err());
+            assert!(discover(&bad, CallbackSection::Pe32).is_err());
         };
 
         reject(&|b| b.truncate(31));

@@ -24,6 +24,7 @@ fn patch(elf: &mut [u8], target: Target) -> Result<()> {
     let (class, machine, width, sh_size) = match target {
         Target::I386 => (1, 3, 4, 40),
         Target::X86_64 => (2, 62, 8, 64),
+        Target::Aarch64 => return Err("aarch64 does not use native SONAME patching".into()),
     };
     let header = range(elf, 0, 64)?;
     if &header[..4] != b"\x7fELF"
@@ -36,6 +37,7 @@ fn patch(elf: &mut [u8], target: Target) -> Result<()> {
     let number = |bytes: &[u8], at| match target {
         Target::I386 => u64::from(word(bytes, at)),
         Target::X86_64 => wide(bytes, at),
+        Target::Aarch64 => unreachable!(),
     };
     // e_entry, e_phoff and e_shoff are the only variable-width fields
     // in the ELF header. The section table starts with two u32 fields,
@@ -129,12 +131,14 @@ fn patch_ctors(elf: &mut [u8], target: Target) -> Result<()> {
     let (class, machine, width, phentsize, phentsize_at, phnum_at) = match target {
         Target::I386 => (1, 3, 4, 32, 42, 44),
         Target::X86_64 => (2, 62, 8, 56, 54, 56),
+        Target::Aarch64 => return Err("aarch64 does not use native constructor patching".into()),
     };
     // p_type, then p_flags (64-bit only), then p_offset; p_filesz follows
     // p_vaddr and p_paddr.
     let (offset_at, size_at) = match target {
         Target::I386 => (4, 16),
         Target::X86_64 => (8, 32),
+        Target::Aarch64 => unreachable!(),
     };
     let header = range(elf, 0, 64)?;
     if &header[..4] != b"\x7fELF"
@@ -148,6 +152,7 @@ fn patch_ctors(elf: &mut [u8], target: Target) -> Result<()> {
     let number = |bytes: &[u8], at| match target {
         Target::I386 => u64::from(word(bytes, at)),
         Target::X86_64 => wide(bytes, at),
+        Target::Aarch64 => unreachable!(),
     };
     let count = half(header, phnum_at);
     let table = range(elf, number(header, 24 + width), (phentsize * count) as u64)?;
@@ -247,10 +252,12 @@ mod tests {
         let (width, phentsize, phentsize_at, phnum_at, offset_at, size_at) = match target {
             Target::I386 => (4, 32, 42, 44, 4usize, 16usize),
             Target::X86_64 => (8, 56, 54, 56, 8, 32),
+            Target::Aarch64 => unreachable!(),
         };
         let (class, machine) = match target {
             Target::I386 => (1u8, 3usize),
             Target::X86_64 => (2, 62),
+            Target::Aarch64 => unreachable!(),
         };
         let stride = 2 * width;
         let mut elf = vec![0; 64 + phentsize + stride * (tags.len() + 1)];
@@ -280,6 +287,7 @@ mod tests {
         let (width, phentsize) = match target {
             Target::I386 => (4, 32),
             Target::X86_64 => (8, 56),
+            Target::Aarch64 => unreachable!(),
         };
         let start = 64 + phentsize;
         let mut out = Vec::new();
@@ -288,10 +296,12 @@ mod tests {
             let tag = match target {
                 Target::I386 => u64::from(word(elf, row)),
                 Target::X86_64 => wide(elf, row),
+                Target::Aarch64 => unreachable!(),
             };
             let value = match target {
                 Target::I386 => u64::from(word(elf, row + width)),
                 Target::X86_64 => wide(elf, row + width),
+                Target::Aarch64 => unreachable!(),
             };
             out.push(tag);
             assert_eq!(value, 0x1000 + i as u64, "values must not change");

@@ -417,12 +417,13 @@ int main(int argc, char **argv)
     return 1;
 }
 #else
-/* Linux x86-64 entry for a WoW64 application. All bootstrap storage lives
- * until process exit, including while Wine runs thread and DLL teardown. */
+/* Linux entry for a paired WoW64 or PE64 application. All bootstrap storage
+ * lives until process exit, including while Wine runs thread and DLL teardown. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -433,7 +434,22 @@ int main(int argc, char **argv)
 #include "boot.h"
 #include "ntdll.h"
 
+#ifdef WINELIB_PE64
+extern int (*const __wine_unix_call_funcs[3])(void *);
+#define WINELIB_HOST_FUNCS __wine_unix_call_funcs
+#ifndef WINELIB_PE_SUBDIR
+#define WINELIB_PE_SUBDIR "x86_64-windows"
+#endif
+#else
 extern int (*const __wine_unix_call_wow64_funcs[3])(void *);
+#define WINELIB_HOST_FUNCS __wine_unix_call_wow64_funcs
+#ifndef WINELIB_PE_SUBDIR
+#define WINELIB_PE_SUBDIR "i386-windows"
+#endif
+#endif
+#ifndef UNIX_ARCH_DIR
+#define UNIX_ARCH_DIR "x86_64-unix"
+#endif
 extern const unsigned char guest_begin[], guest_end[];
 #ifdef CONSTRAINED
 extern int winelib_prepare_image(void);
@@ -445,20 +461,42 @@ static int owned(const void *addr, void *base)
     return dladdr(addr, &info) && info.dli_fbase == base;
 }
 
+static struct binding *alloc_binding_page(void)
+{
+#ifdef MAP_32BIT
+    struct binding *b = mmap(NULL, sizeof(*b), PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (b != MAP_FAILED && (uintptr_t)b && (uintptr_t)b <= INT32_MAX) return b;
+    if (b != MAP_FAILED) munmap(b, sizeof(*b));
+#endif
+#ifdef MAP_FIXED_NOREPLACE
+    for (uintptr_t addr = 0x6ff00000UL; addr >= 0x10000000UL; addr -= 0x10000UL) {
+        struct binding *b = mmap((void *)addr, sizeof(*b), PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (b != MAP_FAILED) {
+            if ((uintptr_t)b == addr && (uintptr_t)b <= INT32_MAX) return b;
+            munmap(b, sizeof(*b));
+        }
+    }
+#endif
+    return NULL;
+}
+
 static const struct ticket *bind_application(void)
 {
     Dl_info owner;
-    if (!dladdr(bind_application, &owner) || !owned(__wine_unix_call_wow64_funcs, owner.dli_fbase))
+    if (!dladdr((const void *)(uintptr_t)bind_application, &owner) ||
+        !owned(WINELIB_HOST_FUNCS, owner.dli_fbase))
         return NULL;
     for (int i = 0; i < 3; i++)
-        if (!owned(__wine_unix_call_wow64_funcs[i], owner.dli_fbase)) return NULL;
+        if (!owned((const void *)(uintptr_t)WINELIB_HOST_FUNCS[i], owner.dli_fbase))
+            return NULL;
 
     /* Only a locator and a per-launch nonce cross the file boundary. The
      * full 64-bit table handle stays in this process, also for mixed PIE. */
-    struct binding *b = mmap(NULL, sizeof(*b), PROT_READ | PROT_WRITE,
-                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
-    if (b == MAP_FAILED || !(uintptr_t)b || (uintptr_t)b > INT32_MAX) return NULL;
-    b->table = (uintptr_t)__wine_unix_call_wow64_funcs;
+    struct binding *b = alloc_binding_page();
+    if (!b) return NULL;
+    b->table = (uintptr_t)WINELIB_HOST_FUNCS;
     b->ticket.version = 1;
     b->ticket.page = (uintptr_t)b;
     if (getrandom(b->ticket.nonce, sizeof(b->ticket.nonce), 0) != sizeof(b->ticket.nonce) ||
@@ -519,21 +557,46 @@ int main(int argc, char **argv)
 #endif
     const struct ticket *ticket = bind_application();
     if (!ticket) {
-        fputs("winelib: cannot bind the WoW64 application table\n", stderr);
+        fputs("winelib: cannot bind the application table\n", stderr);
         return 1;
     }
     int fd = prepare_guest(ticket);
     if (fd < 0) {
-        perror("winelib: cannot prepare locked PE32 memfd");
+        perror("winelib: cannot prepare locked PE memfd");
         return 1;
+    }
+    if (!getenv("WINEDLLPATH")) {
+        char *exe_real = realpath("/proc/self/exe", NULL);
+        if (exe_real) {
+            char *slash = strrchr(exe_real, '/');
+            if (slash) {
+                if (slash == exe_real) slash[1] = 0;
+                else *slash = 0;
+                char dll_dir[PATH_MAX];
+                struct stat st;
+                const char *dsep = !strcmp(exe_real, "/") ? "" : "/";
+                if (snprintf(dll_dir, sizeof(dll_dir), "%s%s" WINELIB_PE_SUBDIR, exe_real, dsep) < (int)sizeof(dll_dir) &&
+                    !stat(dll_dir, &st) && S_ISDIR(st.st_mode)) {
+                    if (setenv("WINEDLLPATH", exe_real, 0)) {
+                        free(exe_real);
+                        return 1;
+                    }
+                }
+            }
+            free(exe_real);
+        }
     }
     /* The server opens our descriptor, not its own. */
     char **args = calloc((size_t)argc + 2, sizeof(*args));
     if (!args || asprintf(&args[1], "/proc/%ld/fd/%d", (long)getpid(), fd) < 0 ||
-        setenv("WINEARCH", "wow64", 0) || setenv("WINELOADERNOEXEC", "1", 1)) return 1;
+#ifndef WINELIB_PE64
+        setenv("WINEARCH", "wow64", 0) ||
+#endif
+        setenv("WINELOADERNOEXEC", "1", 1))
+        return 1;
     args[0] = argv[0];
     for (int i = 1; i < argc; ++i) args[i + 1] = argv[i];
-    void *nt = winelib_load_ntdll("x86_64-unix");
+    void *nt = winelib_load_ntdll(UNIX_ARCH_DIR);
     if (!nt) return 1;
     void (*init)(int, char **) = dlsym(nt, "__wine_main");
     if (!init) {

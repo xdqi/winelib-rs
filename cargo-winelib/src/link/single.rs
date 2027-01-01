@@ -7,6 +7,7 @@ pub fn single(dir: &Path, name: &str, archive: &Path, selection: Selection) -> R
     let mode = match target {
         Target::I386 => "-m32",
         Target::X86_64 => "-m64",
+        Target::Aarch64 => return Err("aarch64 does not use native single-ELF linking".into()),
     };
 
     extract_entry(dir, archive, selection)?;

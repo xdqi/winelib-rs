@@ -243,6 +243,7 @@ pub(crate) fn build_spec(
     let mode = match target {
         Target::I386 => ("--32", "-m32"),
         Target::X86_64 => ("--64", "-m64"),
+        Target::Aarch64 => return Err("aarch64 does not use native Wine spec assembly".into()),
     };
     check(
         Command::new("as")

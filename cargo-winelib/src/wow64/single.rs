@@ -1,6 +1,6 @@
 //! Link the Rust staticlib twice: first discover callbacks, then embed the
-//! matching PE32 and check the final ELF before publishing either artifact.
-use super::{check, check_exe, check_pe64_exe, image, Selection};
+//! matching PE and check the final ELF/Mach-O before publishing either artifact.
+use super::{check, check_pe_exe, image, PeArch, Selection};
 use crate::{manifest, Result};
 use image::{half, range, word};
 use std::{fs, path::Path, process::Command};
@@ -11,7 +11,7 @@ pub(super) fn package(
     archive: &Path,
     selection: Selection,
     mut guest: Command,
-    pe64: bool,
+    pe_arch: PeArch,
 ) -> Result<()> {
     fs::write(stage.join("host.c"), include_str!("host.c"))?;
     fs::write(stage.join("ntdll.h"), include_str!("../ntdll.h"))?;
@@ -21,34 +21,54 @@ pub(super) fn package(
     if selection.base().is_some() {
         image::single_verifier(stage, selection)?;
     }
+    let pe64 = pe_arch.is_pe64();
+    let section = pe_arch.callback_section();
     // host.c locates the runtime Wine's ntdll.so itself; nothing is linked
     // against a build-time Wine.
     #[cfg(not(target_os = "macos"))]
     let link = |out: &Path, offset: usize| -> Result<()> {
-        if pe64 {
-            return Err("PE64 single packaging is only supported on macOS".into());
+        let arm64 = selection.is_linux_arm64();
+        if pe64 && !arm64 {
+            return Err("PE64 single packaging on Linux requires aarch64-unknown-linux-gnu".into());
         }
-        let mut cmd = Command::new("cc");
-        cmd.current_dir(stage)
-            .args([
-                "-m64",
-                "-std=c11",
-                "-O2",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-fPIE",
-                "-pie",
-                "-Wl,-z,relro,-z,now,-z,defs",
-            ])
-            .arg(format!("-DTICKET_OFFSET={offset}u"));
+        let mut cmd = Command::new(selection.host_cc());
+        cmd.current_dir(stage);
+        if !arm64 {
+            cmd.arg("-m64");
+        }
+        cmd.args([
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fPIE",
+            "-pie",
+            "-Wl,-z,relro,-z,now,-z,defs,-z,separate-code",
+        ])
+        .arg(format!("-DTICKET_OFFSET={offset}u"))
+        .arg(format!(
+            "-DUNIX_ARCH_DIR={}",
+            image::c_string(selection.unix_arch_dir().as_bytes())
+        ))
+        .arg(format!(
+            "-DWINELIB_PE_SUBDIR={}",
+            image::c_string(pe_arch.subdir().as_bytes())
+        ));
+        if pe64 {
+            cmd.arg("-DWINELIB_PE64");
+        }
         if let Some(base) = selection.base() {
             cmd.arg(format!("-Wl,-Ttext-segment={base:#x}")).args([
                 "-DCONSTRAINED",
                 "-Wl,--export-dynamic-symbol=winelib_verify_image_v3",
                 "verify.c",
-                "-lcrypto",
             ]);
+            if arm64 {
+                cmd.arg("-DWINELIB_BUILTIN_SHA256");
+            } else {
+                cmd.arg("-lcrypto");
+            }
         }
         check(
             cmd.args(["host.c", "guest.S"])
@@ -122,20 +142,16 @@ pub(super) fn package(
     let first = stage.join("discovery");
     fs::write(&template, [])?;
     link(&first, 0)?;
-    manifest::generate_for(&first, stage, pe64)?;
+    manifest::generate_for(&first, stage, section)?;
     check(&mut guest)?;
-    if pe64 {
-        check_pe64_exe(&template)?;
-    } else {
-        check_exe(&template, selection.laa)?;
-    }
+    check_pe_exe(&template, pe_arch, selection.laa)?;
     let offset = ticket_offset(&fs::read(template)?)?;
     let output = stage.join("app").join(format!("{name}.dll"));
     link(&output, offset)?;
     image::check_single(&output, selection)?;
     let final_dir = stage.join("final");
     fs::create_dir(&final_dir)?;
-    manifest::generate_for(&output, &final_dir, pe64)?;
+    manifest::generate_for(&output, &final_dir, section)?;
     if fs::read(stage.join("callbacks.h"))? != fs::read(final_dir.join("callbacks.h"))? {
         return Err("Winelib callback manifest changed after embedding PE".into());
     }

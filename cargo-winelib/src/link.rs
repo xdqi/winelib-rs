@@ -16,6 +16,7 @@ pub fn relocatable(target: Target) -> Command {
     let emulation = match target {
         Target::I386 => "elf_i386",
         Target::X86_64 => "elf_x86_64",
+        Target::Aarch64 => unreachable!("aarch64 does not use native .exe.so relocatable linking"),
     };
     ld.args(["-m", emulation, "-r"]);
     ld
@@ -54,6 +55,7 @@ pub fn package(
     let mode = match target {
         Target::I386 => "-m32",
         Target::X86_64 => "-m64",
+        Target::Aarch64 => return Err("aarch64 does not use native .exe.so packaging".into()),
     };
     let spec = dir.join("spec.o");
     spec::build_spec(dir, target, &dir.join("entry.o"), &spec, "main")?;
@@ -109,10 +111,12 @@ fn wrapper(so: &str, target: Target) -> String {
             r#""$WINE_LIBDIR/$arch_dir/wine" "$WINE_LIBDIR/wine""#,
             r#""$root/bin/wine" "$root/lib/wine/wine" "$root/lib32/wine/wine" "$root/lib/i386-linux-gnu/wine/wine" "$root/lib/wine/i386-unix/wine" "$root/lib32/wine/i386-unix/wine" "$root/lib/i386-linux-gnu/wine/i386-unix/wine""#,
         ),
+        Target::Aarch64 => unreachable!("aarch64 does not use native .exe.so wrappers"),
     };
     let ntdll_subdirs = match target {
         Target::X86_64 => "lib/wine lib64/wine lib/x86_64-linux-gnu/wine",
         Target::I386 => "lib/wine lib32/wine lib/i386-linux-gnu/wine",
+        Target::Aarch64 => unreachable!("aarch64 does not use native .exe.so wrappers"),
     };
     format!(
         r#"#!/bin/sh

@@ -50,7 +50,7 @@ use std::{
 };
 use winelib_bindgen::Target;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "cargo winelib <build|run> [--target x86_64|i386|wow64|dual] [--memory native|mixed|low31|low32] [--single-elf] [--release] [--manifest-path PATH] [--frozen] [-- <args>...]\nPaired targets: [--dll PATH]... (WoW64/dual/macOS x86_64) [--large-address-aware|--no-large-address-aware] (WoW64/dual only)";
+const HELP: &str = "cargo winelib <build|run> [--target x86_64|aarch64|i386|wow64|dual] [--host-target TRIPLE] [--memory native|mixed|low31|low32] [--single-elf] [--release] [--manifest-path PATH] [--frozen] [-- <args>...]\nPaired targets: [--dll PATH]... (WoW64/dual/macOS x86_64/Linux ARM64) [--large-address-aware|--no-large-address-aware] (WoW64/dual only)";
 fn check(c: &mut Command) -> Result<()> {
     let status = c.status()?;
     if !status.success() {
@@ -81,6 +81,7 @@ fn run() -> Result<()> {
         _ => return Err(HELP.into()),
     };
     let mut manifest = PathBuf::from("Cargo.toml");
+    let mut host_target = None;
     let mut target = None;
     let mut memory = None;
     let mut laa = None;
@@ -96,11 +97,11 @@ fn run() -> Result<()> {
                 break;
             }
             "--manifest-path" => manifest = PathBuf::from(args.next().ok_or(HELP)?),
-            "--target" | "--memory" => {
-                let input = if arg == "--target" {
-                    &mut target
-                } else {
-                    &mut memory
+            "--host-target" | "--target" | "--memory" => {
+                let input = match arg.as_str() {
+                    "--host-target" => &mut host_target,
+                    "--target" => &mut target,
+                    _ => &mut memory,
                 };
                 if input.replace(args.next().ok_or(HELP)?).is_some() {
                     return Err(format!("duplicate {arg}").into());
@@ -122,20 +123,46 @@ fn run() -> Result<()> {
         }
     }
     let manifest = manifest.canonicalize()?;
-    let (selection, info) =
-        Selection::discover(&manifest, lock, target.as_deref(), memory.as_deref(), laa)?;
+    let (selection, info) = Selection::discover(
+        &manifest,
+        lock,
+        host_target.as_deref(),
+        target.as_deref(),
+        memory.as_deref(),
+        laa,
+    )?;
+    if cfg!(target_os = "macos") != selection.is_macos() {
+        return Err(format!(
+            "cannot cross-build for host target {} on this OS",
+            selection.rust_triple()
+        )
+        .into());
+    }
+    if launch && selection.is_cross() {
+        return Err(format!(
+            "cannot run cross-built {} artifacts on this host; use `cargo winelib build` and run on the target host",
+            selection.rust_triple()
+        )
+        .into());
+    }
     let arch = selection.arch();
     let wow64 = selection.target == "wow64";
-    let macos_pe64 = selection.is_macos_pe64();
-    let paired = wow64 || macos_pe64;
+    let pe64 = selection.is_pe64();
+    let paired = wow64 || pe64;
     let dual = selection.is_dual();
+    let arm64_dual = selection.is_arm64_dual();
     let has_wow64 = selection.has_wow64();
-    if has_wow64 {
-        options.validate_for(false)?;
-    } else if macos_pe64 {
-        options.validate_for(true)?;
+    if arm64_dual {
+        options.validate_for_dual_arm64()?;
+    } else if has_wow64 {
+        options.validate_for(wow64::PeArch::I386)?;
+    } else if pe64 {
+        options.validate_for(wow64::PeArch::for_single_target(selection))?;
     } else if !options.dlls.is_empty() {
-        return Err("--dll requires --target wow64, --target dual, or macOS --target x86_64".into());
+        return Err(
+            "--dll requires --target wow64, --target dual, macOS --target x86_64, or Linux ARM64"
+                .into(),
+        );
     }
     eprintln!(
         "Winelib selection: {}/{}",
@@ -169,23 +196,24 @@ fn run() -> Result<()> {
     if let Some(wine) = &wine {
         eprintln!("Wine: {}", wine.root.display());
     }
-    let root = Path::new(
+    let mut root = Path::new(
         info["target_directory"]
             .as_str()
             .ok_or("target directory")?,
     )
-    .join("winelib")
-    .join(if dual {
-        "dual"
+    .join("winelib");
+    if selection.is_linux_arm64() {
+        root = root.join("aarch64").join(selection.target);
+    } else if dual {
+        root = root.join("dual");
     } else if wow64 {
-        "wow64"
+        root = root.join("wow64");
     } else if arch == Target::I386 {
-        "i386"
-    } else {
-        ""
-    })
-    .join(if release { "release" } else { "debug" })
-    .join(name);
+        root = root.join("i386");
+    }
+    let root = root
+        .join(if release { "release" } else { "debug" })
+        .join(name);
     let mut cmd = selection::cargo(&manifest)?;
     selection.configure(&mut cmd);
     cmd.args([
@@ -212,7 +240,7 @@ fn run() -> Result<()> {
         )?)
     } else if paired {
         BackendTools::Wow64(wow64::Tools::configure(
-            &mut cmd, release, selection, single, macos_pe64,
+            &mut cmd, release, selection, single,
         )?)
     } else {
         cmd.args(["--crate-type", "staticlib"]);
@@ -222,7 +250,8 @@ fn run() -> Result<()> {
     let mut runtimes = std::collections::BTreeSet::new();
     let mut artifact = None;
     let mut out_dir = None;
-    let suffix = if paired && !single {
+    let use_cdylib = !single && (paired || arm64_dual);
+    let suffix = if use_cdylib {
         if cfg!(target_os = "macos") {
             ".dylib"
         } else {
@@ -259,7 +288,7 @@ fn run() -> Result<()> {
         }
     }
     if !runtimes.is_subset(&configured)
-        || ((has_wow64 || macos_pe64) && !configured.contains(&pkg["id"].to_string()))
+        || ((has_wow64 || pe64) && !configured.contains(&pkg["id"].to_string()))
     {
         return Err("missing Winelib selection in runtime or WoW64/dual build.rs; rebuild with a matching generator".into());
     }
@@ -285,7 +314,11 @@ fn run() -> Result<()> {
             BackendTools::Dual(tools) => {
                 tools.package(&staging, name, &artifact, out_dir.as_deref(), &options)?;
                 if !single {
-                    return wow64::publish_dual(&staging, &app, name);
+                    return if arm64_dual {
+                        wow64::publish_dual_arm64(&staging, &app)
+                    } else {
+                        wow64::publish_dual(&staging, &app, name)
+                    };
                 }
             }
             BackendTools::Wow64(tools) => {
@@ -315,30 +348,28 @@ fn run() -> Result<()> {
         return Err(error);
     }
     fs::remove_dir_all(staging)?;
-    let (launcher, wine_arch) = if single {
-        (
-            format!("{name}.dll"),
-            if dual {
-                "dual"
-            } else if wow64 {
-                "wow64"
-            } else {
-                arch.wine_arch()
-            },
-        )
+    let wine_arch = match selection.target {
+        "dual" => "dual",
+        "wow64" => "wow64",
+        "aarch64" => "aarch64",
+        "i386" => "win32",
+        _ => "win64",
+    };
+    let launcher = if single {
+        format!("{name}.dll")
     } else if dual {
-        ("launch".to_owned(), "dual")
-    } else if wow64 {
-        let path = if selection.base().is_some() {
+        "launch".to_owned()
+    } else if paired {
+        if selection.base().is_some() {
             "launch".to_owned()
         } else {
-            format!("i386-windows/{exe}")
-        };
-        (path, "wow64")
-    } else if macos_pe64 {
-        (format!("x86_64-windows/{exe}"), arch.wine_arch())
+            format!(
+                "{}/{exe}",
+                wow64::PeArch::for_single_target(selection).subdir()
+            )
+        }
     } else {
-        (exe, arch.wine_arch())
+        exe
     };
     println!("Winelib: {}", app.join(&launcher).display());
     if let Some(wine) = &wine {

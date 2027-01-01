@@ -24,13 +24,13 @@ pub(crate) fn loads(elf: &[u8]) -> Result<impl Iterator<Item = &[u8]>> {
     if elf.len() < 64
         || &elf[..7] != b"\x7fELF\x02\x01\x01"
         || !matches!(half(elf, 16), 2 | 3)
-        || half(elf, 18) != 62
+        || !matches!(half(elf, 18), 62 | 183)
         || word(elf, 20) != 1
         || half(elf, 52) != 64
         || half(elf, 54) != 56
         || half(elf, 56) == 0xffff
     {
-        return Err("expected a linked x86-64 ELF image".into());
+        return Err("expected a linked 64-bit ELF image".into());
     }
     let programs = range(elf, wide(elf, 32), (half(elf, 56) * 56) as u64)?;
     let (headers, _) = programs.as_chunks::<56>();
@@ -294,10 +294,10 @@ fn validate(file: &Path, selection: Selection, single: bool) -> Result<()> {
     if &header[..4] == &[0xcf, 0xfa, 0xed, 0xfe] {
         return validate_macho(file, selection, single);
     }
-    let (class, machine) = if selection.target == "i386" {
-        (1, 3)
-    } else {
-        (2, 62)
+    let (class, machine) = match selection.arch() {
+        winelib_bindgen::Target::I386 => (1, 3),
+        winelib_bindgen::Target::X86_64 => (2, 62),
+        winelib_bindgen::Target::Aarch64 => (2, 183),
     };
     let kind = if single && selection.base().is_some() {
         2
@@ -316,7 +316,11 @@ fn validate(file: &Path, selection: Selection, single: bool) -> Result<()> {
     {
         return Err(format!("expected a matching ELF image: {}", file.display()).into());
     }
-    selection.check_symbols(file, !single && selection.has_wow64(), true)?;
+    selection.check_symbols(
+        file,
+        !single && (selection.has_wow64() || selection.is_pe64()),
+        true,
+    )?;
     if let Some(base) = selection.base() {
         // Ensure the linker actually honored the hint. The launcher and the
         // runtime must check again with the real bias and effective limit.
@@ -356,30 +360,60 @@ pub fn launcher(stage: &Path, app: &Path, exe: &str, selection: Selection) -> Re
     let base = selection.base().ok_or("expected a constrained image")?;
     let wow64 = selection.target == "wow64";
     let dual = selection.is_dual();
+    let arm64 = selection.is_linux_arm64();
+    let arm64_dual = selection.is_arm64_dual();
+    let arm64_pe64 = selection.is_arm64_pe64();
+    let paired_launch = wow64 || arm64_pe64;
+    let unix_dir = selection.unix_arch_dir();
     // launch.c resolves the runtime ntdll.so itself; no Wine path is baked in.
     let mut config = format!(
-        "#define IMAGE_BASE {base:#x}UL\n#define IMAGE_LIMIT {:#x}UL\n#define WOW64 {}\n",
+        "#define IMAGE_BASE {base:#x}UL\n#define IMAGE_LIMIT {:#x}UL\n#define WOW64 {}\n#define PAIRED_LAUNCH {}\n#define UNIX_ARCH_DIR {}\n",
         if selection.memory == "low31" {
             0x7fff_ffffu64
         } else {
             0xffff_ffff
         },
-        u8::from(wow64)
+        u8::from(wow64),
+        u8::from(paired_launch),
+        c_string(unix_dir.as_bytes()),
     );
+    if arm64 {
+        config.push_str("#define WINELIB_NO_NATIVE_SPEC 1\n");
+    }
     if dual {
-        writeln!(
-            config,
-            "#define DUAL 1\n#define BRIDGE_LINK_TARGET {}",
-            c_string(format!("../{exe}.so").as_bytes())
-        )?;
+        config.push_str("#define DUAL 1\n");
+        if arm64_dual {
+            config.push_str("#define DUAL_ARM64 1\n");
+            writeln!(
+                config,
+                "#define BRIDGE_LINK_NAME {}",
+                c_string(b"winelib_bridge_ec.so")
+            )?;
+            writeln!(
+                config,
+                "#define BRIDGE_LINK_TARGET {}",
+                c_string(b"winelib_bridge.so")
+            )?;
+        } else {
+            writeln!(
+                config,
+                "#define BRIDGE_LINK_NAME {}",
+                c_string(b"winelib_bridge.so")
+            )?;
+            writeln!(
+                config,
+                "#define BRIDGE_LINK_TARGET {}",
+                c_string(format!("../{exe}.so").as_bytes())
+            )?;
+        }
     }
     let mut files = vec![format!("{exe}.so")];
     // The emitted spec reserves padding in .init for a synthetic PE header.
     // Only Wine may replace that particular 64 KiB-aligned header page.
     let mut pe_header = 0;
-    if !wow64 {
+    if !wow64 && !arm64 {
         let symbols = output(
-            Command::new("nm")
+            Command::new(selection.host_nm())
                 .arg("--defined-only")
                 .arg(app.join(&files[0])),
         )?;
@@ -398,45 +432,78 @@ pub fn launcher(stage: &Path, app: &Path, exe: &str, selection: Selection) -> Re
         }
     }
     writeln!(config, "#define NATIVE_PE_HEADER {pe_header:#x}UL")?;
-    if wow64 {
-        files[0] = "x86_64-unix/winelib_bridge.so".into();
+    if paired_launch || arm64_dual {
+        files[0] = format!("{unix_dir}/winelib_bridge.so");
     }
-    if wow64 || dual {
-        files.push(format!("i386-windows/{exe}"));
+    let collect_extra = |subdir: &str, skip_exe: bool| -> Result<Vec<String>> {
+        let dir = app.join(subdir);
         let mut extra = Vec::new();
-        for entry in fs::read_dir(app.join("i386-windows"))? {
-            let entry = entry?;
-            if entry.file_name() != exe {
+        if dir.is_dir() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                if skip_exe && entry.file_name() == exe {
+                    continue;
+                }
                 extra.push(format!(
-                    "i386-windows/{}",
+                    "{subdir}/{}",
                     entry.file_name().to_str().ok_or("invalid DLL filename")?
                 ));
             }
         }
         extra.sort();
-        files.extend(extra);
+        Ok(extra)
+    };
+    if arm64_dual {
+        // Indices 1, 2, 3 match winelib_dual_select return codes (Win64, WoW64, AArch64).
+        files.push(format!("x86_64-windows/{exe}"));
+        files.push(format!("i386-windows/{exe}"));
+        files.push(format!("aarch64-windows/{exe}"));
+        for subdir in ["x86_64-windows", "i386-windows", "aarch64-windows"] {
+            files.extend(collect_extra(subdir, true)?);
+        }
+    } else if arm64_pe64 {
+        let subdir = if selection.target == "aarch64" {
+            "aarch64-windows"
+        } else {
+            "x86_64-windows"
+        };
+        files.push(format!("{subdir}/{exe}"));
+        files.extend(collect_extra(subdir, true)?);
+        if selection.target == "x86_64" {
+            files.extend(collect_extra("aarch64-windows", false)?);
+        }
+    } else if wow64 || dual {
+        files.push(format!("i386-windows/{exe}"));
+        files.extend(collect_extra("i386-windows", true)?);
     }
     write_config(stage, app, config, files, false)?;
     fs::write(stage.join("launch.c"), include_str!("launch.c"))?;
     fs::write(stage.join("ntdll.h"), include_str!("ntdll.h"))?;
-    run(Command::new("cc")
-        .current_dir(stage)
-        .args([
-            "-m64",
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-O2",
-            "-fPIE",
-            "-pie",
-            "-Wl,--export-dynamic-symbol=winelib_verify_image_v3",
-            "launch.c",
-            "-ldl",
-            "-lcrypto",
-            "-o",
-        ])
-        .arg(app.join(if wow64 || dual { "launch" } else { exe })))
+    let mut cc = Command::new(selection.host_cc());
+    cc.current_dir(stage);
+    if arm64 {
+        cc.arg("-DWINELIB_BUILTIN_SHA256");
+    } else {
+        cc.arg("-m64");
+    }
+    cc.args([
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+        "-fPIE",
+        "-pie",
+        "-Wl,--export-dynamic-symbol=winelib_verify_image_v3",
+        "launch.c",
+        "-ldl",
+    ]);
+    if !arm64 {
+        cc.arg("-lcrypto");
+    }
+    run(cc
+        .arg("-o")
+        .arg(app.join(if paired_launch || dual { "launch" } else { exe })))
 }
 
 fn write_config(
@@ -479,7 +546,7 @@ pub fn single_verifier(stage: &Path, selection: Selection) -> Result<()> {
     let base = selection.base().ok_or("expected a constrained image")?;
     let app = stage.join("app");
     let mut files = Vec::new();
-    for subdir in ["i386-windows", "x86_64-windows"] {
+    for subdir in ["i386-windows", "x86_64-windows", "aarch64-windows"] {
         let dir = app.join(subdir);
         if dir.is_dir() {
             for entry in fs::read_dir(&dir)? {
@@ -496,8 +563,14 @@ pub fn single_verifier(stage: &Path, selection: Selection) -> Result<()> {
         if selection.memory == "low31" { 0x7fff_ffffu64 } else { 0xffff_ffff },
         u8::from(selection.target == "wow64")
     );
+    if selection.is_linux_arm64() {
+        config.push_str("#define WINELIB_NO_NATIVE_SPEC 1\n");
+    }
     if selection.is_dual() {
         config.push_str("#define DUAL 1\n");
+        if selection.is_arm64_dual() {
+            config.push_str("#define DUAL_ARM64 1\n");
+        }
     }
     write_config(stage, &app, config, files, true)?;
     fs::write(stage.join("verify.c"), include_str!("launch.c"))?;

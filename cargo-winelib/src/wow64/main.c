@@ -1,6 +1,10 @@
 #include <windows.h>
 #include <stdio.h>
 
+#ifndef PROCESSOR_ARCHITECTURE_ARM64
+#define PROCESSOR_ARCHITECTURE_ARM64 12
+#endif
+
 #ifndef WINELIB_SINGLE
 __declspec(dllimport)
 #endif
@@ -14,6 +18,23 @@ int main(void)
         fprintf(stderr, "Expected a 64-bit Windows process\n");
         return 1;
     }
+#if defined(WINELIB_ARM64EC) || defined(WINELIB_AARCH64)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+#ifdef WINELIB_AARCH64
+    if (si.wProcessorArchitecture != PROCESSOR_ARCHITECTURE_ARM64) {
+        fprintf(stderr, "Expected a native ARM64 Windows process (got arch %u)\n",
+                (unsigned)si.wProcessorArchitecture);
+        return 1;
+    }
+#else
+    if (si.wProcessorArchitecture != PROCESSOR_ARCHITECTURE_AMD64) {
+        fprintf(stderr, "Expected an ARM64EC/x64 Windows process (got arch %u)\n",
+                (unsigned)si.wProcessorArchitecture);
+        return 1;
+    }
+#endif
+#endif
 #else
     BOOL wow64 = FALSE;
     if (!IsWow64Process(GetCurrentProcess(), &wow64) || !wow64) {

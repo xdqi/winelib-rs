@@ -43,6 +43,7 @@ fn try_find_mingw_gcc_in(
     None
 }
 
+#[cfg(test)]
 fn find_mingw_gcc_in(name: &str, path: Option<&OsStr>, extra_bins: &[PathBuf]) -> PathBuf {
     try_find_mingw_gcc_in(name, path, extra_bins).unwrap_or_else(|| PathBuf::from(name))
 }
@@ -60,6 +61,16 @@ fn find_mingw_gcc_any_in(
     PathBuf::from(names[0])
 }
 
+fn mingw_priority_bins() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(prefix) = env::var_os("LLVM_MINGW_PREFIX") {
+        if !prefix.is_empty() {
+            dirs.push(PathBuf::from(prefix).join("bin"));
+        }
+    }
+    dirs
+}
+
 fn mingw_extra_bins() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -71,6 +82,7 @@ fn mingw_extra_bins() -> Vec<PathBuf> {
         }
         dirs.extend([
             PathBuf::from("/opt/msys2-cross/bin"),
+            PathBuf::from("/opt/llvm-mingw/bin"),
             PathBuf::from("/opt/homebrew/bin"),
             PathBuf::from("/usr/local/bin"),
         ]);
@@ -78,24 +90,161 @@ fn mingw_extra_bins() -> Vec<PathBuf> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Vec::new()
+        vec![PathBuf::from("/opt/llvm-mingw/bin")]
     }
 }
 
+fn find_mingw_gcc_priority_in(
+    names: &[&str],
+    priority_bins: &[PathBuf],
+    path: Option<&OsStr>,
+    extra_bins: &[PathBuf],
+) -> PathBuf {
+    for &name in names {
+        for dir in priority_bins {
+            let candidate = dir.join(name);
+            if is_executable(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    find_mingw_gcc_any_in(names, path, extra_bins)
+}
+
 pub(crate) fn mingw32_gcc() -> PathBuf {
-    find_mingw_gcc_in(
-        "i686-w64-mingw32-gcc",
+    find_mingw_gcc_priority_in(
+        &["i686-w64-mingw32-gcc"],
+        &mingw_priority_bins(),
         env::var_os("PATH").as_deref(),
         &mingw_extra_bins(),
     )
 }
 
 pub(crate) fn mingw64_gcc() -> PathBuf {
-    find_mingw_gcc_any_in(
+    find_mingw_gcc_priority_in(
         &["x86_64-w64-mingw32-gcc", "x86_64-w64-mingw32ucrt-gcc"],
+        &mingw_priority_bins(),
         env::var_os("PATH").as_deref(),
         &mingw_extra_bins(),
     )
+}
+
+pub(crate) fn mingw_arm64ec_gcc() -> PathBuf {
+    find_mingw_gcc_priority_in(
+        &["arm64ec-w64-mingw32-gcc", "arm64ec-w64-mingw32-clang"],
+        &mingw_priority_bins(),
+        env::var_os("PATH").as_deref(),
+        &mingw_extra_bins(),
+    )
+}
+
+pub(crate) fn mingw_aarch64_gcc() -> PathBuf {
+    find_mingw_gcc_priority_in(
+        &["aarch64-w64-mingw32-gcc", "aarch64-w64-mingw32-clang"],
+        &mingw_priority_bins(),
+        env::var_os("PATH").as_deref(),
+        &mingw_extra_bins(),
+    )
+}
+
+/// llvm-mingw's lld defaults to non-LAA for i686 PE32 and rejects
+/// `-Wl,--disable-large-address-aware`. Detect clang/LLVM drivers and let
+/// `check_pe_exe` verify the resulting PE header characteristics.
+pub(crate) fn i386_laa_flags(compiler: &Path, laa: bool) -> &'static [&'static str] {
+    if laa {
+        return &["-Wl,--large-address-aware"];
+    }
+    let uses_lld = Command::new(compiler)
+        .arg("--version")
+        .output()
+        .ok()
+        .is_some_and(|out| {
+            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            let err = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            text.contains("clang") || text.contains("llvm") || err.contains("clang")
+        });
+    if uses_lld {
+        &[]
+    } else {
+        &["-Wl,--disable-large-address-aware"]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeArch {
+    I386,
+    X86_64,
+    Arm64Ec,
+    Aarch64,
+}
+
+impl PeArch {
+    pub(crate) fn for_single_target(selection: Selection) -> Self {
+        if selection.is_macos_pe64() {
+            Self::X86_64
+        } else if selection.is_linux_arm64() && selection.target == "x86_64" {
+            Self::Arm64Ec
+        } else if selection.is_linux_arm64() && selection.target == "aarch64" {
+            Self::Aarch64
+        } else {
+            Self::I386
+        }
+    }
+
+    pub(crate) fn is_pe64(self) -> bool {
+        !matches!(self, Self::I386)
+    }
+
+    pub(crate) fn subdir(self) -> &'static str {
+        match self {
+            Self::I386 => "i386-windows",
+            Self::X86_64 | Self::Arm64Ec => "x86_64-windows",
+            Self::Aarch64 => "aarch64-windows",
+        }
+    }
+
+    pub(crate) fn callback_section(self) -> crate::manifest::CallbackSection {
+        match self {
+            Self::I386 => crate::manifest::CallbackSection::Pe32,
+            Self::X86_64 | Self::Arm64Ec => crate::manifest::CallbackSection::Pe64,
+            Self::Aarch64 => crate::manifest::CallbackSection::Aarch64,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::I386 => "i386 PE32",
+            Self::X86_64 => "x86_64 PE64",
+            Self::Arm64Ec => "ARM64EC PE64",
+            Self::Aarch64 => "aarch64 PE64",
+        }
+    }
+
+    pub(crate) fn cc(self) -> PathBuf {
+        match self {
+            Self::I386 => mingw32_gcc(),
+            Self::X86_64 => mingw64_gcc(),
+            Self::Arm64Ec => mingw_arm64ec_gcc(),
+            Self::Aarch64 => mingw_aarch64_gcc(),
+        }
+    }
+
+    fn machine_and_magic(self) -> (&'static [u8; 2], [u8; 2]) {
+        match self {
+            Self::I386 => (b"\x4c\x01", [0x0b, 0x01]),
+            Self::X86_64 | Self::Arm64Ec => (b"\x64\x86", [0x0b, 0x02]),
+            Self::Aarch64 => (b"\x64\xaa", [0x0b, 0x02]),
+        }
+    }
+
+    pub(crate) fn define_flags(self, laa: bool) -> Vec<String> {
+        match self {
+            Self::I386 => vec![format!("-DWINELIB_LAA={}", u8::from(laa))],
+            Self::X86_64 => vec!["-DWINELIB_PE64".into()],
+            Self::Arm64Ec => vec!["-DWINELIB_PE64".into(), "-DWINELIB_ARM64EC".into()],
+            Self::Aarch64 => vec!["-DWINELIB_PE64".into(), "-DWINELIB_AARCH64".into()],
+        }
+    }
 }
 
 #[derive(Default)]
@@ -103,43 +252,67 @@ pub struct Options {
     pub dlls: Vec<PathBuf>,
 }
 
+fn check_dll_filename(path: &Path, arch_label: &str) -> Result<String> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("expected a DLL filename")?;
+    if !name.is_ascii()
+        || !name.to_ascii_lowercase().ends_with(".dll")
+        || name.contains(['/', '\\', ':', '\r', '\n'])
+    {
+        return Err(format!("invalid {arch_label} DLL name {name:?}").into());
+    }
+    Ok(name.to_owned())
+}
+
 impl Options {
-    pub fn validate_for(&self, pe64: bool) -> Result<()> {
-        let arch_label = if pe64 { "PE64" } else { "PE32" };
-        let mut names = BTreeSet::from(["winelib_bridge.dll".to_owned()]);
+    pub fn validate_for(&self, pe_arch: PeArch) -> Result<()> {
+        let arch_label = pe_arch.label();
+        let mut names = BTreeSet::from([
+            "winelib_bridge.dll".to_owned(),
+            "winelib_bridge_ec.dll".to_owned(),
+        ]);
         for path in &self.dlls {
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or("expected a DLL filename")?;
-            if !name.is_ascii()
-                || !name.to_ascii_lowercase().ends_with(".dll")
-                || name.contains(['/', '\\', ':', '\r', '\n'])
-            {
-                return Err(format!("invalid {arch_label} DLL name {name:?}").into());
-            }
+            let name = check_dll_filename(path, arch_label)?;
             if !names.insert(name.to_ascii_lowercase()) {
                 return Err(format!("duplicate or reserved DLL name {name}").into());
             }
-            if !is_dll(path, pe64).map_err(|e| format!("{}: {e}", path.display()))? {
-                return Err(if pe64 {
-                    format!("expected an x86_64 PE64 DLL: {}", path.display())
-                } else {
-                    format!("expected an i386 PE32 DLL: {}", path.display())
-                }
-                .into());
+            if !is_dll(path, pe_arch).map_err(|e| format!("{}: {e}", path.display()))? {
+                return Err(format!("expected an {arch_label} DLL: {}", path.display()).into());
             }
         }
         Ok(())
     }
+
+    pub fn validate_for_dual_arm64(&self) -> Result<Vec<(&'static str, PathBuf)>> {
+        let mut seen = BTreeSet::new();
+        let mut staged = Vec::with_capacity(self.dlls.len());
+        for path in &self.dlls {
+            let name = check_dll_filename(path, "PE")?;
+            let lower = name.to_ascii_lowercase();
+            if lower == "winelib_bridge.dll" || lower == "winelib_bridge_ec.dll" {
+                return Err(format!("duplicate or reserved DLL name {name}").into());
+            }
+            let subdir = detect_dll_subdir(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .ok_or_else(|| {
+                    format!(
+                        "expected an i386, x86_64/ARM64EC, or aarch64 PE DLL: {}",
+                        path.display()
+                    )
+                })?;
+            if !seen.insert((subdir, lower)) {
+                return Err(format!("duplicate DLL name {name} in {subdir}").into());
+            }
+            staged.push((subdir, path.clone()));
+        }
+        Ok(staged)
+    }
 }
 
-// Reject wrong-bitness inputs before building. This is not a trust check.
-fn is_dll(path: &Path, pe64: bool) -> std::io::Result<bool> {
-    Ok(pe_characteristics_for(path, pe64)?.is_some_and(|flags| flags & 0x2000 != 0))
-}
-
-fn pe_characteristics_for(path: &Path, pe64: bool) -> std::io::Result<Option<u16>> {
+// Reject wrong-bitness/arch inputs before building. This is not a trust check.
+fn read_pe_header(path: &Path) -> std::io::Result<Option<[u8; 26]>> {
     let mut file = fs::File::open(path)?;
     let mut dos = [0; 64];
     if !file.metadata()?.is_file() || file.read(&mut dos)? != dos.len() || &dos[..2] != b"MZ" {
@@ -148,21 +321,46 @@ fn pe_characteristics_for(path: &Path, pe64: bool) -> std::io::Result<Option<u16
     let offset = u32::from_le_bytes(dos[60..].try_into().unwrap());
     file.seek(SeekFrom::Start(offset.into()))?;
     let mut pe = [0; 26];
-    let (machine, magic) = if pe64 {
-        (b"\x64\x86", [0x0b, 0x02])
-    } else {
-        (b"\x4c\x01", [0x0b, 0x01])
-    };
-    Ok((file.read(&mut pe)? == pe.len()
-        && &pe[..4] == b"PE\0\0"
-        && &pe[4..6] == machine
-        && pe[24..] == magic)
-        .then(|| u16::from_le_bytes([pe[22], pe[23]])))
+    Ok((file.read(&mut pe)? == pe.len() && &pe[..4] == b"PE\0\0").then_some(pe))
 }
 
-pub(crate) fn check_exe(path: &Path, laa: bool) -> Result<()> {
-    let flags = pe_characteristics_for(path, false)?.ok_or("invalid PE32 launcher")?;
-    if flags & 0x2002 != 2 || (flags & 0x20 != 0) != laa {
+fn is_dll(path: &Path, pe_arch: PeArch) -> std::io::Result<bool> {
+    Ok(pe_characteristics_for(path, pe_arch)?.is_some_and(|flags| flags & 0x2000 != 0))
+}
+
+fn detect_dll_subdir(path: &Path) -> std::io::Result<Option<&'static str>> {
+    let Some(pe) = read_pe_header(path)? else {
+        return Ok(None);
+    };
+    let flags = u16::from_le_bytes([pe[22], pe[23]]);
+    if flags & 0x2000 == 0 {
+        return Ok(None);
+    }
+    Ok(match (&pe[4..6], &pe[24..26]) {
+        (b"\x4c\x01", [0x0b, 0x01]) => Some("i386-windows"),
+        (b"\x64\x86", [0x0b, 0x02]) => Some("x86_64-windows"),
+        (b"\x64\xaa", [0x0b, 0x02]) => Some("aarch64-windows"),
+        _ => None,
+    })
+}
+
+fn pe_characteristics_for(path: &Path, pe_arch: PeArch) -> std::io::Result<Option<u16>> {
+    let Some(pe) = read_pe_header(path)? else {
+        return Ok(None);
+    };
+    let (machine, magic) = pe_arch.machine_and_magic();
+    Ok((&pe[4..6] == machine && pe[24..] == magic).then(|| u16::from_le_bytes([pe[22], pe[23]])))
+}
+
+pub(crate) fn check_pe_exe(path: &Path, pe_arch: PeArch, laa: bool) -> Result<()> {
+    let flags = pe_characteristics_for(path, pe_arch)?
+        .ok_or_else(|| format!("invalid {} launcher", pe_arch.label()))?;
+    if flags & 0x2002 != 2 {
+        return Err(
+            format!("invalid {} launcher characteristics {flags:#x}", pe_arch.label()).into(),
+        );
+    }
+    if !pe_arch.is_pe64() && (flags & 0x20 != 0) != laa {
         return Err(
             format!("PE32 launcher characteristics {flags:#x} conflict with LAA={laa}").into(),
         );
@@ -170,12 +368,13 @@ pub(crate) fn check_exe(path: &Path, laa: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn check_exe(path: &Path, laa: bool) -> Result<()> {
+    check_pe_exe(path, PeArch::I386, laa)
+}
+
+#[cfg(test)]
 pub(crate) fn check_pe64_exe(path: &Path) -> Result<()> {
-    let flags = pe_characteristics_for(path, true)?.ok_or("invalid PE64 launcher")?;
-    if flags & 0x2002 != 2 {
-        return Err(format!("invalid PE64 launcher characteristics {flags:#x}").into());
-    }
-    Ok(())
+    check_pe_exe(path, PeArch::X86_64, false)
 }
 
 // Wine's loader recognizes a PE module as its own builtin by the 32-byte
@@ -204,7 +403,7 @@ pub(crate) fn stamp_builtin(path: &Path) -> Result<()> {
 pub struct Tools {
     selection: Selection,
     single: bool,
-    pe64: bool,
+    pe_arch: PeArch,
 }
 
 impl Tools {
@@ -215,8 +414,8 @@ impl Tools {
         release: bool,
         selection: Selection,
         single: bool,
-        pe64: bool,
     ) -> Result<Self> {
+        let pe_arch = PeArch::for_single_target(selection);
         let profile = if release { "release" } else { "dev" };
         cmd.args([
             "--crate-type",
@@ -240,7 +439,7 @@ impl Tools {
         }
         #[cfg(not(target_os = "macos"))]
         if !single {
-            cmd.args(["--", "-C", "link-arg=-Wl,-z,defs"]);
+            cmd.args(["--", "-C", "link-arg=-Wl,-z,defs,-z,separate-code"]);
             if let Some(base) = selection.base() {
                 cmd.arg("-C")
                     .arg(format!("link-arg=-Wl,--image-base={base:#x}"));
@@ -249,7 +448,7 @@ impl Tools {
         Ok(Self {
             selection,
             single,
-            pe64,
+            pe_arch,
         })
     }
 
@@ -261,15 +460,16 @@ impl Tools {
         out: Option<&Path>,
         options: &Options,
     ) -> Result<()> {
+        let pe64 = self.pe_arch.is_pe64();
         let generated = out
-            .ok_or(if self.pe64 {
-                "macOS PE64 requires a build.rs using winelib-bindgen"
+            .ok_or(if pe64 {
+                "PE64 paired targets require a build.rs using winelib-bindgen"
             } else {
                 "WoW64 requires a build.rs using wow64_app()"
             })?
             .join("winelib");
         if !generated.join("bridge.h").is_file() {
-            return Err(if self.pe64 {
+            return Err(if pe64 {
                 "missing generated PE64 bridge; call builder().write() or app().write() in build.rs"
             } else {
                 "missing generated WoW64 bridge; call wow64_app().write() in build.rs"
@@ -281,20 +481,14 @@ impl Tools {
             if !flag.strip_prefix("-l").is_some_and(|lib| {
                 !lib.is_empty() && lib.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             }) {
-                return Err(format!(
-                    "invalid {} import flag {flag:?}",
-                    if self.pe64 { "PE64" } else { "PE32" }
-                )
-                .into());
+                return Err(
+                    format!("invalid {} import flag {flag:?}", self.pe_arch.label()).into(),
+                );
             }
         }
         let app = stage.join("app");
-        let pe = app.join(if self.pe64 {
-            "x86_64-windows"
-        } else {
-            "i386-windows"
-        });
-        let unix = app.join("x86_64-unix");
+        let pe = app.join(self.pe_arch.subdir());
+        let unix = app.join(self.selection.unix_arch_dir());
         if !self.single || !options.dlls.is_empty() {
             fs::create_dir_all(&pe)?;
         }
@@ -303,27 +497,19 @@ impl Tools {
         }
         fs::write(stage.join("bridge.c"), include_str!("wow64/bridge.c"))?;
         fs::write(stage.join("main.c"), include_str!("wow64/main.c"))?;
+        let compiler = self.pe_arch.cc();
+        let defines = self.pe_arch.define_flags(self.selection.laa);
         let cc = || {
-            let mut cmd = Command::new(if self.pe64 {
-                mingw64_gcc()
-            } else {
-                mingw32_gcc()
-            });
+            let mut cmd = Command::new(&compiler);
             cmd.current_dir(stage);
-            if self.pe64 {
-                cmd.arg("-DWINELIB_PE64");
-            } else {
-                cmd.arg(format!("-DWINELIB_LAA={}", u8::from(self.selection.laa)));
-            }
+            cmd.args(&defines);
             cmd.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]);
             cmd
         };
-        let laa: &[&str] = if self.pe64 {
+        let laa: &[&str] = if pe64 {
             &[]
-        } else if self.selection.laa {
-            &["-Wl,--large-address-aware"]
         } else {
-            &["-Wl,--disable-large-address-aware"]
+            i386_laa_flags(&compiler, self.selection.laa)
         };
         if self.single {
             let mut guest = cc();
@@ -335,14 +521,14 @@ impl Tools {
                 .args(["main.c", "bridge.c", "boot.c", "-lntdll"])
                 .args(libs.lines())
                 .args(["-o", "guest.exe"]);
-            return single::package(stage, name, artifact, self.selection, guest, self.pe64);
+            return single::package(stage, name, artifact, self.selection, guest, self.pe_arch);
         }
         let exe = format!("{name}.exe");
         fs::create_dir(&unix)?;
         let so = unix.join("winelib_bridge.so");
         fs::copy(artifact, &so)?;
         image::check(&so, self.selection)?;
-        crate::manifest::generate_for(&so, stage, self.pe64)?;
+        crate::manifest::generate_for(&so, stage, self.pe_arch.callback_section())?;
         let bridge = pe.join("winelib_bridge.dll");
         check(
             cc().arg("-I")
@@ -353,16 +539,21 @@ impl Tools {
                 .arg(&bridge),
         )?;
         stamp_builtin(&bridge)?;
+        if self.pe_arch == PeArch::Arm64Ec {
+            // Wine on Linux ARM64 rewrites AMD64 builtin lookups to
+            // aarch64-windows. Keep a matching copy there so find_builtin_dll
+            // binds aarch64-unix/winelib_bridge.so while LdrLoadDll still
+            // finds the import beside x86_64-windows/<name>.exe.
+            let builtin_dir = app.join("aarch64-windows");
+            fs::create_dir_all(&builtin_dir)?;
+            fs::copy(&bridge, builtin_dir.join("winelib_bridge.dll"))?;
+        }
         check(
             cc().args(laa)
                 .args(["main.c", "bridge.a", "-o"])
                 .arg(pe.join(&exe)),
         )?;
-        if self.pe64 {
-            check_pe64_exe(&pe.join(&exe))?;
-        } else {
-            check_exe(&pe.join(&exe), self.selection.laa)?;
-        }
+        check_pe_exe(&pe.join(&exe), self.pe_arch, self.selection.laa)?;
         if self.selection.base().is_some() {
             image::launcher(stage, &app, &exe, self.selection)?;
         }
@@ -378,6 +569,7 @@ enum Layout<'a> {
     Wow64,
     Single(&'a str),
     Dual(&'a str),
+    DualArm64,
 }
 
 fn inventory(app: &Path) -> Result<String> {
@@ -386,6 +578,10 @@ fn inventory(app: &Path) -> Result<String> {
 
 pub(crate) fn dual_inventory(app: &Path, exe_so: &str) -> Result<String> {
     contents(app, Layout::Dual(exe_so))
+}
+
+pub(crate) fn dual_arm64_inventory(app: &Path) -> Result<String> {
+    contents(app, Layout::DualArm64)
 }
 
 fn contents(app: &Path, layout: Layout<'_>) -> Result<String> {
@@ -403,7 +599,7 @@ fn contents(app: &Path, layout: Layout<'_>) -> Result<String> {
                 files.insert(format!("{dll}\n"));
                 continue;
             }
-            Layout::Wow64 if dir == "launch" && kind.is_file() => {
+            Layout::Wow64 | Layout::DualArm64 if dir == "launch" && kind.is_file() => {
                 files.insert("launch\n".into());
                 continue;
             }
@@ -414,8 +610,15 @@ fn contents(app: &Path, layout: Layout<'_>) -> Result<String> {
             _ => {}
         }
         let allowed_pe = dir == "i386-windows"
-            || (!matches!(layout, Layout::Dual(_)) && dir == "x86_64-windows");
-        if !kind.is_dir() || (!allowed_pe && (single || dir != "x86_64-unix")) {
+            || (!matches!(layout, Layout::Dual(_))
+                && (dir == "x86_64-windows" || dir == "aarch64-windows"));
+        let allowed_unix = match layout {
+            Layout::Single(_) => false,
+            Layout::Dual(_) => dir == "x86_64-unix",
+            Layout::DualArm64 => dir == "aarch64-unix",
+            Layout::Wow64 => dir == "x86_64-unix" || dir == "aarch64-unix",
+        };
+        if !kind.is_dir() || (!allowed_pe && !allowed_unix) {
             return Err(format!("unexpected bundle entry {dir:?}").into());
         }
         if single {
@@ -444,6 +647,14 @@ fn contents(app: &Path, layout: Layout<'_>) -> Result<String> {
                     continue;
                 }
             }
+            if matches!(layout, Layout::DualArm64) && dir == "aarch64-unix" && name == "winelib_bridge_ec.so" {
+                let expected = "winelib_bridge.so";
+                if !file_kind.is_symlink() || fs::read_link(file.path())? != Path::new(expected) {
+                    return Err("unexpected ARM64 dual bridge symlink entry".into());
+                }
+                files.insert(format!("aarch64-unix/{name} -> {expected}\n"));
+                continue;
+            }
             if !file_kind.is_file() {
                 return Err("unexpected bundle entry".into());
             }
@@ -462,6 +673,10 @@ pub fn publish_dual(stage: &Path, app: &Path, name: &str) -> Result<()> {
     replace(stage, &stage.join("app"), app, |dir| {
         dual_inventory(dir, &exe_so)
     })
+}
+
+pub fn publish_dual_arm64(stage: &Path, app: &Path) -> Result<()> {
+    replace(stage, &stage.join("app"), app, dual_arm64_inventory)
 }
 
 // Publish the inventory atomically with the directory, outside the payload.
@@ -576,11 +791,11 @@ mod tests {
         let mut options = Options {
             dlls: vec![path.clone()],
         };
-        options.validate_for(false).unwrap();
+        options.validate_for(PeArch::I386).unwrap();
         for name in ["sample.DLL", "WINELIB_BRIDGE.dll"] {
             options.dlls.push(dir.join(name));
             assert!(options
-                .validate_for(false)
+                .validate_for(PeArch::I386)
                 .unwrap_err()
                 .to_string()
                 .contains("duplicate or reserved"));
@@ -591,7 +806,7 @@ mod tests {
             bad[index] = value;
             fs::write(&path, bad).unwrap();
             assert!(options
-                .validate_for(false)
+                .validate_for(PeArch::I386)
                 .unwrap_err()
                 .to_string()
                 .contains("expected an i386 PE32 DLL"));
@@ -785,9 +1000,15 @@ mod tests {
         let options = Options {
             dlls: vec![pe64_dll.clone()],
         };
-        options.validate_for(true).unwrap();
+        options.validate_for(PeArch::X86_64).unwrap();
+        options.validate_for(PeArch::Arm64Ec).unwrap();
         assert!(options
-            .validate_for(false)
+            .validate_for(PeArch::Aarch64)
+            .unwrap_err()
+            .to_string()
+            .contains("expected an aarch64 PE64 DLL"));
+        assert!(options
+            .validate_for(PeArch::I386)
             .unwrap_err()
             .to_string()
             .contains("expected an i386 PE32 DLL"));
@@ -804,7 +1025,7 @@ mod tests {
         assert!(Options {
             dlls: vec![pe64_exe.clone()],
         }
-        .validate_for(true)
+        .validate_for(PeArch::X86_64)
         .is_err());
 
         exe_bytes[68..70].copy_from_slice(b"\x4c\x01");
@@ -833,6 +1054,124 @@ mod tests {
         assert_eq!(
             fs::read_to_string(single_dir.join(".winelib-files")).unwrap(),
             "demo.dll\nx86_64-windows/\nx86_64-windows/extra.dll\n"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn validates_aarch64_pe_dual_arm64_dlls_inventory_and_priority_mingw() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = env::temp_dir().join(format!("winelib-arm64-pe-{}", std::process::id()));
+        fs::create_dir_all(dir.join("x86")).unwrap();
+        fs::create_dir_all(dir.join("x64")).unwrap();
+        fs::create_dir_all(dir.join("arm64")).unwrap();
+
+        let make_pe = |machine: [u8; 2], magic: [u8; 2], is_dll_flag: bool| {
+            let mut b = [0u8; 90];
+            b[0..2].copy_from_slice(b"MZ");
+            b[60] = 64;
+            b[64..68].copy_from_slice(b"PE\0\0");
+            b[68..70].copy_from_slice(&machine);
+            b[86] = 0x22;
+            b[87] = if is_dll_flag { 0x20 } else { 0x00 };
+            b[88..90].copy_from_slice(&magic);
+            b
+        };
+
+        let dll_x86 = dir.join("x86/foo.dll");
+        let dll_x64 = dir.join("x64/foo.dll");
+        let dll_a64 = dir.join("arm64/foo.dll");
+        fs::write(&dll_x86, make_pe(*b"\x4c\x01", [0x0b, 0x01], true)).unwrap();
+        fs::write(&dll_x64, make_pe(*b"\x64\x86", [0x0b, 0x02], true)).unwrap();
+        fs::write(&dll_a64, make_pe(*b"\x64\xaa", [0x0b, 0x02], true)).unwrap();
+
+        let exe_a64 = dir.join("app_a64.exe");
+        fs::write(&exe_a64, make_pe(*b"\x64\xaa", [0x0b, 0x02], false)).unwrap();
+        check_pe_exe(&exe_a64, PeArch::Aarch64, false).unwrap();
+        assert!(check_pe_exe(&exe_a64, PeArch::Arm64Ec, false).is_err());
+
+        Options {
+            dlls: vec![dll_a64.clone()],
+        }
+        .validate_for(PeArch::Aarch64)
+        .unwrap();
+
+        // Same filename across distinct architectures is allowed in 3-way ARM64 dual.
+        let staged = Options {
+            dlls: vec![dll_x86.clone(), dll_x64.clone(), dll_a64.clone()],
+        }
+        .validate_for_dual_arm64()
+        .unwrap();
+        assert_eq!(
+            staged.iter().map(|(sub, _)| *sub).collect::<Vec<_>>(),
+            vec!["i386-windows", "x86_64-windows", "aarch64-windows"]
+        );
+
+        // Duplicate within the same architecture is rejected.
+        assert!(Options {
+            dlls: vec![dll_a64.clone(), dll_a64.clone()],
+        }
+        .validate_for_dual_arm64()
+        .is_err());
+
+        // Reserved ARM64EC bridge DLL name is rejected.
+        let reserved_ec = dir.join("x64/winelib_bridge_ec.dll");
+        fs::write(&reserved_ec, make_pe(*b"\x64\x86", [0x0b, 0x02], true)).unwrap();
+        assert!(Options {
+            dlls: vec![reserved_ec.clone()],
+        }
+        .validate_for(PeArch::Arm64Ec)
+        .is_err());
+        assert!(Options {
+            dlls: vec![reserved_ec],
+        }
+        .validate_for_dual_arm64()
+        .is_err());
+
+        // DualArm64 inventory allows all 3 PE subdirs + aarch64-unix bridge & symlink + launch.
+        let app = dir.join("dual_app");
+        for sub in [
+            "aarch64-unix",
+            "x86_64-windows",
+            "i386-windows",
+            "aarch64-windows",
+        ] {
+            fs::create_dir_all(app.join(sub)).unwrap();
+        }
+        fs::write(app.join("launch"), "x").unwrap();
+        fs::write(app.join("aarch64-unix/winelib_bridge.so"), "x").unwrap();
+        std::os::unix::fs::symlink(
+            "winelib_bridge.so",
+            app.join("aarch64-unix/winelib_bridge_ec.so"),
+        )
+        .unwrap();
+        fs::write(app.join("x86_64-windows/demo.exe"), "x").unwrap();
+        fs::write(app.join("i386-windows/demo.exe"), "x").unwrap();
+        fs::write(app.join("aarch64-windows/demo.exe"), "x").unwrap();
+        let inv = dual_arm64_inventory(&app).unwrap();
+        assert!(inv.contains("aarch64-unix/winelib_bridge.so\n"));
+        assert!(inv.contains("aarch64-unix/winelib_bridge_ec.so -> winelib_bridge.so\n"));
+        assert!(inv.contains("aarch64-windows/demo.exe\n"));
+        assert!(inv.contains("launch\n"));
+        fs::remove_file(app.join("aarch64-unix/winelib_bridge_ec.so")).unwrap();
+        fs::write(app.join("aarch64-unix/winelib_bridge_ec.so"), "regular").unwrap();
+        assert!(dual_arm64_inventory(&app).is_err());
+
+        // Priority bins (LLVM_MINGW_PREFIX/bin) override PATH.
+        let prio = dir.join("llvm-mingw/bin");
+        let on_path = dir.join("usr/bin");
+        fs::create_dir_all(&prio).unwrap();
+        fs::create_dir_all(&on_path).unwrap();
+        let tool = "arm64ec-w64-mingw32-gcc";
+        for p in [prio.join(tool), on_path.join(tool)] {
+            fs::write(&p, "").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path_val = env::join_paths([on_path.as_path()]).unwrap();
+        assert_eq!(
+            find_mingw_gcc_priority_in(&[tool], &[prio.clone()], Some(&path_val), &[]),
+            prio.join(tool)
         );
         fs::remove_dir_all(dir).unwrap();
     }

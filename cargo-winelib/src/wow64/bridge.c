@@ -163,8 +163,13 @@ int start_rust(void)
     }
 #endif
 #ifdef WINELIB_PE64
+#ifdef WINELIB_AARCH64
+    const uint32_t pe64_arch = 2u;
+#else
+    const uint32_t pe64_arch = 0u;
+#endif
     struct startup args = {
-        WINELIB_BRIDGE_VERSION, WINELIB_TAG, WINELIB_COUNT, GetCurrentThreadId(), 1, 0,
+        WINELIB_BRIDGE_VERSION, WINELIB_TAG, WINELIB_COUNT, GetCurrentThreadId(), 1, pe64_arch,
         (uintptr_t)create_worker, WINELIB_CALLBACKS, { WINELIB_DISPATCHERS }
     };
 #else
