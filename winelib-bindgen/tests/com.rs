@@ -441,6 +441,73 @@ fn reverse_fixture(dir: &Path) {
     );
 }
 
+fn grouped(case: &str) -> winelib_bindgen::Bindgen {
+    use winelib_bindgen::ComReturn::U32;
+    let mut b = builder();
+    match case {
+        "group-first" => b
+            .com("objidl.h", "IStream", |i| i)
+            .com("unknwn.h", "IUnknown", |i| i),
+        "group-last" => b
+            .com("unknwn.h", "IUnknown", |i| i)
+            .com("objidl.h", "IStream", |i| i),
+        "group-mixed-first" | "group-mixed-last" => {
+            if case == "group-mixed-first" {
+                b.com("objidl.h", "IPersistStream", |i| i.s_ok(&["Load"]));
+            }
+            b.com_interface("ocidl.h", "IPersistStreamInit", &["Load"], false)
+                .com_typed(
+                    "IPersistStreamInit",
+                    &[("Load", winelib_bindgen::ComReturn::Status)],
+                );
+            if case == "group-mixed-last" {
+                b.com("objidl.h", "IPersistStream", |i| i.s_ok(&["Load"]));
+            }
+            &mut b
+        }
+        "group-setter" => b.com("bdaiface.h", "IBDA_DigitalDemodulator", |i| {
+            i.s_ok(&["put_SymbolRate"])
+        }),
+        "group-buffer" => b.com("bdaiface.h", "IFrequencyMap", |i| {
+            i.s_ok(&["put_FrequencyMapping"])
+        }),
+        "group-owned" => b.com("msctf.h", "ITfUIElementMgr", |i| i.s_ok(&["GetUIElement"])),
+        "group-bstr" => b.com("oaidl.h", "IErrorInfo", |i| i.s_ok(&["GetSource"])),
+        "group-scalar" => b.com("objectarray.h", "IObjectArray", |i| {
+            i.s_ok_owned(&["GetCount"])
+        }),
+        "group-duplicate" => b.com("objectarray.h", "IObjectArray", |i| {
+            i.s_ok(&["GetCount"]).raw(&["GetCount"])
+        }),
+        "group-override" => b.com("objectarray.h", "IObjectArray", |i| {
+            i.typed_output_override("GetCount", U32, "stale")
+        }),
+        "group-read" => b.com("oaidl.h", "IErrorInfo", |i| i.s_ok_owned(&["GetSource"])),
+        _ => b
+            .com("msctf.h", "ITfUIElementMgr", |i| {
+                i.s_ok(&["BeginUIElement", "EndUIElement"])
+                    .s_ok_owned(&["GetUIElement", "EnumUIElements"])
+                    .implement()
+            })
+            .com("msctf.h", "ITfUIElement", |i| {
+                i.s_ok_owned(&["GetDescription"])
+                    .s_ok(&["Show", "IsShown"])
+                    .implement()
+            })
+            .com("objectarray.h", "IObjectCollection", |i| {
+                i.s_ok(&["GetCount", "AddFromArray"]).raw(&["GetAt"])
+            })
+            .com("objidl.h", "IStream", |i| i)
+            .com("objidl.h", "IPersist", |i| i.implement())
+            .com(
+                "portabledevicetypes.h",
+                "IPortableDeviceKeyCollection",
+                |i| i.typed_output_override("GetCount", U32, "SDK returns the collection size"),
+            ),
+    };
+    b
+}
+
 #[test]
 fn typed_methods() {
     use winelib_bindgen::ComReturn::*;
@@ -471,6 +538,10 @@ fn typed_methods() {
             b.com_projection(&[]);
         }
         match case.as_str() {
+            case if case.starts_with("group") => {
+                b = grouped(case);
+                &mut b
+            }
             "setter" | "scalar-setter" => {
                 b.com_interface(
                     "bdaiface.h",
@@ -670,6 +741,15 @@ fn typed_methods() {
     let path = dir.join("bindings.rs");
     let good = fs::read(&path).unwrap();
     for (case, reason) in [
+        ("group-mixed-first", "mismatched typed signature"),
+        ("group-mixed-last", "mismatched typed signature"),
+        ("group-setter", "cannot infer"),
+        ("group-buffer", "cannot infer"),
+        ("group-owned", "cannot infer"),
+        ("group-bstr", "cannot infer"),
+        ("group-scalar", "cannot infer"),
+        ("group-duplicate", "duplicate COM method"),
+        ("group-override", "output direction mismatch"),
         ("no-projection", "require com_projection"),
         ("unknown-slot", "mismatched typed signature"),
         ("setter", "output direction mismatch"),
@@ -701,6 +781,59 @@ fn typed_methods() {
             "{case}: {diag}"
         );
         assert_eq!(fs::read(&path).unwrap(), good);
+    }
+    if cfg!(not(target_os = "macos")) {
+        runtime_fixture(&dir, include_str!("com/typed.rs"));
+    }
+    for target in ["i386", "wow64", "x86_64"] {
+        let path = dir.join(if target == "wow64" {
+            "winelib/slot0.rs"
+        } else {
+            "bindings.rs"
+        });
+        for case in ["group-first", "group-last"] {
+            let result = generate(target, case);
+            assert!(
+                result.status.success(),
+                "{case}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        for case in ["group-read", "group"] {
+            let result = generate(target, case);
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let code = fs::read_to_string(&path).unwrap();
+            assert!(!code.contains("CoCreateInstance"));
+            assert!(code.contains("fn SysStringLen(") && code.contains("fn SysFreeString("));
+            assert_eq!(code.contains("fn SysAllocStringLen("), case == "group");
+            if case == "group" {
+                for required in [
+                    "interface!(IObjectArray,",
+                    "interface!(IEnumTfUIElements,",
+                    "interface!(IStream,",
+                    "fn IObjectCollection_GetAt(",
+                    "fn IObjectCollection_GetCount(",
+                    "fn AddFromArray(&self, arg0: Option<&IObjectArray>)",
+                    "fn __com_IPersist_GetClassID(",
+                    "fn IsShown(&self) -> Result<i32>",
+                ] {
+                    assert!(code.contains(required), "missing {required}");
+                }
+                for absent in [
+                    "fn IPersist_GetClassID(",
+                    "fn IObjectArray_GetCount(",
+                    "fn IStream_Read(",
+                    "fn ITfUIElementMgr_UpdateUIElement(",
+                    "fn IEnumTfUIElements_Clone(",
+                ] {
+                    assert!(!code.contains(absent), "unexpected {absent}");
+                }
+            }
+        }
     }
     if cfg!(not(target_os = "macos")) {
         runtime_fixture(&dir, include_str!("com/typed.rs"));

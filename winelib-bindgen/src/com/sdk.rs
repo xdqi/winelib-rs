@@ -1,6 +1,6 @@
 //! Offline projection audit. No SDK headers, target compiler or Wine required.
 use super::{
-    super::{typed::Method, ComReturn, Interface as Selection, Metadata, Projection},
+    super::{typed::Method, ComReturn, Contract, Interface as Selection, Metadata, Projection},
     *,
 };
 use std::{collections::BTreeMap, fs};
@@ -147,7 +147,7 @@ fn declarations() -> BTreeMap<&'static str, Declaration> {
 #[ignore = "generates and parses both projections of the full Win32 SDK"]
 fn full_sdk() {
     let defs = declarations();
-    let mut accepted = [0; 6];
+    let mut accepted = [[0; 2]; 6];
     use windows_metadata::reader::{File, Index};
     let winrt = Index::new(vec![File::new(windows_default::WINRT.to_vec()).unwrap()]);
     let external: BTreeSet<_> = winrt.iter().map(|(_, name, _)| name).collect();
@@ -318,7 +318,7 @@ fn full_sdk() {
     }
     fs::remove_dir_all(dir).unwrap();
     eprintln!("{com} derived COM interfaces; {placeholders} placeholders, {keywords} raw identifiers, {hidden} hidden slots, {renamed} renamed slots (including dependencies)");
-    eprintln!("accepted typed shapes: {accepted:?}");
+    eprintln!("accepted typed shapes [explicit, inferred]: {accepted:?}");
 
     assert_eq!((com, non_com, inspectable), (4262, 45, 32));
     assert!(placeholders > 0 && hidden > 0 && renamed > 0 && keywords > 0);
@@ -326,7 +326,7 @@ fn full_sdk() {
 
 // Supply every Win32 interface in the batch
 // projection; this measures shape compatibility, not end-to-end selection.
-fn audit_typed(md: &Metadata, name: &str, selected: &[Selection], accepted: &mut [usize; 6]) {
+fn audit_typed(md: &Metadata, name: &str, selected: &[Selection], accepted: &mut [[usize; 2]; 6]) {
     use ComReturn::*;
     for field in md.table(name).unwrap().fields.iter().skip(1) {
         let id = field.ident.as_ref().unwrap().to_string();
@@ -370,7 +370,22 @@ fn audit_typed(md: &Metadata, name: &str, selected: &[Selection], accepted: &mut
                         "direction mismatch on {name}.{id} ({kind:?})"
                     );
                 }
-                *count += 1;
+                let (expected, opposite) = match kind {
+                    Interface | Bstr => (Contract::Owned, Contract::StatusOrScalar),
+                    _ => (Contract::StatusOrScalar, Contract::Owned),
+                };
+                assert!(opposite.resolve(md, name, &id, &mut vec![]).is_err());
+                let inferred = expected.resolve(md, name, &id, &mut vec![]);
+                let unspecified_pointer = params.iter().any(|p| {
+                    p.direction == ParamDirection::Unspecified && matches!(p.ty, Ty::PtrMut(..))
+                });
+                assert_eq!(
+                    inferred.ok(),
+                    (!unspecified_pointer).then_some(kind),
+                    "{name}.{id}"
+                );
+                count[0] += 1;
+                count[1] += usize::from(!unspecified_pointer);
             }
         }
     }

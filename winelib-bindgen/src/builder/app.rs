@@ -1043,7 +1043,11 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
 
         let mut sys = builder();
-        sys.filters(["GetCurrentThreadId", "GetTickCount64"]);
+        sys.filters(["GetCurrentThreadId", "GetTickCount64"]).com(
+            "objectarray.h",
+            "IObjectArray",
+            |i| i.s_ok(&["GetCount"]).implement(),
+        );
         let mut dyn_api = builder();
         dyn_api
             .abi(
@@ -1123,6 +1127,11 @@ mod tests {
         let aarch64_slot = fs::read_to_string(arm64_dual.join("winelib/aarch64/slot0.rs")).unwrap();
         assert!(aarch64_slot.contains("pub use ::winelib::wow64 as mem;"));
         assert!(aarch64_slot.contains("::winelib::thread::require_aarch64();"));
+        for slot in [slot0_rs, aarch64_slot] {
+            assert!(slot.contains("fn GetCount(&self) -> Result<u32>"));
+            assert!(slot.contains("fn __com_IObjectArray_GetAt("));
+            assert!(!slot.contains("fn IObjectArray_GetAt("));
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
