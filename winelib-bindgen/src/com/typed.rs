@@ -22,9 +22,92 @@ pub enum ComReturn {
     InOutBoolU32,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Contract {
+    Legacy(ComReturn),
+    Explicit(ComReturn),
+    StatusOrScalar,
+    Owned,
+}
+
+impl Contract {
+    pub(super) fn resolve(
+        self,
+        md: &Metadata,
+        name: &str,
+        id: &str,
+        owners: &mut Vec<Interface>,
+    ) -> Result<ComReturn, String> {
+        if let Self::Legacy(kind) = self {
+            return Ok(kind);
+        }
+        let err = || {
+            format!("cannot infer COM contract for {name}.{id}; check s_ok vs s_ok_owned or use an explicit typed contract or raw call")
+        };
+        let params = winmd::parameters(name, md.table(name)?, id).ok_or_else(err)?;
+        for param in &params {
+            let ty = match &param.ty {
+                Ty::PtrMut(ty, 1) => ty.as_ref(),
+                ty => ty,
+            };
+            if let Ty::ClassName(n) = ty {
+                if n.namespace == "Windows.Win32"
+                    && n.generics.is_empty()
+                    && !owners.iter().any(|i| i.name == n.name)
+                {
+                    owners.push(Interface {
+                        name: n.name.clone(),
+                        header: String::new(),
+                        methods: vec![],
+                        sink: false,
+                    });
+                }
+            }
+        }
+        if let Self::Explicit(kind) = self {
+            return Ok(kind);
+        }
+        // Suggest only a contract. Method::parse still checks the full semantic
+        // signature and the independent erased ABI, including all inputs.
+        let Some((last, inputs)) = params.split_last() else {
+            return if matches!(self, Self::StatusOrScalar) {
+                Ok(ComReturn::Status)
+            } else {
+                Err(err())
+            };
+        };
+        if !matches!(last.ty, Ty::PtrMut(..)) && matches!(self, Self::StatusOrScalar) {
+            return Ok(ComReturn::Status);
+        }
+        let Ty::PtrMut(ty, 1) = &last.ty else {
+            return Err(err());
+        };
+        if last.direction != ParamDirection::Output {
+            return Err(err());
+        }
+        let boolean = Ty::value_named("Windows.Win32", "BOOL");
+        match (self, ty.as_ref()) {
+            (Self::Owned, Ty::ClassName(_)) => Ok(ComReturn::Interface),
+            (Self::Owned, ty) if *ty == Ty::value_named("Windows.Win32", "BSTR") => {
+                Ok(ComReturn::Bstr)
+            }
+            (Self::StatusOrScalar, Ty::U32)
+                if inputs
+                    .last()
+                    .is_some_and(|p| p.direction == ParamDirection::InputOutput) =>
+            {
+                Ok(ComReturn::InOutBoolU32)
+            }
+            (Self::StatusOrScalar, Ty::U32) => Ok(ComReturn::U32),
+            (Self::StatusOrScalar, ty) if *ty == boolean => Ok(ComReturn::Bool),
+            _ => Err(err()),
+        }
+    }
+}
+
 type Key = (String, String);
 pub(super) struct Methods {
-    pending: BTreeMap<Key, (ComReturn, bool)>,
+    pending: BTreeMap<Key, (Contract, bool)>,
     methods: BTreeMap<Key, Method>,
     calls: Vec<Item>,
 }
@@ -32,10 +115,13 @@ impl Methods {
     pub fn new(requests: &[MethodSelection], scalar: &[Key]) -> Result<Self, String> {
         let mut pending = BTreeMap::new();
         for (name, method, kind, reason) in requests {
-            if reason
-                .as_ref()
-                .is_some_and(|r| r.trim().is_empty() || *kind == ComReturn::Status)
-            {
+            if reason.as_ref().is_some_and(|r| {
+                r.trim().is_empty()
+                    || matches!(
+                        kind,
+                        Contract::Explicit(ComReturn::Status) | Contract::Legacy(ComReturn::Status)
+                    )
+            }) {
                 return Err(format!(
                     "COM output override requires an output and a reason: {name}.{method}"
                 ));
@@ -51,7 +137,7 @@ impl Methods {
             calls: vec![],
         })
     }
-    pub fn requested(&mut self, name: &str, id: &str) -> Option<(ComReturn, bool)> {
+    pub fn requested(&mut self, name: &str, id: &str) -> Option<(Contract, bool)> {
         self.pending.remove(&(name.into(), id.into()))
     }
     pub fn insert(&mut self, name: &str, id: &str, method: Method, forward: bool) {

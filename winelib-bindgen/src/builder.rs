@@ -1,5 +1,5 @@
 mod app;
-use crate::{calls, guest, lower, valid_name, Target};
+use crate::{calls, com::Contract, guest, lower, valid_name, Target};
 pub use app::{app, wow64_app, App, TargetAbi, Wow64App};
 use std::{
     collections::BTreeSet,
@@ -24,6 +24,7 @@ pub fn builder() -> Bindgen {
 pub struct Bindgen {
     filters: BTreeSet<String>,
     interfaces: Vec<crate::com::Interface>,
+    grouped_com: bool,
     com_outputs: Option<Vec<(String, String)>>,
     implementations: Vec<String>,
     typed: Vec<crate::com::MethodSelection>,
@@ -36,11 +37,125 @@ pub struct Bindgen {
     optional: BTreeSet<String>,
 }
 
+/// One interface selection for [`Bindgen::com`]. Only named calls get forward bindings.
+pub struct ComInterface {
+    selection: crate::com::Interface,
+    typed: Vec<crate::com::MethodSelection>,
+}
+
+impl ComInterface {
+    /// Select raw forward calls only.
+    pub fn raw(mut self, methods: &[&str]) -> Self {
+        self.selection
+            .methods
+            .extend(methods.iter().map(|m| m.to_string()));
+        self
+    }
+
+    /// Assert S_OK-only success. Infer status, scalar or BOOL-in/out + DWORD
+    /// from WinMD. Also generate the corresponding raw calls.
+    pub fn s_ok(self, methods: &[&str]) -> Self {
+        self.select(methods, Contract::StatusOrScalar, None)
+    }
+
+    /// Assert S_OK-only transfer of one owned interface reference or BSTR.
+    /// On any other HRESULT the caller must have nothing to release.
+    pub fn s_ok_owned(self, methods: &[&str]) -> Self {
+        self.select(methods, Contract::Owned, None)
+    }
+
+    /// Assert an explicit S_OK contract, including any unspecified direction.
+    pub fn typed(mut self, methods: &[(&str, crate::ComReturn)]) -> Self {
+        for &(name, kind) in methods {
+            self = self.select(&[name], Contract::Explicit(kind), None);
+        }
+        self
+    }
+
+    /// Like [`Bindgen::com_typed_output_override`], also selecting the raw call.
+    pub fn typed_output_override(self, method: &str, kind: crate::ComReturn, reason: &str) -> Self {
+        self.select(&[method], Contract::Explicit(kind), Some(reason))
+    }
+
+    fn select(mut self, methods: &[&str], contract: Contract, reason: Option<&str>) -> Self {
+        for &method in methods {
+            self.typed.push((
+                self.selection.name.clone(),
+                method.into(),
+                contract,
+                reason.map(str::to_owned),
+            ));
+        }
+        self.raw(methods)
+    }
+
+    /// Generate the complete callback table and trait. Unselected callbacks
+    /// stay raw; they do not acquire forward bindings.
+    pub fn implement(mut self) -> Self {
+        self.selection.sink = true;
+        self
+    }
+}
+
 impl Bindgen {
+    /// Generate a COM owner and select calls or callbacks for one interface.
+    /// The SDK header must declare its C vtable for paired builds. Use `|i| i`
+    /// for an owner alone. IUnknown, typed interface owners and required BSTR
+    /// imports are included automatically. This does not initialize COM.
+    pub fn com(
+        &mut self,
+        header: &str,
+        name: &str,
+        configure: impl FnOnce(ComInterface) -> ComInterface,
+    ) -> &mut Self {
+        let group = configure(ComInterface {
+            selection: crate::com::Interface {
+                header: header.into(),
+                name: name.into(),
+                methods: vec![],
+                sink: false,
+            },
+            typed: vec![],
+        });
+        if group.selection.sink {
+            self.implementations.push(group.selection.name.clone());
+        }
+        self.interfaces.push(group.selection);
+        self.typed.extend(group.typed);
+        self.grouped_com = true;
+        self.com_projection(&[])
+    }
+
+    fn com_selections(&self) -> Vec<crate::com::Interface> {
+        let mut interfaces = self.interfaces.clone();
+        if !self.grouped_com {
+            return interfaces;
+        }
+        // A later explicit selection may supply its own header or sink.
+        let unknown = match interfaces.iter_mut().find(|i| i.name == "IUnknown") {
+            Some(i) => i,
+            None => {
+                interfaces.push(crate::com::Interface {
+                    header: "unknwn.h".into(),
+                    name: "IUnknown".into(),
+                    methods: vec![],
+                    sink: false,
+                });
+                interfaces.last_mut().unwrap()
+            }
+        };
+        for slot in ["QueryInterface", "AddRef", "Release"] {
+            if !unknown.methods.iter().any(|m| m == slot) {
+                unknown.methods.push(slot.into());
+            }
+        }
+        interfaces
+    }
+
     /// Experimental: select named COM methods (including inherited IUnknown slots)
     /// and optionally emit the full reverse vtable for a Rust sink. The SDK header
     /// must provide C vtable declarations for WoW64. Select native or paired bindings with
-    /// `CoCreateInstance` for the IUnknown ABI. The generated methods do not own
+    /// the implicit IUnknown ABI. The generated methods do not own
     /// the interface pointer, manage references or marshal across apartments.
     pub fn com_interface(
         &mut self,
@@ -59,7 +174,7 @@ impl Bindgen {
     }
 
     /// Generate apartment-bound `com` owners for the selected interfaces. Select
-    /// IUnknown's three methods and CoCreateInstance explicitly. The listed
+    /// IUnknown's three methods explicitly. The listed
     /// methods must be selected HRESULT methods taking exactly one `[out] UINT*`.
     /// The caller asserts S_OK-only semantics. We check the ABI and reject conflicting WinMD annotations.
     /// Other methods remain available as raw functions. Pass `&[]` for owners only.
@@ -74,7 +189,8 @@ impl Bindgen {
 
     /// Opt into typed calls and/or trait methods. Inputs and interface types
     /// come from WinMD. The caller supplies missing direction, ownership and S_OK semantics.
-    /// Select each slot with `com_interface` or `com_implement` first.
+    /// Select each slot with `com_interface` or `com_implement` first. Explicitly
+    /// select interface dependencies even when grouped methods infer the same owners.
     pub fn com_typed(
         &mut self,
         interface: &str,
@@ -83,7 +199,7 @@ impl Bindgen {
         self.typed.extend(
             methods
                 .iter()
-                .map(|&(m, result)| (interface.into(), m.into(), result, None)),
+                .map(|&(m, result)| (interface.into(), m.into(), Contract::Legacy(result), None)),
         );
         self
     }
@@ -100,8 +216,12 @@ impl Bindgen {
         result: crate::ComReturn,
         reason: &str,
     ) -> &mut Self {
-        self.typed
-            .push((interface.into(), method.into(), result, Some(reason.into())));
+        self.typed.push((
+            interface.into(),
+            method.into(),
+            Contract::Legacy(result),
+            Some(reason.into()),
+        ));
         self
     }
 
@@ -319,7 +439,7 @@ impl Bindgen {
         if self.dynamic.is_some() || !self.optional.is_empty() {
             return Err("dynamic_library_name and optional require a Rust ABI".into());
         }
-        if self.filters.is_empty() {
+        if self.filters.is_empty() && self.interfaces.is_empty() {
             return Err("no Win32 names requested".into());
         }
         for name in &self.filters {
@@ -327,16 +447,21 @@ impl Bindgen {
                 return Err(format!("expected a Win32 name, got {name:?}").into());
             }
         }
+        let mut filters = self.filters.clone();
+        // This sys alias provides IUnknown_Vtbl and GUID without an ole32 import.
+        if !self.interfaces.is_empty() {
+            filters.insert("LPUNKNOWN".into());
+        }
         let (_, mut raw) = windows_bindgen::builder()
             .sys()
-            .filters(&self.filters)
+            .filters(&filters)
             .output(output.with_extension("raw.rs"))
             .write_diff();
         let width = app.as_ref().map(|a| a.width);
         let com = crate::com::extend(
             &mut raw,
-            &self.filters,
-            &self.interfaces,
+            &mut filters,
+            &self.com_selections(),
             self.com_outputs.as_deref(),
             (&self.implementations, &self.typed),
             &output,
@@ -362,8 +487,7 @@ impl Bindgen {
                 }
             }
             if let Some(app) = app {
-                let requested = self
-                    .filters
+                let requested = filters
                     .iter()
                     .map(|s| short_name(s))
                     .chain(com.calls.keys().map(String::as_str))

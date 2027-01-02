@@ -3,7 +3,8 @@ mod reverse;
 mod typed;
 mod winmd;
 pub use typed::ComReturn;
-pub(super) type MethodSelection = (String, String, ComReturn, Option<String>);
+pub(super) use typed::Contract;
+pub(super) type MethodSelection = (String, String, Contract, Option<String>);
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
@@ -46,21 +47,7 @@ impl Metadata {
     fn load(mut names: BTreeSet<String>, out: &Path) -> Result<Self, String> {
         let mut md = Self::default();
         names.insert("IUnknown".into());
-        while let Some(name) = names.pop_first() {
-            if md.declarations.contains_key(&name) {
-                continue;
-            }
-            if name == "IInspectable" {
-                return Err("unsupported COM intrinsic IInspectable".into());
-            }
-            let declaration = winmd::lookup(&name)?;
-            if let Some(base) = &declaration.base {
-                names.insert(base.clone());
-            } else if name != "IUnknown" {
-                return Err(format!("not an IUnknown-based interface: {name}"));
-            }
-            md.declarations.insert(name, declaration);
-        }
+        md.load_identities(names)?;
         if md.declarations.len() == 1 {
             return Ok(md);
         }
@@ -80,6 +67,25 @@ impl Metadata {
             }
         }
         Ok(md)
+    }
+
+    fn load_identities(&mut self, mut names: BTreeSet<String>) -> Result<(), String> {
+        while let Some(name) = names.pop_first() {
+            if self.declarations.contains_key(&name) {
+                continue;
+            }
+            if name == "IInspectable" {
+                return Err("unsupported COM intrinsic IInspectable".into());
+            }
+            let declaration = winmd::lookup(&name)?;
+            if let Some(base) = &declaration.base {
+                names.insert(base.clone());
+            } else if name != "IUnknown" {
+                return Err(format!("not an IUnknown-based interface: {name}"));
+            }
+            self.declarations.insert(name, declaration);
+        }
+        Ok(())
     }
 
     fn collect(&mut self, source: &str) -> Result<(), String> {
@@ -257,7 +263,7 @@ impl Metadata {
 
 pub(crate) fn extend(
     raw: &mut String,
-    filters: &BTreeSet<String>,
+    filters: &mut BTreeSet<String>,
     selections: &[Interface],
     outputs: Option<&[(String, String)]>,
     options: (&[String], &[MethodSelection]),
@@ -269,6 +275,8 @@ pub(crate) fn extend(
     if selections.is_empty() && outputs.is_none() {
         return Ok(projection);
     }
+    let original_filters = filters.len();
+    let mut projected = selections.to_vec();
     let mut names = BTreeSet::new();
     let mut headers = BTreeSet::new();
     for i in selections {
@@ -298,7 +306,7 @@ pub(crate) fn extend(
         }
     }
     if !md.tables.contains_key("IUnknown_Vtbl") {
-        return Err("select CoCreateInstance for the IUnknown ABI".into());
+        return Err("missing sys IUnknown ABI".into());
     }
     md.declarations["IUnknown"].verify(md.table("IUnknown")?)?;
     if outputs.is_some() {
@@ -396,13 +404,24 @@ pub(crate) fn extend(
                 **ret == parse_quote!(windows_core::HRESULT) || **ret == parse_quote!(HRESULT);
             md.normalize(ret, &mut projection, 0, false)?;
             let ret = ret.clone();
-            if let Some((kind, override_output)) = plans.requested(name, &id) {
+            if let Some((contract, override_output)) = plans.requested(name, &id) {
                 if !hresult || (!selected && !implementations.contains(name)) {
                     return Err(format!("typed COM method not available: {name}.{id}"));
                 }
+                let kind = contract.resolve(&md, declaring, &id, &mut projected)?;
+                if kind == ComReturn::Bstr && !matches!(contract, Contract::Legacy(_)) {
+                    filters.extend(["SysFreeString".into(), "SysStringLen".into()]);
+                    if implementations.contains(name) {
+                        filters.insert("SysAllocStringLen".into());
+                    }
+                }
                 let method = typed::Method::parse(
                     &md,
-                    selections,
+                    if matches!(contract, Contract::Legacy(_)) {
+                        selections
+                    } else {
+                        &projected
+                    },
                     declaring,
                     &id,
                     f,
@@ -486,7 +505,10 @@ pub(crate) fn extend(
         }
     }
     projection.surface = prettyplease::unparse(&native);
-    if !projection.records.is_empty() || !projection.handles.is_empty() {
+    if filters.len() != original_filters
+        || !projection.records.is_empty()
+        || !projection.handles.is_empty()
+    {
         let mut all = filters.clone();
         all.extend(
             projection
@@ -517,7 +539,17 @@ pub(crate) fn extend(
             paired,
             &plans,
         )?);
-        projection.owners(&md, selections, outputs, paired, &reverse)?;
+        // Dependencies need identities only, not another projection or dispatch table.
+        if projected.len() != selections.len() {
+            md.load_identities(
+                projected[selections.len()..]
+                    .iter()
+                    .map(|i| i.name.clone())
+                    .collect(),
+            )?;
+            md.check_identities(&projected)?;
+        }
+        projection.owners(&md, &projected, outputs, paired, &reverse)?;
     }
     *raw = prettyplease::unparse(&file);
     Ok(projection)

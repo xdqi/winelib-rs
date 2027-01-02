@@ -70,7 +70,7 @@ pub mod project;
 mod projection;
 mod rust_abi;
 mod target;
-pub use builder::{app, builder, wow64_app, App, Bindgen, TargetAbi, Wow64App};
+pub use builder::{app, builder, wow64_app, App, Bindgen, ComInterface, TargetAbi, Wow64App};
 pub use com::ComReturn;
 pub use target::Target;
 
