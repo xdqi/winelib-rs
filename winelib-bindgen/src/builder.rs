@@ -25,6 +25,7 @@ pub struct Bindgen {
     filters: BTreeSet<String>,
     interfaces: Vec<crate::com::Interface>,
     grouped_com: bool,
+    marshaled: BTreeSet<String>,
     com_outputs: Option<Vec<(String, String)>>,
     implementations: Vec<String>,
     typed: Vec<crate::com::MethodSelection>,
@@ -277,6 +278,15 @@ impl Bindgen {
         self.filters([name])
     }
 
+    /// Select raw Win32 imports and synchronous adapters in `params`.
+    /// Only explicitly reviewed synchronous contracts are accepted.
+    /// The adapters return `winelib::Result` for argument preparation only.
+    /// Unknown contracts, standalone bindings and custom DLLs are rejected.
+    pub fn marshal(&mut self, names: &[&str]) -> &mut Self {
+        self.marshaled.extend(names.iter().map(|s| s.to_string()));
+        self.filters(names.iter().copied())
+    }
+
     /// Add multiple names. Repeated selections are harmless.
     pub fn filters(&mut self, names: impl IntoIterator<Item = impl AsRef<str>>) -> &mut Self {
         self.filters
@@ -369,6 +379,10 @@ impl Bindgen {
         {
             return Err("COM needs application system bindings".into());
         }
+        if !self.marshaled.is_empty() && (self.guest32 || self.standalone || self.abi.is_some()) {
+            return Err("marshal needs application system bindings".into());
+        }
+        let plans = crate::marshal::plans(&self.marshaled)?;
         if let Some(source) = &self.abi {
             if self.guest32
                 && (self.dynamic.is_some() || !self.optional.is_empty() || !self.filters.is_empty())
@@ -448,6 +462,9 @@ impl Bindgen {
             }
         }
         let mut filters = self.filters.clone();
+        if plans.iter().any(crate::marshal::Plan::preserve_error) {
+            filters.extend(["GetLastError".into(), "SetLastError".into()]);
+        }
         // This sys alias provides IUnknown_Vtbl and GUID without an ole32 import.
         if !self.interfaces.is_empty() {
             filters.insert("LPUNKNOWN".into());
@@ -458,6 +475,7 @@ impl Bindgen {
             .output(output.with_extension("raw.rs"))
             .write_diff();
         let width = app.as_ref().map(|a| a.width);
+        let params = crate::marshal::generate(&plans, &raw, width == Some(crate::Paired::Pe32))?;
         let com = crate::com::extend(
             &mut raw,
             &mut filters,
@@ -476,6 +494,9 @@ impl Bindgen {
             let width = width.unwrap_or(crate::Paired::Pe32);
             let mut guest = guest::lower_paired(&raw, mode, &com.records, width)?;
             guest.c_checks.insert_str(0, &com.checks);
+            if params.shlwapi {
+                guest.c_checks.insert_str(0, "#include <shlwapi.h>\n");
+            }
             for name in &self.filters {
                 if !guest.names.contains(short_name(name)) {
                     let guest_name = match width {
@@ -494,6 +515,7 @@ impl Bindgen {
                     .collect();
                 let pe = calls::generate(&mut guest, &requested, app.slot, &com, app.width)?;
                 guest.code.push_str(&com.surface);
+                guest.code.push_str(&params.code);
                 return write_pair(&output, guest.code, pe, app, selection, false);
             }
             guest::add_pointer(&mut guest.code, false);
@@ -502,6 +524,7 @@ impl Bindgen {
         }
         let mut result = crate::lower_native(&raw, target, selection.is_some())?;
         result.code.push_str(&com.surface);
+        result.code.push_str(&params.code);
         native_prelude(&mut result.code, selection);
         for name in &self.filters {
             let short = short_name(name);

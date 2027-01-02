@@ -51,6 +51,7 @@ mod calls;
 mod com;
 mod guest;
 mod layout;
+mod marshal;
 
 fn winmd_index() -> Result<&'static windows_metadata::reader::Index, String> {
     use std::sync::OnceLock;
