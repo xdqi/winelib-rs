@@ -1,8 +1,36 @@
 //! Offline projection audit. No SDK headers, target compiler or Wine required.
-use super::{super::Metadata, *};
+use super::{
+    super::{typed::Method, ComReturn, Interface as Selection, Metadata, Projection},
+    *,
+};
 use std::{collections::BTreeMap, fs};
 use syn::{Expr, Item, Lit};
 use windows_metadata::Value;
+
+#[test]
+fn resolve_typedefs_without_erasing_semantic_types() {
+    for (name, expected) in [
+        ("DWORD", Ty::U32),
+        ("TfClientId", Ty::U32),
+        ("WPARAM", Ty::USize),
+        ("LPARAM", Ty::ISize),
+        ("LPDWORD", Ty::PtrMut(Box::new(Ty::U32), 1)),
+        (
+            "PDEBUG_CLIENT",
+            Ty::class_named("Windows.Win32", "IDebugClient"),
+        ),
+    ] {
+        assert_eq!(
+            resolve(Ty::value_named("Windows.Win32", name), 0),
+            Some(expected),
+            "{name}"
+        );
+    }
+    for name in ["BOOL", "BSTR", "HRESULT", "GUID"] {
+        let ty = Ty::value_named("Windows.Win32", name);
+        assert_eq!(resolve(ty.clone(), 0), Some(ty));
+    }
+}
 
 #[test]
 fn positional_checks_preserve_upstream_spelling() {
@@ -119,6 +147,7 @@ fn declarations() -> BTreeMap<&'static str, Declaration> {
 #[ignore = "generates and parses both projections of the full Win32 SDK"]
 fn full_sdk() {
     let defs = declarations();
+    let mut accepted = [0; 6];
     let winrt = Index::new(vec![File::new(windows_default::WINRT.to_vec()).unwrap()]);
     let external: BTreeSet<_> = winrt.iter().map(|(_, name, _)| name).collect();
     let mut non_com = 0;
@@ -208,12 +237,23 @@ fn full_sdk() {
                     placeholders += 1;
                 } else if name != "IUnknown" {
                     assert!(
-                        md.methods.contains_key(&(name.to_owned(), id.clone())),
+                        md.method_names.contains(&(name.to_owned(), id.clone())),
                         "missing {name}.{id}"
                     );
                 }
             }
         }
+        let selected: Vec<_> = md
+            .tables
+            .keys()
+            .filter(|k| defs.contains_key(k.strip_suffix("_Vtbl").unwrap()))
+            .map(|key| Selection {
+                name: key.strip_suffix("_Vtbl").unwrap().into(),
+                methods: vec![],
+                header: String::new(),
+                sink: false,
+            })
+            .collect();
         for &name in batch.iter().chain(["IUnknown"].iter()) {
             let mut chain = vec![name];
             while let Some(base) = &defs[chain.last().unwrap()].base {
@@ -250,6 +290,7 @@ fn full_sdk() {
                 }
                 continue;
             }
+            audit_typed(&md, name, &selected, &mut accepted);
             com += 1;
             let (flat, owners) = md.flattened(name).unwrap();
             let mut names = BTreeSet::new();
@@ -276,6 +317,154 @@ fn full_sdk() {
     }
     fs::remove_dir_all(dir).unwrap();
     eprintln!("{com} derived COM interfaces; {placeholders} placeholders, {keywords} raw identifiers, {hidden} hidden slots, {renamed} renamed slots (including dependencies)");
+    eprintln!("accepted typed shapes: {accepted:?}");
+
     assert_eq!((com, non_com, inspectable), (4262, 45, 32));
     assert!(placeholders > 0 && hidden > 0 && renamed > 0 && keywords > 0);
+}
+
+// Supply every Win32 interface in the batch
+// projection; this measures shape compatibility, not end-to-end selection.
+fn audit_typed(md: &Metadata, name: &str, selected: &[Selection], accepted: &mut [usize; 6]) {
+    use ComReturn::*;
+    for field in md.table(name).unwrap().fields.iter().skip(1) {
+        let id = field.ident.as_ref().unwrap().to_string();
+        let Type::BareFn(mut slot) = field.ty.clone() else {
+            continue;
+        };
+        let syn::ReturnType::Type(_, ret) = &slot.output else {
+            continue;
+        };
+        if **ret != parse_quote!(windows_core::HRESULT) && **ret != parse_quote!(HRESULT) {
+            continue;
+        }
+        let mut projection = Projection::default();
+        if slot
+            .inputs
+            .iter_mut()
+            .any(|t| md.normalize(&mut t.ty, &mut projection, 0, false).is_err())
+        {
+            continue;
+        }
+        for (count, kind) in
+            accepted
+                .iter_mut()
+                .zip([Status, U32, Bool, Bstr, Interface, InOutBoolU32])
+        {
+            if Method::parse(md, selected, name, &id, &slot, kind, false).is_ok() {
+                // Check every accepted contract, not the historical match count.
+                let params = parameters(name, md.table(name).unwrap(), &id).unwrap();
+                assert!(params
+                    .iter()
+                    .all(|p| !p.buffer_or_incomplete && !p.reserved));
+                for (index, p) in params.iter().rev().enumerate() {
+                    let expected = match (kind, index) {
+                        (InOutBoolU32, 1) => ParamDirection::InputOutput,
+                        (Status, _) => ParamDirection::Input,
+                        (_, 0) => ParamDirection::Output,
+                        _ => ParamDirection::Input,
+                    };
+                    assert!(
+                        p.direction == ParamDirection::Unspecified || p.direction == expected,
+                        "direction mismatch on {name}.{id} ({kind:?})"
+                    );
+                }
+                *count += 1;
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "scans all Win32 interface method rows"]
+fn full_sdk_methods() {
+    use windows_metadata::{BufferInfo, BufferSize};
+    let mut counts = BTreeMap::<_, usize>::new();
+    let index = index().unwrap();
+    for (_, _, def) in index
+        .iter()
+        .filter(|(_, _, d)| d.category() == TypeCategory::Interface)
+    {
+        for method in def.methods() {
+            let sig = method.signature(&[]);
+            let rows = method.params_by_sequence(sig.types.len()).unwrap();
+            *counts.entry("methods").or_default() += 1;
+            if sig.return_type == Ty::value_named("Windows.Win32", "HRESULT") {
+                *counts.entry("HRESULT").or_default() += 1;
+            }
+            for (ty, row) in sig.types.iter().zip(rows.params()) {
+                let p = row.unwrap();
+                let direction = match p.direction() {
+                    ParamDirection::Unspecified => "unspecified",
+                    ParamDirection::Input => "in",
+                    ParamDirection::Output => "out",
+                    ParamDirection::InputOutput => "inout",
+                };
+                *counts.entry(direction).or_default() += 1;
+                *counts.entry("optional").or_default() += usize::from(p.is_optional());
+                *counts.entry("retval").or_default() += usize::from(p.is_retval_attribute());
+                *counts.entry("incomplete").or_default() +=
+                    usize::from(p.has_attribute("IncompleteAttribute"));
+                if let Some(attr) = p.find_attribute("BufferAttribute") {
+                    let info = BufferInfo::from_values(&attr.value()).unwrap();
+                    if let BufferSize::Parameter(i) | BufferSize::Dereference(i) = info.count {
+                        assert!(usize::from(i) < sig.types.len());
+                    }
+                    let kind = match (p.buffer_relationship(), info.count) {
+                        (Some(_), _) => "decoded length",
+                        (None, BufferSize::Dereference(_)) => "indirect length",
+                        (None, BufferSize::Constant(_)) if info.bytes => "constant bytes",
+                        _ => panic!("unclassified buffer on {}.{}", def.name(), method.name()),
+                    };
+                    *counts.entry(kind).or_default() += 1;
+                }
+                let inner = match ty {
+                    Ty::PtrMut(t, _) | Ty::PtrConst(t, _) => t.as_ref(),
+                    _ => ty,
+                };
+                let kind = match inner {
+                    Ty::ClassName(n)
+                        if index
+                            .get(&n.namespace, &n.name)
+                            .any(|d| d.category() == TypeCategory::Interface) =>
+                    {
+                        "interface"
+                    }
+                    Ty::ValueName(n) if n.name == "BSTR" => "BSTR",
+                    Ty::ValueName(n) if n.name == "BOOL" => "BOOL",
+                    Ty::ValueName(_)
+                        if matches!(
+                            resolve(inner.clone(), 0),
+                            Some(Ty::U32 | Ty::I32 | Ty::USize | Ty::ISize)
+                        ) =>
+                    {
+                        "scalar alias"
+                    }
+                    _ => "other",
+                };
+                *counts.entry(kind).or_default() += 1;
+            }
+        }
+    }
+    eprintln!("{counts:?}");
+    for (key, n) in [
+        ("methods", 25457),
+        ("HRESULT", 23192),
+        ("in", 24547),
+        ("out", 14858),
+        ("inout", 893),
+        ("unspecified", 4964),
+        ("optional", 5468),
+        ("retval", 6700),
+        ("incomplete", 529),
+        ("decoded length", 2005),
+        ("indirect length", 82),
+        ("constant bytes", 2),
+        ("BOOL", 1275),
+        ("BSTR", 2878),
+        ("interface", 7363),
+        ("scalar alias", 13291),
+    ] {
+        assert_eq!(counts[key], n, "{key}");
+    }
 }

@@ -460,12 +460,76 @@ fn typed_methods() {
                 true,
             );
         if case != "no-element" {
-            b.com_interface("msctf.h", "ITfUIElement", &["GetDescription"], true);
+            b.com_interface(
+                "msctf.h",
+                "ITfUIElement",
+                &["GetDescription", "Show", "IsShown"],
+                true,
+            );
         }
         if case != "no-projection" {
             b.com_projection(&[]);
         }
         match case.as_str() {
+            "setter" | "scalar-setter" => {
+                b.com_interface(
+                    "bdaiface.h",
+                    "IBDA_DigitalDemodulator",
+                    &["put_SymbolRate"],
+                    false,
+                );
+                if case == "setter" {
+                    b.com_typed("IBDA_DigitalDemodulator", &[("put_SymbolRate", U32)])
+                } else {
+                    b.com_projection(&[("IBDA_DigitalDemodulator", "put_SymbolRate")])
+                }
+            }
+            "inout-as-output" => b
+                .com_interface(
+                    "bdaiface.h",
+                    "IBDA_DigitalDemodulator",
+                    &["get_SymbolRate"],
+                    false,
+                )
+                .com_typed("IBDA_DigitalDemodulator", &[("get_SymbolRate", U32)]),
+            "buffer" | "override-buffer" => {
+                b.com_interface(
+                    "bdaiface.h",
+                    "IFrequencyMap",
+                    &["put_FrequencyMapping"],
+                    false,
+                );
+                if case == "buffer" {
+                    b.com_typed("IFrequencyMap", &[("put_FrequencyMapping", U32)])
+                } else {
+                    b.com_typed_output_override(
+                        "IFrequencyMap",
+                        "put_FrequencyMapping",
+                        U32,
+                        "negative control",
+                    )
+                }
+            }
+            "redundant" => {
+                b.com_typed_output_override("ITfUIElement", "IsShown", Bool, "negative control")
+            }
+            "no-reason" => b.com_typed_output_override("ITfUIElement", "IsShown", Bool, " "),
+            "override-type" => b
+                .com_interface(
+                    "portabledevicetypes.h",
+                    "IPortableDeviceKeyCollection",
+                    &["GetCount"],
+                    false,
+                )
+                .com_typed_output_override(
+                    "IPortableDeviceKeyCollection",
+                    "GetCount",
+                    Bool,
+                    "negative control",
+                ),
+            "unknown-slot" => b.com_typed("IUnknown", &[("QueryInterface", Interface)]),
+            "bool-as-u32" => b.com_typed("ITfUIElement", &[("IsShown", U32)]),
+            "input-as-output" => b.com_typed("ITfUIElement", &[("Show", Bool)]),
             "no-element" => b.com_typed("ITfUIElementMgr", &[("GetUIElement", Interface)]),
             "as-string" => b.com_typed("ITfUIElementMgr", &[("GetUIElement", Bstr)]),
             "as-interface" => b.com_typed("ITfUIElement", &[("GetDescription", Interface)]),
@@ -487,20 +551,58 @@ fn typed_methods() {
                 if case != "read-only" {
                     b.filter("SysAllocStringLen");
                 }
-                b.com_interface("urlmon.h", "IUri", &["IsEqual"], false)
-                    .com_typed("IUri", &[("IsEqual", Bool)])
-                    .com_interface("msctf.h", "IEnumTfUIElements", &["Clone"], true)
-                    .com_implement(&["ITfUIElement", "ITfUIElementMgr", "IEnumTfUIElements"])
-                    .com_typed("IEnumTfUIElements", &[("Clone", Interface)])
-                    .com_typed("ITfUIElement", &[("GetDescription", Bstr)])
-                    .com_typed(
-                        "ITfUIElementMgr",
-                        &[
-                            ("BeginUIElement", InOutBoolU32),
-                            ("GetUIElement", Interface),
-                            ("EndUIElement", Status),
-                        ],
-                    )
+                b.com_interface(
+                    "dbgeng.h",
+                    "IDebugSystemObjects2",
+                    &["GetNumberThreads"],
+                    false,
+                )
+                .com_typed("IDebugSystemObjects2", &[("GetNumberThreads", U32)])
+                .com_interface("d3d9.h", "IDirect3DDevice9", &["ValidateDevice"], false)
+                .com_typed("IDirect3DDevice9", &[("ValidateDevice", U32)])
+                .com_interface(
+                    "portabledevicetypes.h",
+                    "IPortableDeviceKeyCollection",
+                    &["GetCount"],
+                    false,
+                )
+                .com_typed_output_override(
+                    "IPortableDeviceKeyCollection",
+                    "GetCount",
+                    U32,
+                    "SDK GetCount returns the collection size in pcElems",
+                )
+                .com_interface("urlmon.h", "IUri", &["IsEqual"], false)
+                .com_typed("IUri", &[("IsEqual", Bool)])
+                .com_interface("msctf.h", "IEnumTfUIElements", &["Clone"], true)
+                .com_implement(&["ITfUIElement", "ITfUIElementMgr", "IEnumTfUIElements"])
+                .com_typed("IEnumTfUIElements", &[("Clone", Interface)])
+                .com_typed(
+                    "ITfUIElement",
+                    &[
+                        ("GetDescription", Bstr),
+                        ("Show", Status),
+                        ("IsShown", Bool),
+                    ],
+                )
+                .com_interface(
+                    "objectarray.h",
+                    "IObjectCollection",
+                    &["GetCount", "AddObject"],
+                    false,
+                )
+                .com_typed(
+                    "IObjectCollection",
+                    &[("GetCount", U32), ("AddObject", Status)],
+                )
+                .com_typed(
+                    "ITfUIElementMgr",
+                    &[
+                        ("BeginUIElement", InOutBoolU32),
+                        ("GetUIElement", Interface),
+                        ("EndUIElement", Status),
+                    ],
+                )
             }
         };
         if env::var("WINELIB_TARGET").unwrap() == "wow64" {
@@ -555,6 +657,12 @@ fn typed_methods() {
                 && code.contains("Option<&ITfUIElement>")
                 && code.contains("inout: &mut i32")
         );
+        assert_eq!(code.matches("fn GetCount(&self) -> Result<u32>").count(), 2);
+        assert!(code.contains("fn GetNumberThreads(&self) -> Result<u32>"));
+        assert!(code.contains("fn ValidateDevice(&self) -> Result<u32>"));
+        assert!(code.contains("fn AddObject(&self, arg0: Option<&IUnknown>) -> Result<()>"));
+        assert!(code.contains("fn Show(&self, arg0: bool) -> Result<()>"));
+        assert!(code.contains("fn IsShown(&self) -> Result<i32>"));
         assert!(code.contains("fn Clone(&self) -> Result<IEnumTfUIElements>"));
         assert!(code.contains("fn IsEqual(&self, arg0: Option<&IUri>) -> Result<i32>"));
         assert_eq!(code.contains("fn from_wide("), target != "i386");
@@ -563,6 +671,17 @@ fn typed_methods() {
     let good = fs::read(&path).unwrap();
     for (case, reason) in [
         ("no-projection", "require com_projection"),
+        ("unknown-slot", "mismatched typed signature"),
+        ("setter", "output direction mismatch"),
+        ("scalar-setter", "output direction mismatch"),
+        ("inout-as-output", "output direction mismatch"),
+        ("buffer", "unsupported buffer"),
+        ("override-buffer", "unsupported buffer"),
+        ("redundant", "output direction mismatch"),
+        ("no-reason", "requires an output and a reason"),
+        ("override-type", "mismatched typed signature"),
+        ("bool-as-u32", "mismatched typed signature"),
+        ("input-as-output", "mismatched typed signature"),
         ("no-element", "mismatched typed signature"),
         ("as-string", "mismatched typed signature"),
         ("as-interface", "mismatched typed signature"),

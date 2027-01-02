@@ -61,7 +61,7 @@ impl Bindgen {
     /// Generate apartment-bound `com` owners for the selected interfaces. Select
     /// IUnknown's three methods and CoCreateInstance explicitly. The listed
     /// methods must be selected HRESULT methods taking exactly one `[out] UINT*`.
-    /// The caller declares direction and S_OK-only semantics; we check the ABI.
+    /// The caller asserts S_OK-only semantics. We check the ABI and reject conflicting WinMD annotations.
     /// Other methods remain available as raw functions. Pass `&[]` for owners only.
     pub fn com_projection(&mut self, out_u32: &[(&str, &str)]) -> &mut Self {
         self.com_outputs.get_or_insert_with(Vec::new).extend(
@@ -73,7 +73,7 @@ impl Bindgen {
     }
 
     /// Opt into typed calls and/or trait methods. Inputs and interface types
-    /// come from WinMD; the caller declares output direction and S_OK ownership.
+    /// come from WinMD. The caller supplies missing direction, ownership and S_OK semantics.
     /// Select each slot with `com_interface` or `com_implement` first.
     pub fn com_typed(
         &mut self,
@@ -83,8 +83,25 @@ impl Bindgen {
         self.typed.extend(
             methods
                 .iter()
-                .map(|&(m, result)| (interface.into(), m.into(), result)),
+                .map(|&(m, result)| (interface.into(), m.into(), result, None)),
         );
+        self
+    }
+
+    /// Select one typed method whose final output is incorrectly marked input
+    /// or input/output in WinMD. Cite the independently verified contract in
+    /// `reason`. This replaces (not supplements) `com_typed` for this slot.
+    /// Does not override ABI, buffer, optionality or other parameter checks.
+    /// A stale override fails if the direction no longer conflicts.
+    pub fn com_typed_output_override(
+        &mut self,
+        interface: &str,
+        method: &str,
+        result: crate::ComReturn,
+        reason: &str,
+    ) -> &mut Self {
+        self.typed
+            .push((interface.into(), method.into(), result, Some(reason.into())));
         self
     }
 

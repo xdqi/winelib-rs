@@ -610,7 +610,7 @@ The last flag on `com_interface` selects a complete reverse table for a Rust
 implementation. The optional `com_projection` adds a `com` module. With
 `use w::com::{Interface, IObjectArray}`, `obj.cast::<IObjectArray>()?` returns
 an owner; `unsafe { array.GetCount()? }` reads one explicitly declared `[out]
-u32`. The builder checks the ABI, **not** parameter direction. Only request
+u32`. The builder checks the ABI and rejects conflicting WinMD directions. Only request
 this projection for a single scalar output valid on S_OK; all nonzero statuses
 are returned unchanged in `Err(i32)`. Raw methods remain available for all
 other contracts, including buffers and multiple outputs.
@@ -638,9 +638,18 @@ b.filter("CoCreateInstance")
     .com_typed("IObjectCollection", &[("GetCount", U32), ("AddFromArray", Status)]);
 ```
 
-The binding checks the WinMD method **and** its vtable slot. The builder's
-contract is still an assertion about direction, ownership and status codes:
-use it only when exactly S_OK delivers a value. `Status` returns `Result<()>`,
+The binding checks the WinMD method **and** its vtable slot. An explicit
+contract can supply an unspecified direction, but cannot silently turn an input
+or in/out parameter into a pure output. A pointer alias such as `PULONG` does
+not require a retval marker. Buffer, incomplete and reserved annotations are
+not supported by these typed contracts. Use raw calls for those methods.
+
+For an independently verified error in the final parameter's WinMD direction,
+use `com_typed_output_override(interface, method, kind, reason)` instead of
+`com_typed` for that slot. Provide a nonempty explanation in the build script.
+This only corrects a conflicting final direction to output; it does not waive
+ABI, ownership or buffer requirements. A redundant override fails generation.
+The caller must still verify ownership and that exactly S_OK delivers a value. `Status` returns `Result<()>`,
 `U32` returns `Result<u32>` and `Bool` retains the 32-bit BOOL in `Result<i32>`.
 `InOutBoolU32` takes `&mut i32`, committing changes only on S_OK, and returns
 `Result<u32>`. Do not also list these slots as scalar shortcuts. Use raw calls

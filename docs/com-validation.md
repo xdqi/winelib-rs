@@ -55,6 +55,48 @@ not installed headers. It generates both projections in bounded batches.
   `IVssWMDependency.Release` and `IViewObject.Unfreeze` inspect generated
   offsets, not execution or target-specific SDK compilation.
 
+### Typed method audit (baseline `4264acc`)
+
+The `full_sdk` filter above also runs `full_sdk_methods`. Use `full_sdk_methods`
+alone for a reader-only census without generating Rust. The pinned Win32 file
+has 25,457 interface method rows (including architecture variants and overrides),
+23,192 returning `HRESULT`. All 45,262 parameters map by sequence:
+
+- 24,547 input, 14,858 output, 893 input/output and 4,964 unspecified;
+  5,468 optional, 6,700 `RetValAttribute`, 529 `IncompleteAttribute`.
+- 2,089 buffer annotations: `buffer_relationship()` decodes 2,005;
+  `BufferInfo` accounts for the remaining 82 dereferenced counts and two
+  constant byte sizes. The audit checks parameter indices, not buffer safety.
+- Counting named types directly or behind data pointers gives 7,363 Win32
+  interface references, 2,878 BSTRs, 1,275 BOOLs and 13,291 aliases resolving
+  to the four supported scalar types. These are parameter counts, not methods.
+
+The typed parser uses the verified declaring slot and WinMD signature, including
+native aliases such as `PDEBUG_CLIENT` and `LPDWORD`. It still checks the
+normalized Rust ABI. No ergonomic `Param`, `Option` or `Result` signature is
+needed. `com_typed` supplies unspecified direction and asserts ownership and
+S_OK-only semantics. `RetValAttribute` is not required: `IObjectArray.GetCount`
+and `IDebugSystemObjects2.GetNumberThreads` both declare outputs. The latter
+uses `PULONG`, which resolves to the same storage as an explicit `ULONG*`.
+
+`full_sdk` tries all six contracts on normalized HRESULT slots declared by
+4,262 ordinary COM interfaces. Its synthetic selection includes every Win32
+interface table in the batch, not WinRT-only dependencies. For each match the
+audit checks direction and excludes buffer, incomplete and reserved parameters.
+The counts are observations, not acceptance criteria or proof of call safety.
+On the pinned SDK, 386 additional contracts matched and 74 previously accepted
+contracts were rejected relative to `4264acc`. Of those rejected, 24 had an
+input and 44 an in/out parameter in the pure output position. No automatic
+output inference or direction override is enabled during the scan.
+
+The `typed_methods` integration test inspects i386, x86_64 and WoW64 output,
+including inherited `GetCount` and optional `IUnknown` input. Its offline x64
+callback fixture round-trips `Show`/`IsShown` and checks that a true BOOL
+result of -1 is not normalized to 1. `IDebugSystemObjects2.GetNumberThreads`
+now accepts `U32`. `put_SymbolRate` is rejected as an output by both typed
+and scalar projections. The final-direction override requires a reason and
+cannot bypass type, buffer or stale-override checks.
+
 ## Runtime checks
 
 The [CLI tests](../cargo-winelib/tests/com.rs) run the same [application](../cargo-winelib/tests/com/)

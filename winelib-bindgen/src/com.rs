@@ -3,7 +3,7 @@ mod reverse;
 mod typed;
 mod winmd;
 pub use typed::ComReturn;
-pub(super) type MethodSelection = (String, String, ComReturn);
+pub(super) type MethodSelection = (String, String, ComReturn, Option<String>);
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
@@ -32,7 +32,9 @@ pub(crate) struct Projection {
 #[derive(Default)]
 struct Metadata {
     tables: BTreeMap<String, ItemStruct>,
-    methods: BTreeMap<(String, String), syn::Signature>,
+    // The SDK audit still checks projected names, never their generic signatures.
+    #[cfg(test)]
+    method_names: BTreeSet<(String, String)>,
     declarations: BTreeMap<String, winmd::Declaration>,
     aliases: BTreeMap<String, Type>,
     records: BTreeSet<String>,
@@ -83,6 +85,7 @@ impl Metadata {
     fn collect(&mut self, source: &str) -> Result<(), String> {
         for item in syn::parse_file(source).map_err(|e| e.to_string())?.items {
             match item {
+                #[cfg(test)]
                 Item::Impl(i) if i.trait_.is_none() => {
                     let Type::Path(path) = &*i.self_ty else {
                         continue;
@@ -92,8 +95,8 @@ impl Metadata {
                     };
                     for item in i.items {
                         if let syn::ImplItem::Fn(f) = item {
-                            self.methods
-                                .insert((id.to_string(), f.sig.ident.to_string()), f.sig);
+                            self.method_names
+                                .insert((id.to_string(), f.sig.ident.to_string()));
                         }
                     }
                 }
@@ -393,11 +396,19 @@ pub(crate) fn extend(
                 **ret == parse_quote!(windows_core::HRESULT) || **ret == parse_quote!(HRESULT);
             md.normalize(ret, &mut projection, 0, false)?;
             let ret = ret.clone();
-            if let Some(kind) = plans.requested(name, &id) {
+            if let Some((kind, override_output)) = plans.requested(name, &id) {
                 if !hresult || (!selected && !implementations.contains(name)) {
                     return Err(format!("typed COM method not available: {name}.{id}"));
                 }
-                let method = typed::Method::parse(&md, selections, declaring, &id, f, kind)?;
+                let method = typed::Method::parse(
+                    &md,
+                    selections,
+                    declaring,
+                    &id,
+                    f,
+                    kind,
+                    override_output,
+                )?;
                 plans.insert(name, &id, method, selected);
             }
             writeln!(
@@ -408,7 +419,19 @@ pub(crate) fn extend(
             if selected {
                 let ident = syn::Ident::new(&format!("{name}_{id}"), vt.ident.span());
                 if hresult && f.inputs.len() == 2 && f.inputs[1].ty == parse_quote!(*mut u32) {
-                    projection.scalar_outputs.insert((name.clone(), id.clone()));
+                    let key = (name.clone(), id.clone());
+                    if outputs.is_some_and(|keys| keys.contains(&key)) {
+                        typed::Method::parse(
+                            &md,
+                            selections,
+                            declaring,
+                            &id,
+                            f,
+                            ComReturn::U32,
+                            false,
+                        )?;
+                        projection.scalar_outputs.insert(key);
+                    }
                 }
                 let slot = field.ident.as_ref().unwrap();
                 let table = &vt.ident;

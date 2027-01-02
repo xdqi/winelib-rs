@@ -1,9 +1,9 @@
-//! WinMD owns identity and slot order. windows-bindgen owns Rust spelling and ABI types.
+//! WinMD owns identity, slot order and method semantics. windows-bindgen owns Rust spelling and ABI types.
 use std::{collections::BTreeSet, sync::OnceLock};
 use syn::{parse_quote, ItemStruct, Type};
 use windows_metadata::{
-    reader::{File, Index, TypeCategory, TypeDef},
-    HasAttributes, MethodAttributes, TypeAttributes, Value,
+    reader::{File, Index, ParamDirection, TypeCategory, TypeDef},
+    HasAttributes, MethodAttributes, Type as Ty, TypeAttributes, Value,
 };
 
 fn index() -> Result<&'static Index, String> {
@@ -32,11 +32,102 @@ pub(super) struct Slot {
     special: bool,
 }
 
-pub(super) fn lookup(name: &str) -> Result<Declaration, String> {
-    let mut defs = index()?.get("Windows.Win32", name).filter(|def| {
+fn interfaces(name: &str) -> Result<impl Iterator<Item = TypeDef<'static>> + '_, String> {
+    Ok(index()?.get("Windows.Win32", name).filter(|def| {
         def.category() == TypeCategory::Interface
             && !def.flags().contains(TypeAttributes::WindowsRuntime)
-    });
+    }))
+}
+
+#[derive(PartialEq)]
+pub(super) struct Parameter {
+    pub ty: Ty,
+    pub direction: ParamDirection,
+    pub optional: bool,
+    pub reserved: bool,
+    pub buffer_or_incomplete: bool,
+}
+
+// Match the verified declaring table by position, not the SDK spelling: the
+// projection renames accessors and overloads. Never choose a host architecture.
+pub(super) fn parameters(name: &str, table: &ItemStruct, id: &str) -> Option<Vec<Parameter>> {
+    // IUnknown is sys-only and has no base prefix or typed surface.
+    if name == "IUnknown" {
+        return None;
+    }
+    let position = table
+        .fields
+        .iter()
+        .skip(1)
+        .position(|f| f.ident.as_ref().is_some_and(|i| i == id))?;
+    let mut result = None;
+    for def in interfaces(name).ok()? {
+        let method = def
+            .methods()
+            .filter(|m| !m.has_attribute("NativeOverrideSlotAttribute"))
+            .nth(position)?;
+        let sig = method.signature(&[]);
+        if sig.return_type != Ty::value_named("Windows.Win32", "HRESULT") {
+            return None;
+        }
+        let rows = method.params_by_sequence(sig.types.len()).ok()?;
+        let params = sig
+            .types
+            .into_iter()
+            .zip(rows.params())
+            .map(|(ty, p)| {
+                let p = (*p)?;
+                Some(Parameter {
+                    ty: resolve(ty, 0)?,
+                    direction: p.direction(),
+                    optional: p.is_optional(),
+                    reserved: p.is_reserved(),
+                    buffer_or_incomplete: p.has_attribute("BufferAttribute")
+                        || p.has_attribute("IncompleteAttribute"),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if result.as_ref().is_some_and(|prior| *prior != params) {
+            return None;
+        }
+        result = Some(params);
+    }
+    result
+}
+
+// Resolve native aliases and unscoped enum aliases only. A one-field record
+// or a handle with the same storage is not evidence of scalar semantics.
+fn resolve(ty: Ty, depth: usize) -> Option<Ty> {
+    if depth > 32 {
+        return None;
+    }
+    if let Ty::PtrMut(inner, pointers) = ty {
+        return Some(Ty::PtrMut(Box::new(resolve(*inner, depth + 1)?), pointers));
+    }
+    let Ty::ValueName(n) = &ty else {
+        return Some(ty);
+    };
+    if n.namespace != "Windows.Win32"
+        || !n.generics.is_empty()
+        || matches!(n.name.as_str(), "BOOL" | "HRESULT" | "BSTR")
+    {
+        return Some(ty);
+    }
+    let mut defs = index().ok()?.get(&n.namespace, &n.name);
+    let d = defs.next()?;
+    if defs.next().is_some() {
+        return None;
+    }
+    if d.has_attribute("NativeTypedefAttribute")
+        || (d.category() == TypeCategory::Enum && !d.has_attribute("ScopedEnumAttribute"))
+    {
+        return resolve(d.underlying_type()?, depth + 1);
+    }
+    Some(ty)
+}
+
+pub(super) fn lookup(name: &str) -> Result<Declaration, String> {
+    let mut defs = interfaces(name)?;
     let first = Declaration::read(
         defs.next()
             .ok_or_else(|| format!("missing COM metadata for {name}"))?,

@@ -58,11 +58,12 @@ impl com::ITfUIElement_Impl for Label {
     unsafe fn GetGUID(&self, _: *mut w::GUID) -> i32 {
         FAIL
     }
-    unsafe fn Show(&self, _: i32) -> i32 {
-        FAIL
+    fn Show(&self, show: bool) -> com::Result<()> {
+        self.0.set(if show { -1 } else { 0 });
+        Ok(())
     }
-    unsafe fn IsShown(&self, _: *mut i32) -> i32 {
-        FAIL
+    fn IsShown(&self) -> com::Result<i32> {
+        Ok(self.0.get())
     }
 }
 
@@ -117,6 +118,10 @@ fn main() {
         assert_eq!(BSTR::from_wide(&[0]).err(), Some(0x8007000eu32 as i32));
         let root = Label(Cell::new(0)).into_com().unwrap();
         let element = root.cast::<com::ITfUIElement>().unwrap();
+        element.Show(true).unwrap();
+        assert_eq!(element.IsShown().unwrap(), -1);
+        element.Show(false).unwrap();
+        assert_eq!(element.IsShown().unwrap(), 0);
         let bstr = element.GetDescription().unwrap();
         assert_eq!(bstr.as_wide(), &[65, 0, 66]);
         assert_eq!(FREES.get(), 0);

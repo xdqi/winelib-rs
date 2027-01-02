@@ -1,11 +1,9 @@
-//! Pair the ergonomic WinMD method with its erased vtable slot. Direction is
+//! Pair the WinMD declaration with its erased vtable slot. Direction is
 //! explicit: neither a writable pointer nor an HRESULT implies a getter.
-use super::{Interface, Metadata, MethodSelection};
+use super::{winmd, Interface, Metadata, MethodSelection};
 use std::collections::{BTreeMap, BTreeSet};
-use syn::{
-    parse_quote, spanned::Spanned, Expr, FnArg, Ident, Item, ReturnType, Signature, Stmt, Type,
-    TypeBareFn,
-};
+use syn::{parse_quote, spanned::Spanned, Expr, FnArg, Ident, Item, Stmt, Type, TypeBareFn};
+use windows_metadata::{reader::ParamDirection, Type as Ty};
 
 /// Explicit S_OK-only contract for `Bindgen::com_typed`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,16 +24,24 @@ pub enum ComReturn {
 
 type Key = (String, String);
 pub(super) struct Methods {
-    pending: BTreeMap<Key, ComReturn>,
+    pending: BTreeMap<Key, (ComReturn, bool)>,
     methods: BTreeMap<Key, Method>,
     calls: Vec<Item>,
 }
 impl Methods {
     pub fn new(requests: &[MethodSelection], scalar: &[Key]) -> Result<Self, String> {
         let mut pending = BTreeMap::new();
-        for (name, method, kind) in requests {
+        for (name, method, kind, reason) in requests {
+            if reason
+                .as_ref()
+                .is_some_and(|r| r.trim().is_empty() || *kind == ComReturn::Status)
+            {
+                return Err(format!(
+                    "COM output override requires an output and a reason: {name}.{method}"
+                ));
+            }
             let key = (name.clone(), method.clone());
-            if scalar.contains(&key) || pending.insert(key, *kind).is_some() {
+            if scalar.contains(&key) || pending.insert(key, (*kind, reason.is_some())).is_some() {
                 return Err(format!("duplicate typed COM method {name}.{method}"));
             }
         }
@@ -45,7 +51,7 @@ impl Methods {
             calls: vec![],
         })
     }
-    pub fn requested(&mut self, name: &str, id: &str) -> Option<ComReturn> {
+    pub fn requested(&mut self, name: &str, id: &str) -> Option<(ComReturn, bool)> {
         self.pending.remove(&(name.into(), id.into()))
     }
     pub fn insert(&mut self, name: &str, id: &str, method: Method, forward: bool) {
@@ -92,71 +98,29 @@ impl Methods {
     }
 }
 
-fn generic(ty: &Type, path: syn::Path) -> Option<&Type> {
-    let Type::Path(p) = ty else { return None };
-    let mut outer = p.path.clone();
-    outer.segments.last_mut()?.arguments = syn::PathArguments::None;
-    if p.qself.is_some() || outer != path {
+fn interface(ty: &Ty, selected: &[Interface]) -> Option<Ident> {
+    let Ty::ClassName(n) = ty else { return None };
+    // Selections are verified Win32 interfaces, including the declaring
+    // interface for Self and the intrinsic IUnknown when explicitly selected.
+    if n.namespace != "Windows.Win32"
+        || !n.generics.is_empty()
+        || !selected.iter().any(|s| s.name == n.name)
+    {
         return None;
     }
-    let syn::PathArguments::AngleBracketed(args) = &p.path.segments.last()?.arguments else {
-        return None;
-    };
-    match args.args.first()? {
-        syn::GenericArgument::Type(t) if args.args.len() == 1 => Some(t),
-        _ => None,
+    syn::parse_str(&n.name).ok()
+}
+
+fn scalar(ty: &Ty, abi: &Type) -> bool {
+    match ty {
+        Ty::U32 => *abi == parse_quote!(u32),
+        Ty::I32 => *abi == parse_quote!(i32),
+        Ty::USize => *abi == parse_quote!(usize),
+        Ty::ISize => *abi == parse_quote!(isize),
+        _ => false,
     }
 }
-// Resolve only scalar aliases (e.g. DWORD, TfClientId and WPARAM). An
-// unrelated wrapper with the same ABI width must not become an integer.
-fn scalar<'a>(md: &'a Metadata, mut high: &'a Type, abi: &Type) -> bool {
-    for _ in 0..=32 {
-        if high == abi {
-            return true;
-        }
-        let Type::Path(p) = high else { break };
-        let Some(id) = p.path.get_ident() else { break };
-        let Some(alias) = md.aliases.get(&id.to_string()) else {
-            break;
-        };
-        high = alias;
-    }
-    false
-}
-// Both inputs and outputs refer to the slot's declaring interface, even
-// when the selected table is a derived interface with a different IID.
-fn interface(ty: &Type, declaring: &str, selected: &[Interface]) -> Option<Ident> {
-    let Type::Path(path) = ty else { return None };
-    let id = if *ty == parse_quote!(windows_core::IUnknown) {
-        parse_quote!(IUnknown)
-    } else if path.path.is_ident("Self") {
-        Ident::new(declaring, ty.span())
-    } else {
-        path.path.get_ident()?.clone()
-    };
-    selected.iter().any(|s| id == s.name).then_some(id)
-}
-fn param(sig: &Signature, ty: &Type, declaring: &str, selected: &[Interface]) -> Option<Ident> {
-    for predicate in &sig.generics.where_clause.as_ref()?.predicates {
-        let syn::WherePredicate::Type(bound) = predicate else {
-            continue;
-        };
-        if bound.bounded_ty != *ty || bound.bounds.len() != 1 {
-            continue;
-        }
-        let syn::TypeParamBound::Trait(tr) = bound.bounds.first()? else {
-            return None;
-        };
-        let path = &tr.path;
-        let arg: Type = parse_quote!(#path);
-        return interface(
-            generic(&arg, parse_quote!(windows_core::Param))?,
-            declaring,
-            selected,
-        );
-    }
-    None
-}
+
 pub(super) struct Method {
     kind: ComReturn,
     result: Type,
@@ -173,74 +137,58 @@ impl Method {
         id: &str,
         slot: &TypeBareFn,
         kind: ComReturn,
+        override_output: bool,
     ) -> Result<Self, String> {
         let err = || format!("unsupported or mismatched typed signature {name}.{id} ({kind:?})");
-        let sig = md.methods.get(&(name.into(), id.into())).ok_or_else(err)?;
-        let ReturnType::Type(_, ret) = &sig.output else {
-            return Err(err());
-        };
-        let mut params = sig
-            .inputs
-            .iter()
-            .skip(1)
-            .map(|a| match a {
-                FnArg::Typed(t) => Ok(&*t.ty),
-                _ => Err(err()),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut params = winmd::parameters(name, md.table(name)?, id).ok_or_else(err)?;
+        let boolean = Ty::value_named("Windows.Win32", "BOOL");
         let mut raw = slot
             .inputs
             .iter()
             .skip(1)
             .map(|a| &a.ty)
             .collect::<Vec<_>>();
-        let retval = generic(ret, parse_quote!(windows_core::Result));
-        if retval.is_none() && **ret != parse_quote!(windows_core::HRESULT) {
-            return Err(err());
+        // No scalar contract accounts for a buffer length or partial metadata.
+        if params.iter().any(|p| p.buffer_or_incomplete || p.reserved) {
+            return Err(format!(
+                "unsupported buffer, incomplete or reserved parameter on {name}.{id}"
+            ));
         }
         let result: Type = if kind == ComReturn::Status {
-            if retval.is_some() {
-                return Err(err());
-            }
             parse_quote!(())
         } else {
             let out = raw.pop().ok_or_else(err)?;
-            let high = if let Some(t) = retval {
-                t
-            } else {
-                let Type::Ptr(ptr) = params.pop().ok_or_else(err)? else {
-                    return Err(err());
-                };
-                if ptr.mutability.is_none() {
-                    return Err(err());
-                }
-                &*ptr.elem
+            let param = params.pop().ok_or_else(err)?;
+            let Ty::PtrMut(pointee, 1) = param.ty else {
+                return Err(err());
             };
+            if param.optional {
+                return Err(err());
+            }
+            let conflict = matches!(
+                param.direction,
+                ParamDirection::Input | ParamDirection::InputOutput
+            );
+            if conflict != override_output {
+                return Err(format!("COM output direction mismatch on {name}.{id}: WinMD {:?}, override={override_output}", param.direction));
+            }
             match kind {
                 ComReturn::U32 | ComReturn::InOutBoolU32
-                    if *out == parse_quote!(*mut u32) && scalar(md, high, &parse_quote!(u32)) =>
+                    if *out == parse_quote!(*mut u32) && *pointee == Ty::U32 =>
                 {
                     parse_quote!(u32)
                 }
-                ComReturn::Bool
-                    if *out == parse_quote!(*mut i32)
-                        && *high == parse_quote!(windows_core::BOOL) =>
-                {
+                ComReturn::Bool if *out == parse_quote!(*mut i32) && *pointee == boolean => {
                     parse_quote!(i32)
                 }
                 ComReturn::Bstr
                     if *out == parse_quote!(*mut *mut core::ffi::c_void)
-                        && *high == parse_quote!(windows_core::BSTR) =>
+                        && *pointee == Ty::value_named("Windows.Win32", "BSTR") =>
                 {
                     parse_quote!(BSTR)
                 }
                 ComReturn::Interface if *out == parse_quote!(*mut *mut core::ffi::c_void) => {
-                    let ty = if retval.is_some() {
-                        high
-                    } else {
-                        generic(high, parse_quote!(Option)).ok_or_else(err)?
-                    };
-                    let ty = interface(ty, name, selected).ok_or_else(err)?;
+                    let ty = interface(&pointee, selected).ok_or_else(err)?;
                     parse_quote!(#ty)
                 }
                 _ => return Err(err()),
@@ -261,37 +209,45 @@ impl Method {
         if kind == ComReturn::InOutBoolU32 && n == 0 {
             return Err(err());
         }
-        for (i, (abi, high)) in raw.into_iter().zip(params).enumerate() {
-            let arg = Ident::new(&format!("arg{i}"), sig.ident.span());
+        for (i, (abi, param)) in raw.into_iter().zip(params).enumerate() {
+            let arg = Ident::new(&format!("arg{i}"), abi.span());
+            // As in windows-bindgen, an unspecified by-value BOOL or interface
+            // has no writable argument storage. Do not apply this to pointers.
+            let input = matches!(
+                param.direction,
+                ParamDirection::Input | ParamDirection::Unspecified
+            );
             if kind == ComReturn::InOutBoolU32 && i + 1 == n {
-                if *abi != parse_quote!(*mut i32) || *high != parse_quote!(*mut windows_core::BOOL)
+                if *abi != parse_quote!(*mut i32)
+                    || param.optional
+                    || !matches!(
+                        param.direction,
+                        ParamDirection::InputOutput | ParamDirection::Unspecified
+                    )
+                    || param.ty != Ty::PtrMut(Box::new(boolean.clone()), 1)
                 {
                     return Err(err());
                 }
                 m.inputs.push(parse_quote!(inout: &mut i32));
                 m.call_args.push(parse_quote!(&mut *temp));
                 m.callback_args.push(parse_quote!(&mut temp));
+            } else if !input {
+                return Err(err());
             } else if *abi == parse_quote!(*mut core::ffi::c_void) {
-                let ty = param(sig, high, name, selected).ok_or_else(err)?;
+                let ty = interface(&param.ty, selected).ok_or_else(err)?;
                 m.inputs.push(parse_quote!(#arg: Option<&#ty>));
                 m.call_args
                     .push(parse_quote!(#arg.map_or(core::ptr::null_mut(), Interface::as_raw)));
                 // A local non-dropping view: retaining a callback argument requires Clone.
                 m.callback_setup.push(parse_quote!(let #arg = NonNull::new(#arg).map(|p|core::mem::ManuallyDrop::new(#ty(Owned(p))));));
                 m.callback_args.push(parse_quote!(#arg.as_deref()));
-            } else if *abi == parse_quote!(i32) && *high == parse_quote!(bool) {
+            } else if param.optional {
+                return Err(err());
+            } else if *abi == parse_quote!(i32) && param.ty == boolean {
                 m.inputs.push(parse_quote!(#arg: bool));
                 m.call_args.push(parse_quote!(i32::from(#arg)));
                 m.callback_args.push(parse_quote!(#arg != 0));
-            } else if [
-                parse_quote!(u32),
-                parse_quote!(i32),
-                parse_quote!(usize),
-                parse_quote!(isize),
-            ]
-            .contains(abi)
-                && scalar(md, high, abi)
-            {
+            } else if scalar(&param.ty, abi) {
                 m.inputs.push(parse_quote!(#arg: #abi));
                 m.call_args.push(parse_quote!(#arg));
                 m.callback_args.push(parse_quote!(#arg));
