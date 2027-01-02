@@ -148,6 +148,7 @@ fn declarations() -> BTreeMap<&'static str, Declaration> {
 fn full_sdk() {
     let defs = declarations();
     let mut accepted = [0; 6];
+    use windows_metadata::reader::{File, Index};
     let winrt = Index::new(vec![File::new(windows_default::WINRT.to_vec()).unwrap()]);
     let external: BTreeSet<_> = winrt.iter().map(|(_, name, _)| name).collect();
     let mut non_com = 0;

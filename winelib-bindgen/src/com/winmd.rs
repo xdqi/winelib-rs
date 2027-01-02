@@ -1,22 +1,11 @@
 //! WinMD owns identity, slot order and method semantics. windows-bindgen owns Rust spelling and ABI types.
-use std::{collections::BTreeSet, sync::OnceLock};
+use crate::winmd_index as index;
+use std::collections::BTreeSet;
 use syn::{parse_quote, ItemStruct, Type};
 use windows_metadata::{
-    reader::{File, Index, ParamDirection, TypeCategory, TypeDef},
+    reader::{ParamDirection, TypeCategory, TypeDef},
     HasAttributes, MethodAttributes, Type as Ty, TypeAttributes, Value,
 };
-
-fn index() -> Result<&'static Index, String> {
-    static INDEX: OnceLock<Option<Index>> = OnceLock::new();
-    INDEX
-        .get_or_init(|| {
-            Some(Index::new(vec![File::new(
-                windows_default::WIN32.to_vec(),
-            )?]))
-        })
-        .as_ref()
-        .ok_or_else(|| "invalid Win32 metadata".into())
-}
 
 #[derive(PartialEq)]
 pub(super) struct Declaration {

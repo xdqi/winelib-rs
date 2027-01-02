@@ -51,6 +51,21 @@ mod calls;
 mod com;
 mod guest;
 mod layout;
+
+fn winmd_index() -> Result<&'static windows_metadata::reader::Index, String> {
+    use std::sync::OnceLock;
+    use windows_metadata::reader::{File, Index};
+    static INDEX: OnceLock<Option<Index>> = OnceLock::new();
+    INDEX
+        .get_or_init(|| {
+            Some(Index::new(vec![File::new(
+                windows_default::WIN32.to_vec(),
+            )?]))
+        })
+        .as_ref()
+        .ok_or_else(|| "invalid Win32 metadata".into())
+}
+
 pub mod project;
 mod projection;
 mod rust_abi;
