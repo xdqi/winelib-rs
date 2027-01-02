@@ -49,7 +49,7 @@ cargo winelib build --manifest-path hello-wine/Cargo.toml --release --frozen
 
 ## Use in your project
 
-Install the CLI with `cargo install cargo-winelib --version 0.5.0 --locked` or build it as above.
+Install the CLI with `cargo install cargo-winelib --version 0.6.0 --locked` or build it as above.
 `cargo winelib new demo --abi wow64 --memory mixed --single-file` writes:
 
 ```toml

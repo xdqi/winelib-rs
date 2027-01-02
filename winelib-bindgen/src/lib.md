@@ -1,15 +1,15 @@
 Generate Windows bindings for Rust applications running under Wine on Linux
 (x86-64, AArch64, i686) and macOS (x86-64).
 
-Put `winelib-bindgen = "0.5.0"` under `[build-dependencies]` and
-`winelib = "0.5.0"` under `[dependencies]`. The generator runs on the build
+Put `winelib-bindgen = "0.6.0"` under `[build-dependencies]` and
+`winelib = "0.6.0"` under `[dependencies]`. The generator runs on the build
 host; it chooses layouts for Cargo's **target**, not the host. See the
-[application guide](https://docs.rs/winelib/0.5.0/winelib/) for entry points
+[application guide](https://docs.rs/winelib/0.6.0/winelib/) for entry points
 and the final link step.
 
 The generator and standalone layout helpers are MIT-licensed. Wine runtime
 implementations such as loaders and PE32/PE64 dispatchers have a separate
-[license and linking exception](https://github.com/xdqi/winelib-rs/blob/v0.5.0/LICENSE).
+[license and linking exception](https://github.com/xdqi/winelib-rs/blob/v0.6.0/LICENSE).
 This does not change the license of your input declarations.
 
 ## Choose a generation mode
@@ -105,7 +105,7 @@ Do not include `bindings.rs` yourself or override individual outputs. Use
 ## Standalone layouts
 
 To run the generator from a regular Rust binary instead of `build.rs`, put
-`winelib-bindgen = "0.5.0"` in that binary's **`[dependencies]`**, not just
+`winelib-bindgen = "0.6.0"` in that binary's **`[dependencies]`**, not just
 `[build-dependencies]`. No Wine runtime is needed. In the binary's `main`,
 select a 64-bit consumer target explicitly and supply an output path:
 

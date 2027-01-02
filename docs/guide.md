@@ -4,7 +4,7 @@
 
 ## Quick start
 
-Use Rust 1.93 or later. Install with `cargo install cargo-winelib --version 0.5.0 --locked`
+Use Rust 1.93 or later. Install with `cargo install cargo-winelib --version 0.6.0 --locked`
 or build and select the matching CLI from the repository root:
 
 ```sh
