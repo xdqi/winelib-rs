@@ -200,6 +200,26 @@ unsafe fn roundtrip(thread: u32) {
     assert!(destroyed.get());
 }
 
+// Exercise BOOL input conversion and preservation of a noncanonical true result.
+#[winelib::implement(com::ITfUIElement)]
+struct Visibility(Cell<i32>);
+
+impl com::ITfUIElement_Impl for Visibility {
+    fn Show(&self, visible: bool) -> com::Result<()> {
+        self.0.set(if visible { -1 } else { 0 });
+        Ok(())
+    }
+    fn IsShown(&self) -> com::Result<i32> {
+        Ok(self.0.get())
+    }
+    fn GetDescription(&self) -> com::Result<com::BSTR> {
+        Err(E_NOTIMPL)
+    }
+    unsafe fn GetGUID(&self, _: *mut w::GUID) -> i32 {
+        E_NOTIMPL
+    }
+}
+
 fn apartment() -> u32 {
     struct Apartment;
     impl Drop for Apartment {
@@ -213,6 +233,15 @@ fn apartment() -> u32 {
         let _apartment = Apartment;
         roundtrip(thread);
         automation::check();
+        let root = com::Builder::new(Visibility(Cell::new(0)))
+            .unwrap()
+            .build()
+            .unwrap();
+        let element = root.cast::<com::ITfUIElement>().unwrap();
+        element.Show(true).unwrap();
+        assert_eq!(element.IsShown(), Ok(-1));
+        element.Show(false).unwrap();
+        assert_eq!(element.IsShown(), Ok(0));
         thread
     }
 }
