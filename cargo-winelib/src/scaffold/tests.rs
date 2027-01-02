@@ -257,7 +257,7 @@ fn renders_dll_callback_and_com_templates_without_overwriting() {
     assert!(source.contains("w::CoInitializeEx"));
     assert!(source.contains("w::CreateStreamOnHGlobal"));
     let com_build = read(&com, "build.rs");
-    assert!(com_build.contains(".com_typed(") && com_build.contains("\"IErrorInfo\""));
+    assert!(com_build.contains(".s_ok_owned(") && com_build.contains("\"IErrorInfo\""));
 
     fs::write(dll.join("keep.txt"), b"original").unwrap();
     let before = files(&dll);

@@ -522,46 +522,17 @@ fn main() -> winelib::Result<()> {
 }
 "#;
 
-const COM_BUILD_RS: &str = r#"use winelib_bindgen::ComReturn::Bstr;
-
-fn main() {
+const COM_BUILD_RS: &str = r#"fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     let mut bindings = winelib_bindgen::builder();
     bindings
-        .filters([
-            "CoInitializeEx",
-            "CoUninitialize",
-            "GetCurrentThreadId",
-            "CreateStreamOnHGlobal",
-            "SysAllocStringLen",
-            "SysStringLen",
-            "SysStringByteLen",
-            "SysFreeString",
-        ])
-        .com_interface(
-            "unknwn.h",
-            "IUnknown",
-            &["QueryInterface", "AddRef", "Release"],
-            false,
-        )
-        .com_interface("objidl.h", "ISequentialStream", &["Write"], false)
-        .com_interface("objidl.h", "IStream", &[], false)
-        .com_interface(
-            "oaidl.h",
-            "IErrorInfo",
-            &["GetDescription", "GetSource", "GetHelpFile"],
-            true,
-        )
-        .com_projection(&[])
-        .com_implement(&["IErrorInfo"])
-        .com_typed(
-            "IErrorInfo",
-            &[
-                ("GetDescription", Bstr),
-                ("GetSource", Bstr),
-                ("GetHelpFile", Bstr),
-            ],
-        );
+        .filters(["CoInitializeEx", "CoUninitialize", "CreateStreamOnHGlobal"])
+        .com("objidl.h", "ISequentialStream", |i| i.raw(&["Write"]))
+        .com("objidl.h", "IStream", |i| i)
+        .com("oaidl.h", "IErrorInfo", |i| {
+            i.s_ok_owned(&["GetDescription", "GetSource", "GetHelpFile"])
+                .implement()
+        });
     winelib_bindgen::app().bindings("w", &bindings).write();
 }
 "#;
