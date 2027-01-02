@@ -309,14 +309,78 @@ pub fn run(payload: String, sample_dll: Option<String>) -> winelib::Result<()> {
     assert_eq!(unsafe { api::sys::MulDiv(14, 9, 3) }, 42);
     assert_ne!(sub::side_probe(), 0);
 
-    let mut path_buf = mem::vec![0u16; 1024]?;
-    let len = unsafe {
-        api::sys::GetModuleFileNameW(
-            Default::default(),
-            path_buf.as_mut_ptr(),
-            path_buf.len() as u32,
-        )
-    };
+    use api::sys::params::*;
+    let mut path_buf = [0xffffu16; 1024];
+    let len = unsafe { GetModuleFileNameW(None, &mut path_buf)? };
+    assert_eq!(path_buf.last(), Some(&0xffff));
+    let name = mem::wstr("kernel32.dll")?;
+    let mut low = mem::vec![0u16; 1024]?;
+    // SAFETY: kernel32 and the process image remain loaded for the entire test.
+    unsafe {
+        let kernel = GetModuleHandleW("kernel32.dll")?;
+        assert!(!kernel.is_null());
+        assert_eq!(kernel, GetModuleHandleW(&name)?);
+        let image = GetModuleHandleW(None)?;
+        assert!(!image.is_null());
+        assert_eq!(GetModuleFileNameW(Some(image), &mut low)?, len);
+        assert_eq!(&low[..len as usize], &path_buf[..len as usize]);
+        assert_eq!(GetModuleFileNameW(None, &mut [0; 2])?, 2);
+        assert_eq!(api::sys::GetLastError(), 122);
+        assert_eq!(
+            GetModuleFileNameW(None, &mut []),
+            Err(winelib::Error::InvalidLayout)
+        );
+        assert_eq!(
+            GetModuleHandleW("bad\0name"),
+            Err(winelib::Error::InteriorNul)
+        );
+        assert!(GetModuleHandleW("winelib-absent-module.dll")?.is_null());
+        assert_eq!(api::sys::GetLastError(), 126);
+        let mut code = 0;
+        assert_ne!(
+            GetExitCodeProcess(api::sys::GetCurrentProcess(), &mut code)?,
+            0
+        );
+        assert_eq!(code, 259); // STILL_ACTIVE
+        assert_eq!(StrCmpW("kernel32.dll", &name)?, 0);
+        assert_eq!(StrCmpIW("KERNEL32.DLL", &name)?, 0);
+        // Model a conversion that uses Windows before the second input fails.
+        struct Clobber;
+        impl From<Clobber> for mem::WideInput<'static> {
+            fn from(_: Clobber) -> Self {
+                unsafe { api::sys::SetLastError(777) };
+                Self::Text("first")
+            }
+        }
+        api::sys::SetLastError(456);
+        assert_eq!(
+            StrCmpW(Clobber, "bad\0second"),
+            Err(winelib::Error::InteriorNul)
+        );
+        assert_eq!(api::sys::GetLastError(), 456);
+        assert_ne!(UrlIsW("file:///example", 3)?, 0); // URLIS_FILEURL
+        let needed = GetCurrentDirectoryW(None)?;
+        assert!(needed > 1);
+        let mut cwd = vec![0u16; needed as usize];
+        assert_eq!(GetCurrentDirectoryW(Some(&mut cwd))?, needed - 1);
+        assert_eq!(
+            GetCurrentDirectoryW(Some(&mut [])),
+            Err(winelib::Error::InvalidLayout)
+        );
+        let data = [1, 2, 0, 3, 4];
+        let mut hash = [0xff; 10];
+        assert_eq!(HashData(&data, &mut hash[..8])?, 0);
+        let mut expected = mem::vec![0u8; 8]?;
+        let mut input = mem::vec![0u8; 5]?;
+        input.copy_from_slice(&data);
+        assert_eq!(
+            api::sys::HashData(input.as_ptr(), 5, expected.as_mut_ptr(), 8),
+            0
+        );
+        assert_eq!(&hash[..8], &expected[..]);
+        assert_eq!(hash[8..], [0xff; 2]);
+        assert_eq!(HashData(&[], &mut hash), Err(winelib::Error::InvalidLayout));
+    }
     assert!(len > 0 && (len as usize) < path_buf.len());
     let mod_path = String::from_utf16_lossy(&path_buf[..len as usize]);
 

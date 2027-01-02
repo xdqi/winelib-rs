@@ -4,7 +4,7 @@ fn main() {
     sys.filters([
         "GetCurrentProcessId",
         "GetCurrentThreadId",
-        "GetModuleFileNameW",
+        "GetCurrentProcess",
         "GetLastError",
         "SetLastError",
         "MulDiv",
@@ -12,6 +12,21 @@ fn main() {
         "CoUninitialize",
         "CreateStreamOnHGlobal",
         "SysStringByteLen",
+    ])
+    .marshal(&[
+        "GetModuleHandleW",
+        "GetModuleFileNameW",
+        "GetExitCodeProcess",
+        "GetExitCodeThread",
+        "GetFileAttributesW",
+        "GetWindowThreadProcessId",
+        "GetCurrentDirectoryW",
+        "GetUserDefaultLocaleName",
+        "StrCmpW",
+        "StrCmpIW",
+        "UrlIsW",
+        "MessageBoxW",
+        "HashData",
     ])
     .com("objectarray.h", "IObjectArray", |i| {
         i.s_ok(&["GetCount"]).raw(&["GetAt"]).implement()
