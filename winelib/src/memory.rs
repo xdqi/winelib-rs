@@ -405,5 +405,12 @@ pub mod wow64 {
         Vec::new_in(Wow64Allocator)
     }
 
+    #[cfg(any(winelib_target = "wow64", winelib_target = "dual", doc))]
+    pub(crate) fn copy_slice<T: Copy>(src: &[T]) -> crate::Result<Vec<T>> {
+        let mut values = reserved(src.len())?;
+        values.extend_from_slice(src);
+        Ok(values)
+    }
+
     owners!();
 }

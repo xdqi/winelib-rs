@@ -59,6 +59,46 @@ mod guest {
             .map_or((1, 0), |i| (i.lowest, i.highest))
     }
     include!("ptr32.rs");
+
+    /// Borrow reachable bytes, otherwise keep a private copy through the call.
+    #[doc(hidden)]
+    pub fn __with_bytes<R>(src: &[u8], call: impl FnOnce(*const u8) -> R) -> Result<R> {
+        if src.is_empty() {
+            return Err(Error::InvalidLayout);
+        }
+        if ConstPtr32::try_from_slice(src).is_ok() {
+            return Ok(call(src.as_ptr()));
+        }
+        let low = super::copy_slice(src)?;
+        Ok(call(low.as_ptr()))
+    }
+
+    #[doc(hidden)]
+    pub fn __with_optional_output<T: Copy, R>(
+        dst: Option<&mut [T]>,
+        call: impl FnOnce(*mut T) -> R,
+    ) -> Result<R> {
+        match dst {
+            Some(s) => __with_output(s, call),
+            None => Ok(call(core::ptr::null_mut())),
+        }
+    }
+
+    // Only generated synchronous wrappers for initialized scalar elements use
+    // this path. Preserve untouched bytes even on truncation or a failed call.
+    #[doc(hidden)]
+    pub fn __with_output<T: Copy, R>(dst: &mut [T], call: impl FnOnce(*mut T) -> R) -> Result<R> {
+        if dst.is_empty() {
+            return Err(Error::InvalidLayout);
+        }
+        if Ptr32::try_from_slice(dst).is_ok() {
+            return Ok(call(dst.as_mut_ptr()));
+        }
+        let mut low = super::copy_slice(dst)?;
+        let result = call(low.as_mut_ptr());
+        dst.copy_from_slice(&low);
+        Ok(result)
+    }
 }
 mod reply;
 mod transport;
@@ -79,7 +119,7 @@ pub use callback::*;
     winelib_target = "dual",
     all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
 ))]
-pub use guest::{ConstPtr32, Ptr32};
+pub use guest::{__with_bytes, __with_optional_output, __with_output, ConstPtr32, Ptr32};
 #[doc(hidden)]
 pub use reply::Wow64Reply as Reply;
 

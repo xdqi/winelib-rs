@@ -151,10 +151,23 @@ fn wide_params_borrow_or_prepare_before_calling() {
         .unwrap();
 }
 
-#[cfg(winelib_target = "wow64")]
+#[cfg(any(winelib_target = "wow64", winelib_target = "dual"))]
 #[test]
 fn explicit_owners_do_not_fall_back_before_startup() {
     use winelib::{wow64 as mem, Wow64Box, Wow64Vec};
+    assert_eq!(mem::__with_bytes(&[], |_| ()), Err(Error::InvalidLayout));
+    assert_eq!(
+        mem::__with_bytes(&[1], |_| ()),
+        Err(Error::AllocationFailed)
+    );
+    assert_eq!(
+        mem::__with_optional_output::<u32, _>(None, |p| p.is_null()),
+        Ok(true)
+    );
+    let mut output = [17u16, 21];
+    let result = mem::__with_output(&mut output, |_| panic!("called before startup"));
+    assert_eq!(result, Err::<(), _>(Error::AllocationFailed));
+    assert_eq!(output, [17, 21]);
     let zero: Wow64Box<()> = mem::new(()).unwrap();
     let empty: Wow64Vec<u16> = mem::vec![0u16; 0].unwrap();
     fn accept(_: mem::Box<()>, _: mem::Vec<u16>) {}
