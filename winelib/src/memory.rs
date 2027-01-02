@@ -168,6 +168,77 @@ macro_rules! owners {
             }
         }
 
+        /// A nullable, synchronous Windows wide-string input. Pass `&str`,
+        /// `None`, or `&mem::wstr(...)` to a generated parameter wrapper.
+        pub enum WideParam<'a> {
+            /// Encode once for this call, or pass a null pointer.
+            Text(Option<&'a str>),
+            /// Reuse an already terminated allocation from this backend.
+            Borrowed(&'a ZString<u16>),
+        }
+
+        impl<'a> From<&'a str> for WideParam<'a> {
+            fn from(s: &'a str) -> Self {
+                Self::Text(Some(s))
+            }
+        }
+
+        impl<'a> From<Option<&'a str>> for WideParam<'a> {
+            fn from(s: Option<&'a str>) -> Self {
+                Self::Text(s)
+            }
+        }
+
+        impl<'a> From<&'a ZString<u16>> for WideParam<'a> {
+            fn from(s: &'a ZString<u16>) -> Self {
+                Self::Borrowed(s)
+            }
+        }
+
+        /// A non-null wide-string argument for a synchronous Windows call.
+        pub enum WideInput<'a> {
+            /// Encode for the duration of the call.
+            Text(&'a str),
+            /// Borrow storage prepared by this backend.
+            Borrowed(&'a ZString<u16>),
+        }
+        impl<'a> From<&'a str> for WideInput<'a> {
+            fn from(text: &'a str) -> Self {
+                Self::Text(text)
+            }
+        }
+        impl<'a> From<&'a ZString<u16>> for WideInput<'a> {
+            fn from(text: &'a ZString<u16>) -> Self {
+                Self::Borrowed(text)
+            }
+        }
+        impl WideInput<'_> {
+            #[doc(hidden)]
+            pub fn __with_ptr<R>(self, call: impl FnOnce(*const u16) -> R) -> crate::Result<R> {
+                match self {
+                    Self::Text(s) => WideParam::from(s),
+                    Self::Borrowed(s) => WideParam::from(s),
+                }
+                .__with_ptr(call)
+            }
+        }
+
+        impl WideParam<'_> {
+            #[doc(hidden)]
+            pub fn __with_ptr<R>(self, call: impl FnOnce(*const u16) -> R) -> crate::Result<R> {
+                let encoded;
+                let ptr = match self {
+                    Self::Text(None) => std::ptr::null(),
+                    Self::Text(Some(text)) => {
+                        encoded = wstr(text)?;
+                        encoded.as_ptr()
+                    }
+                    Self::Borrowed(s) => s.as_ptr(),
+                };
+                Ok(call(ptr))
+            }
+        }
+
         fn terminated<T: Default>(
             count: usize,
             units: impl Iterator<Item = T>,

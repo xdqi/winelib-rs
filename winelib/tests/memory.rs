@@ -125,6 +125,32 @@ fn strings_count_units_and_have_a_readable_terminator() {
     }
 }
 
+#[test]
+fn wide_params_borrow_or_prepare_before_calling() {
+    let name = mem::wstr("A🦀").unwrap();
+    DENY.set(true);
+    let borrowed = mem::WideParam::from(&name).__with_ptr(|p| p == name.as_ptr());
+    let null = mem::WideParam::from(None).__with_ptr(|p| p.is_null());
+    let mut called = false;
+    let failed = mem::WideParam::from("A🦀").__with_ptr(|_| called = true);
+    let invalid = mem::WideParam::from("A\0B").__with_ptr(|_| called = true);
+    DENY.set(false);
+    assert_eq!(borrowed, Ok(true));
+    assert_eq!(null, Ok(true));
+    assert_eq!(failed, Err(Error::AllocationFailed));
+    assert_eq!(invalid, Err(Error::InteriorNul));
+    assert!(!called);
+    mem::WideParam::from("A🦀")
+        .__with_ptr(|p| {
+            // SAFETY: the temporary contains three UTF-16 units and a terminator.
+            assert_eq!(
+                unsafe { std::slice::from_raw_parts(p, 4) },
+                &[65, 0xd83e, 0xdd80, 0]
+            );
+        })
+        .unwrap();
+}
+
 #[cfg(winelib_target = "wow64")]
 #[test]
 fn explicit_owners_do_not_fall_back_before_startup() {
