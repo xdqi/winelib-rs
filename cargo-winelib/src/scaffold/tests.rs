@@ -35,14 +35,14 @@ fn parse_args(args: &[&str]) -> Result<Command, String> {
     parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
 }
 
-fn request(template: &str, target: Option<&str>, path: &Path) -> Request {
+fn request(template: &str, abi: Option<&str>, path: &Path) -> Request {
     Request {
         name: "demo-app".into(),
         path: Some(path.to_string_lossy().into_owned()),
         template: Some(template.into()),
-        target: target.map(str::to_owned),
+        abi: abi.map(str::to_owned),
         memory: None,
-        single_elf: false,
+        single_file: false,
     }
 }
 
@@ -74,6 +74,8 @@ fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 
 #[test]
 fn parses_help_list_and_errors() {
+    assert!(parse_args(&["a", "--target", "dual"]).is_err());
+    assert!(parse_args(&["a", "--single-elf"]).is_err());
     assert_eq!(parse_args(&["--help"]).unwrap(), Command::Help);
     assert_eq!(parse_args(&["-h"]).unwrap(), Command::Help);
     assert_eq!(parse_args(&["--list"]).unwrap(), Command::List);
@@ -101,13 +103,10 @@ fn parses_help_list_and_errors() {
             .unwrap_err()
             .contains("duplicate --template")
     );
-    let Command::New(req) = parse_args(&["--target", "mips", "a"]).unwrap() else {
+    let Command::New(req) = parse_args(&["--abi", "mips", "a"]).unwrap() else {
         panic!();
     };
-    assert!(plan(req)
-        .unwrap_err()
-        .to_string()
-        .contains("unknown target"));
+    assert!(plan(req).unwrap_err().to_string().contains("unknown ABI"));
     let Command::New(req) = parse_args(&["--memory", "high", "a"]).unwrap() else {
         panic!();
     };
@@ -115,7 +114,7 @@ fn parses_help_list_and_errors() {
         .unwrap_err()
         .to_string()
         .contains("unknown memory"));
-    assert!(parse_args(&["--single-elf=1", "a"])
+    assert!(parse_args(&["--single-file=1", "a"])
         .unwrap_err()
         .contains("unknown option"));
     const EMPTY_PATH: &[&str] = &["--path", "", "a"];
@@ -131,17 +130,17 @@ fn parses_help_list_and_errors() {
     assert_eq!(req.name, "a");
     assert_eq!(req.template.as_deref(), Some("wow64"));
     assert_eq!(req.memory.as_deref(), Some("low32"));
-    assert!(!req.single_elf);
+    assert!(!req.single_file);
 }
 
 #[test]
-fn target_selects_dual_and_single_elf_templates() {
+fn abi_selects_dual_and_single_file_templates() {
     let temp = Temp::new("select");
     let Command::New(req) = parse_args(&[
         "dual-app",
         "--path",
         &temp.path().join("dual").to_string_lossy(),
-        "--target",
+        "--abi",
         "dual",
     ])
     .unwrap() else {
@@ -149,39 +148,39 @@ fn target_selects_dual_and_single_elf_templates() {
     };
     let planned = plan(req).unwrap();
     assert_eq!(planned.template, "dual");
-    assert_eq!(planned.target, "dual");
+    assert!(planned.files[0].content.contains("abi = \"dual\""));
 
     let Command::New(req) = parse_args(&[
         "single-app",
         "--path",
         &temp.path().join("single").to_string_lossy(),
-        "--single-elf",
+        "--single-file",
     ])
     .unwrap() else {
         panic!();
     };
     let planned = plan(req).unwrap();
     assert_eq!(planned.template, "native");
-    assert_eq!(planned.target, "x86_64");
-    assert!(planned.single_elf);
+    assert!(planned.files[0].content.contains("abi = \"win64\""));
+    assert!(planned.files[0].content.contains("single-file = true"));
 
     let Command::New(req) = parse_args(&[
         "single-app",
         "--path",
         &temp.path().join("single2").to_string_lossy(),
         "--template",
-        "single-elf",
+        "single-file",
     ])
     .unwrap() else {
         panic!();
     };
     let planned = plan(req).unwrap();
-    assert_eq!(planned.template, "single-elf");
-    assert!(planned.single_elf);
+    assert_eq!(planned.template, "single-file");
+    assert!(planned.files[0].content.contains("single-file = true"));
 }
 
 #[test]
-fn rejects_invalid_names_and_incompatible_targets() {
+fn rejects_invalid_names_and_incompatible_abis() {
     let long = "a".repeat(65);
     for name in ["", "1app", long.as_str(), "bad name"] {
         let Command::New(req) = parse_args(&[name]).unwrap() else {
@@ -198,19 +197,16 @@ fn rejects_invalid_names_and_incompatible_targets() {
     assert!(plan(req).is_err());
     let err = plan(request("native", Some("dual"), &path)).unwrap_err();
     assert!(err.to_string().contains("not compatible"));
-    let err = plan(request("wow64", Some("x86_64"), &path)).unwrap_err();
+    let err = plan(request("wow64", Some("win64"), &path)).unwrap_err();
     assert!(err.to_string().contains("not compatible"));
-    let err = plan(request("single-elf", Some("wow64"), &path)).unwrap_err();
-    assert!(err.to_string().contains("--template wow64 --single-elf"));
+    let err = plan(request("single-file", Some("wow64"), &path)).unwrap_err();
+    assert!(err.to_string().contains("--template wow64 --single-file"));
     for template in ["dll", "callback", "com"] {
-        assert_eq!(
-            plan(request(template, None, &path)).unwrap().target,
-            "x86_64"
-        );
-        for unsupported in ["aarch64", "i386", "wow64", "dual"] {
+        assert!(plan(request(template, None, &path)).is_ok());
+        for unsupported in ["arm64", "win32", "wow64", "dual"] {
             let err = plan(request(template, Some(unsupported), &path)).unwrap_err();
             assert!(
-                err.to_string().contains("supports only native x86_64"),
+                err.to_string().contains("supports only win64"),
                 "{template}/{unsupported}: {err}"
             );
         }
@@ -236,7 +232,13 @@ fn renders_dll_callback_and_com_templates_without_overwriting() {
     assert!(read(&dll, "provider/src/lib.rs").contains("pub extern \"system\" fn add_v1"));
     let readme = read(&dll, "README.md");
     assert!(readme.contains("x86_64-pc-windows-gnu"));
-    assert!(readme.contains("--target x86_64"));
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        assert!(!manifest.contains("dll ="));
+        assert!(readme.contains("cp target/x86_64-pc-windows-gnu/"));
+    } else {
+        assert!(manifest
+            .contains(r#"dll = ["target/x86_64-pc-windows-gnu/release/sample_provider.dll"]"#));
+    }
     assert!(fs::read_dir(base.join("dll-app")).is_ok());
 
     let callback = base.join("callback-app");
@@ -273,31 +275,33 @@ fn renders_dll_callback_and_com_templates_without_overwriting() {
 }
 
 #[test]
-fn renders_published_versions_and_real_api_patterns() {
+fn renders_matching_versions_and_shared_application() {
     let temp = Temp::new("render");
-    let base = temp.path();
-    let cases = [
-        ("native", None, "x86_64"),
-        ("single-elf", None, "x86_64"),
-        ("wow64", None, "wow64"),
-        ("dual", None, "dual"),
-    ];
-    let version = env!("CARGO_PKG_VERSION");
-    for (template, target, expected_target) in cases {
-        let dir = base.join(template);
-        create(request(template, target, &dir)).unwrap();
+    let mut shared = None;
+    for (template, abi) in [
+        ("native", "win64"),
+        ("native", "win32"),
+        ("native", "arm64"),
+        ("single-file", "win64"),
+        ("wow64", "wow64"),
+        ("dual", "dual"),
+    ] {
+        let dir = temp.path().join(format!("{template}-{abi}"));
+        create(request(template, Some(abi), &dir)).unwrap();
         let manifest = read(&dir, "Cargo.toml");
-        assert!(manifest.starts_with("[workspace]\n"));
-        assert!(manifest.contains("winelib-bindgen = \""));
-        assert!(manifest.contains(version), "{template}: missing version");
-        assert!(
-            !manifest.contains("path ="),
-            "{template}: must use registry deps"
-        );
-        assert_eq!(
-            read(&dir, ".cargo/config.toml"),
-            format!("[env]\nWINELIB_TARGET = \"{expected_target}\"\n")
-        );
+        let version = env!("CARGO_PKG_VERSION");
+        assert!(manifest.contains(&format!("winelib = \"{version}\"")));
+        assert!(manifest.contains(&format!("winelib-bindgen = \"{version}\"")));
+        assert!(!manifest.contains("features"));
+        assert!(!dir.join(".cargo/config.toml").exists());
+        let single = if template == "single-file" {
+            "single-file = true\n"
+        } else {
+            ""
+        };
+        assert!(manifest.contains(&format!(
+            "[package.metadata.winelib]\nabi = \"{abi}\"\n{single}\n[lib]"
+        )));
         let source = read(&dir, "src/lib.rs");
         let build = read(&dir, "build.rs");
         assert!(source.contains("#[winelib::main]"));
@@ -305,59 +309,32 @@ fn renders_published_versions_and_real_api_patterns() {
         assert!(source.contains("GetSystemTime"));
         let readme = read(&dir, "README.md");
         assert!(readme.contains("cargo fetch"));
-        match template {
-            "native" => {
-                assert!(manifest.contains("crate-type = [\"staticlib\"]"));
-                assert!(manifest.contains(&format!("winelib = \"{version}\"")));
-                assert!(build.contains("winelib_bindgen::builder()"));
-                assert!(source.contains("include!(concat!(env!(\"OUT_DIR\"), \"/bindings.rs\"))"));
-                assert!(readme.contains("--target x86_64"));
-                assert!(!readme.contains("--single-elf"));
-            }
-            "single-elf" => {
-                assert!(manifest.contains("crate-type = [\"staticlib\"]"));
-                assert!(readme.contains("--single-elf"));
-                assert!(readme.contains("--target x86_64"));
-            }
-            "wow64" => {
-                assert!(manifest.contains("crate-type = [\"cdylib\"]"));
-                assert!(manifest.contains("features = [\"wow64\"]"));
-                assert!(build.contains("winelib_bindgen::wow64_app()"));
-                assert!(source.contains("windows::mem::new"));
-                assert!(!source.contains("/bindings.rs"));
-                assert!(readme.contains("--target wow64"));
-            }
-            "dual" => {
-                assert!(manifest.contains("crate-type = [\"lib\", \"staticlib\"]"));
-                assert!(manifest.contains("features = [\"wow64\"]"));
-                assert!(build.contains("winelib_bindgen::app()"));
-                assert!(source.contains("#[winelib::for_abi(win32, win64, aarch64)]"));
-                assert!(source.contains("api::windows::mem::new"));
-                assert!(source.contains("winelib::Launch::win64"));
-                assert!(source.contains("winelib::Launch::wow64"));
-                assert!(readme.contains("--target dual"));
-                assert!(readme.contains("-- --win64"));
-                assert!(readme.contains("-- --wow64"));
-            }
-            _ => unreachable!(),
+        assert!(build.contains("winelib_bindgen::app()"));
+        assert!(source.contains("#[winelib::for_abi(win32, win64, aarch64)]"));
+        assert!(source.contains("api::windows::mem::new"));
+        assert!(readme.contains("cargo check"));
+        if template == "dual" {
+            assert!(readme.contains("-- --win64"));
+            assert!(readme.contains("-- --wow64"));
         }
+        let pair = (source, build);
+        assert_eq!(shared.get_or_insert_with(|| pair.clone()), &pair);
     }
 }
 
 #[test]
-fn memory_policy_and_single_elf_flags_render() {
+fn memory_policy_and_single_file_flags_render() {
     let temp = Temp::new("flags");
     let dir = temp.path().join("app");
     let mut req = request("wow64", None, &dir);
     req.memory = Some("low32".into());
-    req.single_elf = true;
+    req.single_file = true;
     create(req).unwrap();
-    assert_eq!(
-        read(&dir, ".cargo/config.toml"),
-        "[env]\nWINELIB_TARGET = \"wow64\"\nWINELIB_MEMORY = \"low32\"\n"
-    );
+    assert!(read(&dir, "Cargo.toml").contains(
+        "[package.metadata.winelib]\nabi = \"wow64\"\nmemory = \"low32\"\nsingle-file = true\n"
+    ));
     let readme = read(&dir, "README.md");
-    assert!(readme.contains("cargo winelib run --single-elf --target wow64"));
+    assert!(readme.contains("cargo winelib run --release --frozen"));
     assert!(readme.contains("`low32` memory policy"));
 }
 
@@ -438,7 +415,7 @@ fn nested_destination_is_created() {
     let dest = temp.path().join("a").join("b").join("deep-app");
     create(request("native", None, &dest)).unwrap();
     assert!(dest.join("Cargo.toml").is_file());
-    assert!(dest.join(".cargo/config.toml").is_file());
+    assert!(!dest.join(".cargo/config.toml").exists());
     assert!(dest.join("build.rs").is_file());
     assert!(dest.join("src/lib.rs").is_file());
     assert!(dest.join("README.md").is_file());
@@ -448,10 +425,6 @@ fn localize_manifest(manifest: &str, repo: &Path) -> String {
     let version = env!("CARGO_PKG_VERSION");
     let winelib = repo.join("winelib").display().to_string();
     let bindgen = repo.join("winelib-bindgen").display().to_string();
-    let manifest = manifest.replace(
-        &format!("winelib = {{ version = \"{version}\", features = [\"wow64\"] }}"),
-        &format!("winelib = {{ path = {winelib:?}, features = [\"wow64\"] }}"),
-    );
     let manifest = manifest.replace(
         &format!("winelib = \"{version}\""),
         &format!("winelib = {{ path = {winelib:?} }}"),
@@ -463,6 +436,92 @@ fn localize_manifest(manifest: &str, repo: &Path) -> String {
 }
 
 #[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn workspace_members_select_independently_and_reuse_the_runtime() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let temp = Temp::new("workspace");
+    let root = temp.path();
+    fs::write(root.join("Cargo.toml"), "[workspace]\nresolver='2'\nmembers=['wide','narrow','both']\n[workspace.metadata.winelib]\nabi='dual'\n").unwrap();
+    for (name, settings) in [
+        ("wide", "abi='win64'"),
+        ("narrow", "abi='wow64'\nmemory='low31'"),
+        ("both", ""),
+    ] {
+        let dir = root.join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("Cargo.toml"),format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nwinelib={{path={:?}}}\n[build-dependencies]\nwinelib-bindgen={{path={:?}}}\n[package.metadata.winelib]\n{settings}\n",repo.join("winelib"),repo.join("winelib-bindgen"))).unwrap();
+        fs::write(dir.join("build.rs"), templates::APP_BUILD_RS).unwrap();
+        fs::write(dir.join("src/lib.rs"), templates::APP_LIB_RS).unwrap();
+    }
+    let check = |policy: &str, incremental: bool| {
+        let result = ProcessCommand::new(env!("CARGO"))
+            .current_dir(root)
+            .args(["check", "--workspace", "--offline", "--message-format=json"])
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .env_remove("WINELIB_CLI_SELECTION")
+            .env_remove("WINELIB_TARGET")
+            .env_remove("WINELIB_MEMORY")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stderr),
+            String::from_utf8_lossy(&result.stdout)
+        );
+        let mut configs = BTreeMap::new();
+        let mut runtimes = 0;
+        for line in result
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+        {
+            let msg: serde_json::Value = serde_json::from_slice(line).unwrap();
+            if msg["reason"] == "compiler-artifact" {
+                let name = msg["target"]["name"].as_str().unwrap();
+                if name == "winelib" {
+                    runtimes += 1;
+                }
+                if incremental && matches!(name, "winelib" | "wide" | "both" | "narrow") {
+                    assert_eq!(msg["fresh"], name != "narrow", "{name}");
+                }
+            } else if msg["reason"] == "build-script-executed" {
+                for pair in msg["env"].as_array().unwrap() {
+                    if pair[0] == "WINELIB_APP_MARKER" {
+                        configs.insert(
+                            msg["package_id"].as_str().unwrap().to_owned(),
+                            pair[1].as_str().unwrap().to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(runtimes, 1);
+        for (name, expected) in [
+            ("wide", "x86_64_native"),
+            ("narrow", policy),
+            ("both", "dual_mixed"),
+        ] {
+            assert!(
+                configs.iter().any(|(id, marker)| id.contains(name)
+                    && marker == &format!("__winelib_v3_{expected}")),
+                "{configs:?}"
+            );
+        }
+    };
+    check("wow64_low31", false);
+    let manifest = root.join("narrow/Cargo.toml");
+    fs::write(
+        &manifest,
+        fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("low31", "low32"),
+    )
+    .unwrap();
+    check("wow64_low32", true);
+}
+
+#[test]
 fn generated_projects_check_with_local_dependencies() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let target_dir = env::var_os("CARGO_TARGET_DIR")
@@ -470,23 +529,23 @@ fn generated_projects_check_with_local_dependencies() {
         .unwrap_or_else(|| repo.join("target"))
         .join("scaffold-check");
     let temp = Temp::new("check");
-    for (template, name, expected_target) in [
-        ("native", "native-app", "x86_64"),
-        ("single-elf", "single-elf-app", "x86_64"),
+    for (template, name, expected_abi) in [
+        ("native", "native-app", "win64"),
+        ("single-file", "single-file-app", "win64"),
         ("wow64", "wow64-app", "wow64"),
         ("dual", "dual-app", "dual"),
-        ("dll", "dll-app", "x86_64"),
-        ("callback", "callback-app", "x86_64"),
-        ("com", "com-app", "x86_64"),
+        ("dll", "dll-app", "win64"),
+        ("callback", "callback-app", "win64"),
+        ("com", "com-app", "win64"),
     ] {
         let dir = temp.path().join(template);
         let req = Request {
             name: name.into(),
             path: Some(dir.to_string_lossy().into_owned()),
             template: Some(template.into()),
-            target: None,
+            abi: None,
             memory: None,
-            single_elf: false,
+            single_file: false,
         };
         create(req).unwrap();
         let manifest_path = dir.join("Cargo.toml");
@@ -499,34 +558,33 @@ fn generated_projects_check_with_local_dependencies() {
             env!("CARGO_PKG_VERSION")
         )));
         fs::write(&manifest_path, localized).unwrap();
-        let selection = crate::selection::Selection::new_for_host(
-            crate::selection::normalize_host_target(None).unwrap(),
-            Some(expected_target),
-            None,
-            None,
-        )
-        .unwrap();
+        // A shared application also compiles with the wrong ABI. Check the
+        // actual build-script selection, not just compilation success.
+        let expected_cfg = if expected_abi == "win64" {
+            "x86_64"
+        } else {
+            expected_abi
+        };
+        let source = read(&dir, "src/lib.rs");
+        fs::write(dir.join("src/lib.rs"), format!(
+            "{source}\n#[cfg(not(winelib_target = {expected_cfg:?}))]\ncompile_error!(\"wrong ABI\");\n"
+        )).unwrap();
         let output = ProcessCommand::new(env!("CARGO"))
             .current_dir(&dir)
-            .args([
-                "check",
-                "--workspace",
-                "--offline",
-                "--target",
-                selection.rust_triple(),
-            ])
+            .args(["check", "--workspace", "--offline"])
             .env("CARGO_TARGET_DIR", &target_dir)
             .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("WINELIB_CLI_SELECTION")
             .env_remove("WINELIB_TARGET")
             .env_remove("WINELIB_MEMORY")
             .output()
             .unwrap();
         assert!(
             output.status.success(),
-            "{template} check failed for target {expected_target}:\nstdout:\n{}\nstderr:\n{}",
+            "{template} check failed for target {expected_abi}:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(dir.join(".cargo/config.toml").is_file());
+        assert!(!dir.join(".cargo/config.toml").exists());
     }
 }

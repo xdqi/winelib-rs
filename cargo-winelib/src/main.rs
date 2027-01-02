@@ -1,13 +1,13 @@
 //! Link a Rust library into a Linux or macOS application started by Wine.
 //!
 //! Install with `cargo install cargo-winelib --locked`. Start with the
-//! [application guide](https://docs.rs/winelib/0.4.0/winelib/) for `Cargo.toml`,
+//! [application guide](https://docs.rs/winelib/0.5.0/winelib/) for `Cargo.toml`,
 //! `build.rs` and `src/lib.rs`. Run from the application directory:
 //!
 //! ```sh
 //! cargo fetch
-//! cargo winelib build --target x86_64 --release --frozen
-//! cargo winelib run --target x86_64 --release --frozen
+//! cargo winelib build --abi win64 --release --frozen
+//! cargo winelib run --abi win64 --release --frozen
 //! ```
 //!
 //! `build` prints the launcher path. Keep its output directory together.
@@ -16,24 +16,24 @@
 //! it. Build only trusted projects and DLLs.
 //!
 //! The CLI is MIT-licensed. Wine startup and bridge code compiled into the
-//! application has its own [license and linking exception](https://github.com/xdqi/winelib-rs/blob/v0.4.0/LICENSE).
+//! application has its own [license and linking exception](https://github.com/xdqi/winelib-rs/blob/v0.5.0/LICENSE).
 //!
 //! # Selection
 //!
 //! - `--manifest-path` must name an application package, not a virtual workspace.
 //!   Builds resolve offline. Use `cargo fetch` to cache the full dependency
 //!   graph, or `cargo fetch --locked` if the lockfile is already up to date.
-//! - `--target i386` and Linux x86-64 `--target x86_64` link native Unix Wine
-//!   applications. `--target wow64` pairs a 64-bit host application with a PE32
-//!   bridge; macOS x86-64 `--target x86_64` and Linux ARM64 `--target x86_64` /
-//!   `--target aarch64` use paired PE64 bridges; `--target dual` compiles
+//! - `--abi win32` and Linux x86-64 `--abi win64` link native Unix Wine
+//!   applications. `--abi wow64` pairs a 64-bit host application with a PE32
+//!   bridge; macOS x86-64 `--abi win64` and Linux ARM64 `--abi win64` /
+//!   `--abi arm64` use paired PE64 bridges; `--abi dual` compiles
 //!   multiple backends into one executable (ELF64 on Linux, Mach-O on macOS)
 //!   for runtime selection. Use `--dll PATH` repeatedly to stage trusted PE
 //!   dependencies explicitly.
 //! - `--memory` selects `native` (Linux native targets and macOS `x86_64`),
 //!   `mixed` (WoW64, Linux AArch64 targets, and `dual`; rejected on macOS
 //!   `x86_64`), or `low31` / `low32` (64-bit hosts; on macOS, `low31` and
-//!   `low32` require `--single-elf`). `--single-elf` packages the application
+//!   `low32` require `--single-file`). `--single-file` packages the application
 //!   and its PE/EXE bootstrap into one executable (ELF on Linux, Mach-O on
 //!   macOS); it does not embed Wine, while `--dll` still stages separate
 //!   business DLLs alongside or inside the payload as required by the target.
@@ -41,7 +41,8 @@
 //!   paired PE targets); no Wine installation is used. `run` discovers a
 //!   runtime Wine and honors `WINELIB_WINE_ROOT` (the Wine installation prefix,
 //!   not the Wine user prefix). See the
-//!   [setup and linking guide](https://github.com/xdqi/winelib-rs/blob/v0.4.0/docs/guide.md#quick-start).
+//!   [setup and linking guide](https://github.com/xdqi/winelib-rs/blob/v0.5.0/docs/guide.md#quick-start).
+mod cli;
 mod doctor;
 mod dual;
 mod image;
@@ -64,7 +65,7 @@ use std::{
 };
 use winelib_bindgen::Target;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "cargo winelib doctor [--target TARGET] [--build-only|--runtime-only] [--json]\ncargo winelib inspect [diff|check-abi|skeleton] DLL [PATH] [--json]\ncargo winelib new NAME [--target TARGET] [--single-elf]\ncargo winelib size FILE_OR_DIR...\ncargo winelib test [--test PACKAGE] [FILTER] [--list] [--ignored|--include-ignored] [--skip NAME] [--exact] [--isolate] [--test-threads N] [--timeout SECONDS] [--all-backends|--backend NAME] [build options]\ncargo winelib <build|run> [--target x86_64|aarch64|i386|wow64|dual] [--host-target TRIPLE] [--memory native|mixed|low31|low32] [--single-elf] [--release [--optimize-size]] [--manifest-path PATH] [--frozen] [-- <args>...]\nPaired targets: [--dll PATH]... (WoW64/dual/macOS x86_64/Linux ARM64) [--large-address-aware|--no-large-address-aware] (WoW64/dual only; macOS dual low31/low32 require --single-elf)";
+const HELP: &str = "cargo winelib doctor [--abi ABI] [--target TRIPLE] [--build-only|--runtime-only] [--json]\ncargo winelib inspect [diff|check-abi|skeleton] DLL [PATH] [--json]\ncargo winelib new NAME [--abi ABI] [--single-file]\ncargo winelib size FILE_OR_DIR...\ncargo winelib test [--test PACKAGE] [FILTER] [--list] [--ignored|--include-ignored] [--skip NAME] [--exact] [--isolate] [--test-threads N] [--timeout SECONDS] [--backend NAME|all] [build options]\ncargo winelib <build|run> [--abi win64|arm64|win32|wow64|dual] [--target TRIPLE] [--memory native|mixed|low31|low32] [--single-file] [--release [--optimize-size]] [--manifest-path PATH] [--frozen] [-- <args>...]\nPaired targets: [--dll PATH]... (WoW64/dual/macOS x86_64/Linux ARM64) [--laa on|off] (WoW64/dual only; macOS dual low31/low32 require --single-file)";
 fn check(c: &mut Command) -> Result<()> {
     let status = c.status()?;
     if !status.success() {
@@ -85,101 +86,59 @@ fn run() -> Result<()> {
     if args.peek().map(String::as_str) == Some("winelib") {
         args.next();
     }
-    let command = args.next();
-    let testing = command.as_deref() == Some("test");
+    let input = args.next();
     let mut tests = test_runner::Options::default();
     let mut suite = None;
     let mut backend = None;
-    let launch = match command.as_deref() {
+    let command = match input.as_deref() {
         Some("doctor") => return doctor::run(args.collect()),
         Some("inspect") => return inspect::run(args.collect()),
         Some("new") => return scaffold::run(args.collect()),
         Some("size") => return size::run(args.collect()),
-        Some("build") => false,
-        Some("run" | "test") => true,
+        Some(command @ ("build" | "run" | "test")) => command,
         Some("--help" | "-h") => {
             println!("{HELP}");
             return Ok(());
         }
         _ => return Err(HELP.into()),
     };
-    let mut manifest = PathBuf::from("Cargo.toml");
-    let mut host_target = None;
-    let mut target = None;
-    let mut memory = None;
-    let mut laa = None;
-    let mut options = wow64::Options::default();
-    let mut single = false;
-    let mut release = false;
-    let mut optimize_size = false;
-    let mut lock = "--offline";
-    let mut app_args = Vec::new();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--test" if testing && suite.is_none() => suite = Some(args.next().ok_or(HELP)?),
-            "--list" if testing => tests.list = true,
-            "--exact" if testing => tests.exact = true,
-            "--isolate" if testing => tests.isolate = true,
-            "--skip" if testing => {
-                let skip = args.next().ok_or(HELP)?;
-                if skip.is_empty() || skip.contains(['\r', '\n']) {
-                    return Err("invalid --skip pattern".into());
-                }
-                tests.skip.push(skip);
-            }
-            "--ignored" | "--include-ignored" if testing && tests.mode.is_none() => {
-                tests.mode = Some(arg[2..].to_owned())
-            }
-            "--timeout" if testing && tests.timeout.is_none() => {
-                tests.timeout = Some(test_runner::number(&arg, &args.next().ok_or(HELP)?, 3600)?)
-            }
-            "--test-threads" if testing && tests.jobs.is_none() => {
-                tests.jobs = Some(test_runner::number(&arg, &args.next().ok_or(HELP)?, 16)?)
-            }
-            _ if testing && arg.starts_with("--test-threads=") && tests.jobs.is_none() => {
-                tests.jobs = Some(test_runner::number("--test-threads", &arg[15..], 16)?)
-            }
-            "--all-backends" if testing && backend.is_none() => backend = Some("all".to_string()),
-            "--backend" if testing && backend.is_none() => backend = Some(args.next().ok_or(HELP)?),
-            "--nocapture" | "--" if testing => (),
-            _ if testing && !arg.starts_with('-') && tests.filter.is_none() => {
-                tests.filter = Some(arg)
-            }
-            "--" if launch && !testing => {
-                app_args.extend(args);
-                break;
-            }
-            "--manifest-path" => manifest = PathBuf::from(args.next().ok_or(HELP)?),
-            "--host-target" | "--target" | "--memory" => {
-                let input = match arg.as_str() {
-                    "--host-target" => &mut host_target,
-                    "--target" => &mut target,
-                    _ => &mut memory,
-                };
-                if input.replace(args.next().ok_or(HELP)?).is_some() {
-                    return Err(format!("duplicate {arg}").into());
-                }
-            }
-            "--dll" => options
-                .dlls
-                .push(std::path::absolute(args.next().ok_or(HELP)?)?),
-            "--large-address-aware" | "--no-large-address-aware" => {
-                let enabled = arg == "--large-address-aware";
-                if laa.replace(enabled).is_some_and(|old| old != enabled) {
-                    return Err("conflicting large-address-aware switches".into());
-                }
-            }
-            "--single-elf" if !single => single = true,
-            "--release" => release = true,
-            "--optimize-size" => optimize_size = true,
-            "--frozen" => lock = "--frozen",
-            _ => return Err(HELP.into()),
+    let testing = command == "test";
+    let launch = command != "build";
+    let matches = match cli::parse(command, args.collect()) {
+        Err(err)
+            if err
+                .downcast_ref::<clap::Error>()
+                .is_some_and(|e| e.kind() == clap::error::ErrorKind::DisplayHelp) =>
+        {
+            print!("{err}");
+            return Ok(());
         }
+        result => result?,
+    };
+    let mut overrides = cli::Overrides::from_matches(&matches)?;
+    let release = matches.get_flag("release");
+    let optimize_size = matches.get_flag("optimize-size");
+    let lock = if matches.get_flag("frozen") {
+        "--frozen"
+    } else {
+        "--offline"
+    };
+    let mut app_args = Vec::new();
+    if testing {
+        tests = cli::test_options(&matches)?;
+        suite = matches.get_one::<String>("test").cloned();
+        backend = matches.get_one::<String>("backend").cloned();
+    } else if launch {
+        app_args.extend(matches.get_many::<String>("args").into_iter().flatten());
     }
     if optimize_size && !release {
         return Err("--optimize-size requires --release".into());
     }
-    let mut manifest = manifest.canonicalize()?;
+    let mut manifest = overrides
+        .manifest_path
+        .take()
+        .unwrap_or_else(|| "Cargo.toml".into())
+        .canonicalize()?;
     if let Some(name) = suite {
         if name.is_empty()
             || !name
@@ -196,6 +155,17 @@ fn run() -> Result<()> {
             .canonicalize()
             .map_err(|e| format!("cannot open Wine test package {}: {e}", package.display()))?;
     }
+    overrides.manifest_path = Some(manifest.clone());
+    let cli::SelectionArgs {
+        host_target,
+        target,
+        memory,
+        large_address_aware: laa,
+        dlls,
+        single_elf: single,
+        ..
+    } = overrides.resolve()?;
+    let options = wow64::Options { dlls };
     let (selection, info) = Selection::discover(
         &manifest,
         lock,
@@ -239,14 +209,15 @@ fn run() -> Result<()> {
         options.validate_for_dual_arm64()?;
     } else if macos_dual {
         options.validate_for_dual_macos()?;
+    } else if dual {
+        options.validate_for_dual_x86_64()?;
     } else if has_wow64 {
         options.validate_for(wow64::PeArch::I386)?;
     } else if pe64 {
         options.validate_for(wow64::PeArch::for_single_target(selection))?;
     } else if !options.dlls.is_empty() {
         return Err(
-            "--dll requires --target wow64, --target dual, macOS --target x86_64, or Linux ARM64"
-                .into(),
+            "--dll requires --abi wow64, --abi dual, macOS --abi win64, or Linux ARM64".into(),
         );
     }
     eprintln!(
@@ -304,6 +275,7 @@ fn run() -> Result<()> {
         .join(name);
     let mut cmd = selection::cargo(&manifest)?;
     selection.configure(&mut cmd);
+    cmd.env("WINELIB_CLI_SELECTION", "1");
     cmd.args([
         "rustc",
         "--lib",
@@ -357,7 +329,8 @@ fn run() -> Result<()> {
             "-Ccodegen-units=1",
         ]);
     }
-    let mut configured = std::collections::BTreeSet::new();
+    let mut capable = std::collections::BTreeSet::new();
+    let mut app_configured = false;
     let mut runtimes = std::collections::BTreeSet::new();
     let mut artifact = None;
     let mut out_dir = None;
@@ -375,7 +348,12 @@ fn run() -> Result<()> {
         let msg: Value = serde_json::from_str(line)?;
         if msg["reason"] == "build-script-executed" {
             if selection.check_cfgs(&msg)? {
-                configured.insert(msg["package_id"].to_string());
+                let cfgs = msg["cfgs"].as_array().unwrap();
+                if cfgs.iter().any(|v| v == "winelib_capabilities") {
+                    capable.insert(msg["package_id"].to_string());
+                } else if msg["package_id"] == pkg["id"] {
+                    app_configured = cfgs.iter().any(|v| v == "winelib_app_marker");
+                }
             }
             if msg["package_id"] == pkg["id"] {
                 out_dir = msg["out_dir"].as_str().map(PathBuf::from);
@@ -398,10 +376,13 @@ fn run() -> Result<()> {
                 .map(PathBuf::from);
         }
     }
-    if !runtimes.is_subset(&configured)
-        || ((has_wow64 || pe64) && !configured.contains(&pkg["id"].to_string()))
-    {
-        return Err("missing Winelib selection in runtime or WoW64/dual build.rs; rebuild with a matching generator".into());
+    if !runtimes.is_subset(&capable) {
+        return Err(
+            "incompatible winelib runtime; use the shared runtime matching cargo-winelib".into(),
+        );
+    }
+    if (has_wow64 || pe64 || selection.base().is_some()) && !app_configured {
+        return Err("application selection missing: call winelib_bindgen::configure() or generate bindings from build.rs using a matching winelib-bindgen".into());
     }
     let artifact =
         artifact.ok_or_else(|| format!("Cargo returned no {suffix} artifact for {name}"))?;

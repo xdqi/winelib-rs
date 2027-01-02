@@ -1,5 +1,5 @@
-//! End-to-end Wine runtime verification for `--target dual` across default
-//! bundle and `--single-elf` packaging, `mixed` (LAA on/off), `low31` and `low32`.
+//! End-to-end Wine runtime verification for `--abi dual` across default
+//! bundle and `--single-file` packaging, `mixed` (LAA on/off), `low31` and `low32`.
 use std::{
     env, fs,
     io::Read,
@@ -293,21 +293,17 @@ fn build_dual(
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dual/Cargo.toml");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cargo-winelib"));
     cmd.env("CARGO_TARGET_DIR", target_dir)
-        .args(["build", "--target", "dual", "--memory", memory, "--frozen"])
+        .args(["build", "--abi", "dual", "--memory", memory, "--frozen"])
         .arg("--manifest-path")
         .arg(&manifest);
     if single {
-        cmd.arg("--single-elf");
+        cmd.arg("--single-file");
     }
     if release {
         cmd.arg("--release");
     }
     if let Some(enabled) = laa {
-        cmd.arg(if enabled {
-            "--large-address-aware"
-        } else {
-            "--no-large-address-aware"
-        });
+        cmd.args(["--laa", if enabled { "on" } else { "off" }]);
     }
     for dll in dlls {
         cmd.arg("--dll").arg(dll);
@@ -318,6 +314,17 @@ fn build_dual(
         .find_map(|s| s.strip_prefix("Winelib: "))
         .unwrap_or_else(|| panic!("missing Winelib: line in:\n{stdout}"));
     PathBuf::from(path)
+}
+
+fn check_providers(app: &Path, pe32: Option<&Path>, pe64: Option<&Path>) {
+    for (subdir, provider) in [("i386-windows", pe32), ("x86_64-windows", pe64)] {
+        let path = app.join(subdir).join("sample_provider.dll");
+        if let Some(src) = provider {
+            assert_eq!(fs::read(path).unwrap(), fs::read(src).unwrap());
+        } else {
+            assert!(!path.try_exists().unwrap(), "stale DLL in {subdir}");
+        }
+    }
 }
 
 fn run_bundle_case(name: &str, memory: &str, release: bool, laa: Option<bool>, full_matrix: bool) {
@@ -334,15 +341,10 @@ fn run_bundle_case(name: &str, memory: &str, release: bool, laa: Option<bool>, f
         (None, None)
     };
 
-    let mut dlls: Vec<&Path> = Vec::new();
-    if let Some(p) = pe32.as_deref() {
-        dlls.push(p);
-    }
-    if cfg!(target_os = "macos") {
-        if let Some(p) = pe64.as_deref() {
-            dlls.push(p);
-        }
-    }
+    let dlls: Vec<_> = [pe32.as_deref(), pe64.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
     let launch = build_dual(&dir, false, memory, release, laa, &dlls);
     assert_eq!(launch.file_name().unwrap(), "launch");
     let app = launch.parent().unwrap().to_path_buf();
@@ -357,12 +359,6 @@ fn run_bundle_case(name: &str, memory: &str, release: bool, laa: Option<bool>, f
         assert!(app.join("x86_64-windows/winelib_bridge.dll").is_file());
         assert!(app.join("i386-windows/dual_check.exe").is_file());
         assert!(app.join("i386-windows/winelib_bridge.dll").is_file());
-        if let Some(pe64_path) = &pe64 {
-            assert_eq!(
-                fs::read(app.join("x86_64-windows/sample_provider.dll")).unwrap(),
-                fs::read(pe64_path).unwrap()
-            );
-        }
     } else {
         let exe_so = app.join("dual_check.exe.so");
         check_elf64(&exe_so);
@@ -374,25 +370,13 @@ fn run_bundle_case(name: &str, memory: &str, release: bool, laa: Option<bool>, f
             Path::new("../dual_check.exe.so")
         );
     }
-    if let Some(pe32_path) = &pe32 {
-        assert_eq!(
-            fs::read(app.join("i386-windows/sample_provider.dll")).unwrap(),
-            fs::read(pe32_path).unwrap()
-        );
-    }
+    check_providers(&app, pe32.as_deref(), pe64.as_deref());
 
     // 1. Early exit without Wine.
     assert_early_exit(&launch, 37);
 
-    // Stage a copy with PE64 sample_provider.dll under x86_64-windows/ when testing custom DLLs.
     let staged = dir.join("staged-app");
     copy_tree(&app, &staged);
-    if !cfg!(target_os = "macos") {
-        if let Some(pe64_path) = &pe64 {
-            fs::create_dir_all(staged.join("x86_64-windows")).unwrap();
-            fs::copy(pe64_path, staged.join("x86_64-windows/sample_provider.dll")).unwrap();
-        }
-    }
 
     let expected_pass = |abi: &str, width: u32, launched: &str, payload: &str, dll: bool| {
         format!(
@@ -697,7 +681,7 @@ fn run_bundle_case(name: &str, memory: &str, release: bool, laa: Option<bool>, f
         });
     }
 
-    // Verify `cargo-winelib run --target dual ... -- --win64` CLI forwarding and cleanup when --dll is omitted.
+    // Verify `cargo-winelib run --abi dual ... -- --win64` CLI forwarding and cleanup when --dll is omitted.
     if full_matrix && memory == "mixed" {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dual/Cargo.toml");
         let stdout = checked(
@@ -705,7 +689,7 @@ fn run_bundle_case(name: &str, memory: &str, release: bool, laa: Option<bool>, f
                 .env("CARGO_TARGET_DIR", &dir)
                 .args([
                     "run",
-                    "--target",
+                    "--abi",
                     "dual",
                     "--memory",
                     memory,
@@ -726,12 +710,7 @@ fn run_bundle_case(name: &str, memory: &str, release: bool, laa: Option<bool>, f
             )) && stdout.contains("clean-exit"),
             "cargo-winelib run failed:\n{stdout}"
         );
-        assert!(
-            !app.join("i386-windows/sample_provider.dll")
-                .try_exists()
-                .unwrap(),
-            "stale sample_provider.dll retained after bare rebuild"
-        );
+        check_providers(&app, None, None);
     }
 }
 
@@ -755,43 +734,25 @@ fn run_single_elf_case(
         (None, None)
     };
 
-    let mut dlls: Vec<&Path> = Vec::new();
-    if let Some(p) = pe32.as_deref() {
-        dlls.push(p);
-    }
-    if cfg!(target_os = "macos") {
-        if let Some(p) = pe64.as_deref() {
-            dlls.push(p);
-        }
-    }
+    let dlls: Vec<_> = [pe32.as_deref(), pe64.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
     let exe = build_dual(&dir, true, memory, release, laa, &dlls);
     assert_eq!(exe.file_name().unwrap(), "dual_check.dll");
     check_elf64(&exe);
     assert_ne!(fs::metadata(&exe).unwrap().permissions().mode() & 0o111, 0);
     let app = exe.parent().unwrap().to_path_buf();
-    if pe32.is_none() && (!cfg!(target_os = "macos") || pe64.is_none()) {
+    check_providers(&app, pe32.as_deref(), pe64.as_deref());
+    if dlls.is_empty() {
         assert_eq!(fs::read_dir(&app).unwrap().count(), 1);
-    } else {
-        if pe32.is_some() {
-            assert!(app.join("i386-windows/sample_provider.dll").is_file());
-        }
-        if cfg!(target_os = "macos") && pe64.is_some() {
-            assert!(app.join("x86_64-windows/sample_provider.dll").is_file());
-        }
     }
 
     // 1. Early exit without Wine.
     assert_early_exit(&exe, 41);
 
-    // Stage copy with PE64 sample_provider.dll for Win64 custom DLL check.
     let staged = dir.join("staged-single");
     copy_tree(&app, &staged);
-    if !cfg!(target_os = "macos") {
-        if let Some(pe64_path) = &pe64 {
-            fs::create_dir_all(staged.join("x86_64-windows")).unwrap();
-            fs::copy(pe64_path, staged.join("x86_64-windows/sample_provider.dll")).unwrap();
-        }
-    }
 
     // Relocated + Unicode/space renamed copy (preserving any sealed --dll sidecars).
     let renamed_dir = dir.join("relocated");

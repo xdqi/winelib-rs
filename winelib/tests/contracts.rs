@@ -1,5 +1,5 @@
 //! Reuse one Cargo target directory across incompatible selections. A consumer
-//! using only the facade has no build script, whereas the cfg reader opts in.
+//! with ABI-specific callbacks must select the ABI in its own build script.
 use std::{env, fs, path::Path, process::Command};
 
 #[test]
@@ -16,19 +16,20 @@ fn target_graph_switches_without_proc_macro_host_cfg() {
         } else {
             "[features]\nconflict=[]"
         };
-        let build = if name == "facade" {
-            String::new()
-        } else {
-            format!(
-                "[build-dependencies]\nwinelib-bindgen={{path={:?}}}",
-                root.join("winelib-bindgen")
-            )
-        };
+        let build = format!(
+            "[build-dependencies]\nwinelib-bindgen={{path={:?}}}",
+            root.join("winelib-bindgen")
+        );
         fs::write(dir.join("Cargo.toml"), format!("[package]\nname='{name}'\nversion='0.0.1'\nedition='2021'\n[dependencies]\nwinelib={{path={:?},features=['wow64']}}\n{app}\n{build}\n",root.join("winelib"))).unwrap();
     }
     fs::write(
         project.join("Cargo.toml"),
         "[workspace]\nmembers=['app','facade','direct']\nresolver='2'\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("facade/build.rs"),
+        "fn main(){winelib_bindgen::configure();}",
     )
     .unwrap();
     fs::write(

@@ -8,14 +8,14 @@ use std::{
 #[test]
 #[ignore = "requires Windows GNU Rust std, MinGW, Wine and the isolated runner"]
 fn native_x64() {
-    run("x86_64", "x86_64-pc-windows-gnu", 64);
+    run("win64", "x86_64-pc-windows-gnu", 64);
 }
 
 #[cfg(not(target_os = "macos"))]
 #[test]
 #[ignore = "requires Linux i686 Rust std, multilib and 32-bit Unix Wine"]
 fn native_i386() {
-    run("i386", "i686-pc-windows-gnu", 32);
+    run("win32", "i686-pc-windows-gnu", 32);
 }
 
 fn launcher_from(stdout: &str) -> &str {
@@ -91,7 +91,7 @@ fn run(arch: &str, windows: &str, bits: usize) {
             cmd.args([
                 action,
                 "--release",
-                "--target",
+                "--abi",
                 arch,
                 "--memory",
                 policy,
@@ -101,7 +101,7 @@ fn run(arch: &str, windows: &str, bits: usize) {
             .arg(fixture.join("Cargo.toml"))
             .env("CARGO_TARGET_DIR", &target);
             if single {
-                cmd.arg("--single-elf");
+                cmd.arg("--single-file");
             }
             if macos {
                 for name in PROVIDERS {

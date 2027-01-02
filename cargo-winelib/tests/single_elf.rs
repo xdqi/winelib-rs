@@ -28,8 +28,8 @@ fn exercise(target: &str, memory: &str, laa: bool) {
             .env("CARGO_TARGET_DIR", &dir)
             .args([
                 action,
-                "--single-elf",
-                "--target",
+                "--single-file",
+                "--abi",
                 target,
                 "--memory",
                 memory,
@@ -38,11 +38,7 @@ fn exercise(target: &str, memory: &str, laa: bool) {
             ])
             .arg(format!("{example}/Cargo.toml"));
         if wow {
-            c.arg(if laa {
-                "--large-address-aware"
-            } else {
-                "--no-large-address-aware"
-            });
+            c.args(["--laa", if laa { "on" } else { "off" }]);
         }
         c
     };
@@ -90,7 +86,7 @@ fn exercise(target: &str, memory: &str, laa: bool) {
         assert_eq!(&bytes[..4], &0xfeed_facfu32.to_le_bytes());
     } else {
         assert_eq!(b"\x7fELF", &bytes[..4]);
-        assert_eq!(bytes[4], if target == "i386" { 1 } else { 2 });
+        assert_eq!(bytes[4], if target == "win32" { 1 } else { 2 });
     }
     if wow {
         // A second link must not retain a provider omitted from --dll.
@@ -108,21 +104,21 @@ fn exercise(target: &str, memory: &str, laa: bool) {
 #[test]
 #[ignore = "requires native Wine and the isolated runner"]
 fn native_x64() {
-    exercise("x86_64", "native", false);
+    exercise("win64", "native", false);
 }
 
 #[cfg(not(target_os = "macos"))]
 #[test]
 #[ignore = "requires Linux i686 Rust std, multilib and i386 Wine"]
 fn native_i386() {
-    exercise("i386", "native", false);
+    exercise("win32", "native", false);
 }
 
 #[test]
 #[ignore = "requires native Wine and OpenSSL development files"]
 fn native_low() {
-    exercise("x86_64", "low31", false);
-    exercise("x86_64", "low32", false);
+    exercise("win64", "low31", false);
+    exercise("win64", "low32", false);
 }
 
 #[test]

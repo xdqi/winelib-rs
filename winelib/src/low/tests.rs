@@ -220,7 +220,7 @@ fn address_requirements_preserve_exact_ceiling_and_reject_oob() {
     assert!(vm::checked_limit(1usize << 32).is_err());
     assert_eq!(vm::checked_limit(0x7ffe_ffff).unwrap(), 0x7ffe_ffff);
     assert_eq!(vm::checked_limit(0x7fff_ffff).unwrap(), 0x7fff_ffff);
-    if cfg!(winelib_memory = "low31") {
+    if crate::memory::policy() == Some("low31") {
         assert_eq!(vm::checked_limit(0xfffe_ffff).unwrap(), 0x7fff_ffff);
         assert_eq!(vm::checked_limit(0xffff_ffff).unwrap(), 0x7fff_ffff);
     } else {

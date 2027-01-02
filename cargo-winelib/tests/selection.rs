@@ -158,88 +158,64 @@ fn cargo_defaults_cli_overrides_and_rejections_from_outside_the_project() {
             &[],
             "Winelib selection: wow64/mixed",
         );
+        cli(&["--abi", "win64"], &[], "Winelib selection: x86_64/native");
+        cli(&["--abi", "wow64"], &[], "Winelib selection: wow64/mixed");
         cli(
-            &["--target", "x86_64"],
-            &[],
-            "Winelib selection: x86_64/native",
-        );
-        cli(
-            &["--target", "wow64"],
-            &[],
-            "Winelib selection: wow64/mixed",
-        );
-        cli(
-            &[],
-            &[("WINELIB_TARGET", "x86_64"), ("WINELIB_MEMORY", "low32")],
+            &["--abi", "win64", "--memory", "low32"],
+            &[("WINELIB_TARGET", "dual"), ("WINELIB_MEMORY", "mixed")],
             "Winelib selection: x86_64/low32",
         );
-        cli(&["--target", "i386"], &[], "Winelib selection: i386/native");
-        cli(&["--target", "dual"], &[], "Winelib selection: dual/mixed");
+        cli(&["--abi", "win32"], &[], "Winelib selection: i386/native");
+        cli(&["--abi", "dual"], &[], "Winelib selection: dual/mixed");
         cli(
-            &["--target", "dual", "--no-large-address-aware"],
+            &["--abi", "dual", "--laa", "off"],
             &[],
             "Winelib selection: dual/mixed",
         );
         cli(
-            &["--target", "dual", "--large-address-aware"],
+            &["--abi", "dual", "--laa", "on"],
             &[],
             "Winelib selection: dual/mixed",
         );
         cli(
-            &["--target", "dual", "--memory", "low31"],
+            &["--abi", "dual", "--memory", "low31"],
             &[],
             "Winelib selection: dual/low31",
         );
         cli(
-            &["--target", "dual", "--memory", "low32"],
+            &["--abi", "dual", "--memory", "low32"],
             &[],
             "Winelib selection: dual/low32",
         );
         for args in [
-            &["--target", "i386", "--memory", "low31"][..],
-            &["--target", "x86_64", "--memory", "mixed"],
-            &["--target", "dual", "--memory", "native"],
+            &["--abi", "win32", "--memory", "low31"][..],
+            &["--abi", "win64", "--memory", "mixed"],
+            &["--abi", "dual", "--memory", "native"],
             &["--memory", "native"],
         ] {
             cli(args, &[], "unsupported WINELIB_MEMORY");
         }
-        for flag in ["--large-address-aware", "--no-large-address-aware"] {
-            cli(&["--target", "x86_64", flag], &[], "require --target wow64");
+        for value in ["on", "off"] {
+            cli(&["--abi", "win64", "--laa", value], &[], "--abi wow64");
         }
         cli(
-            &["--large-address-aware", "--no-large-address-aware"],
+            &["--laa", "on", "--laa", "off"],
             &[],
-            "conflicting",
+            "cannot be used multiple times",
         );
+        cli(&["--laa", "on"], &[], "conflicts with --memory low31");
         cli(
-            &["--large-address-aware"],
-            &[],
-            "conflicts with --memory low31",
-        );
-        cli(
-            &[
-                "--target",
-                "dual",
-                "--memory",
-                "low31",
-                "--large-address-aware",
-            ],
+            &["--abi", "dual", "--memory", "low31", "--laa", "on"],
             &[],
             "conflicts with --memory low31",
         );
         cli(
-            &["--memory", "low32", "--no-large-address-aware"],
+            &["--memory", "low32", "--laa", "off"],
             &[],
             "conflicts with --memory low32",
         );
         cli(
-            &[
-                "--target",
-                "dual",
-                "--memory",
-                "low32",
-                "--no-large-address-aware",
-            ],
+            &["--abi", "dual", "--memory", "low32", "--laa", "off"],
             &[],
             "conflicts with --memory low32",
         );
@@ -254,106 +230,77 @@ fn cargo_defaults_cli_overrides_and_rejections_from_outside_the_project() {
             &[],
             "Winelib selection: wow64/mixed",
         );
+        cli(&["--abi", "win64"], &[], "Winelib selection: x86_64/native");
         cli(
-            &["--target", "x86_64"],
-            &[],
-            "Winelib selection: x86_64/native",
-        );
-        cli(
-            &["--target", "x86_64", "--memory", "low31"],
+            &["--abi", "win64", "--memory", "low31"],
             &[],
             "Winelib selection: x86_64/low31",
         );
+        cli(&["--abi", "wow64"], &[], "Winelib selection: wow64/mixed");
         cli(
-            &["--target", "wow64"],
-            &[],
-            "Winelib selection: wow64/mixed",
-        );
-        cli(
-            &[],
-            &[("WINELIB_TARGET", "x86_64"), ("WINELIB_MEMORY", "low32")],
+            &["--abi", "win64", "--memory", "low32"],
+            &[("WINELIB_TARGET", "dual"), ("WINELIB_MEMORY", "mixed")],
             "Winelib selection: x86_64/low32",
         );
         cli(
-            &[],
-            &[("WINELIB_TARGET", "wow64"), ("WINELIB_MEMORY", "low32")],
+            &["--abi", "wow64", "--memory", "low32"],
+            &[("WINELIB_TARGET", "dual"), ("WINELIB_MEMORY", "mixed")],
             "Winelib selection: wow64/low32",
         );
-        cli(&["--target", "dual"], &[], "Winelib selection: dual/mixed");
+        cli(&["--abi", "dual"], &[], "Winelib selection: dual/mixed");
         cli(
-            &["--target", "dual", "--no-large-address-aware"],
+            &["--abi", "dual", "--laa", "off"],
             &[],
             "Winelib selection: dual/mixed",
         );
         cli(
-            &["--target", "dual", "--large-address-aware"],
+            &["--abi", "dual", "--laa", "on"],
             &[],
             "Winelib selection: dual/mixed",
         );
         cli(
-            &["--target", "dual", "--memory", "low31"],
+            &["--abi", "dual", "--memory", "low31"],
             &[],
             "Winelib selection: dual/low31",
         );
         cli(
-            &["--target", "dual", "--memory", "low32"],
+            &["--abi", "dual", "--memory", "low32"],
             &[],
             "Winelib selection: dual/low32",
         );
         cli(
-            &["--target", "i386"],
+            &["--abi", "win32"],
             &[],
             "not supported on x86_64-apple-darwin",
         );
         for args in [
             &["--memory", "native"][..],
-            &["--target", "x86_64", "--memory", "mixed"],
-            &["--target", "dual", "--memory", "native"],
+            &["--abi", "win64", "--memory", "mixed"],
+            &["--abi", "dual", "--memory", "native"],
         ] {
             cli(args, &[], "WINELIB_MEMORY");
         }
-        for flag in ["--large-address-aware", "--no-large-address-aware"] {
-            cli(&["--target", "x86_64", flag], &[], "require --target wow64");
+        for value in ["on", "off"] {
+            cli(&["--abi", "win64", "--laa", value], &[], "--abi wow64");
         }
         cli(
-            &[
-                "--target",
-                "dual",
-                "--large-address-aware",
-                "--no-large-address-aware",
-            ],
+            &["--abi", "dual", "--laa", "on", "--laa", "off"],
             &[],
-            "conflicting",
+            "cannot be used multiple times",
         );
+        cli(&["--laa", "on"], &[], "conflicts with --memory low31");
         cli(
-            &["--large-address-aware"],
+            &["--abi", "dual", "--memory", "low31", "--laa", "on"],
             &[],
             "conflicts with --memory low31",
         );
         cli(
-            &[
-                "--target",
-                "dual",
-                "--memory",
-                "low31",
-                "--large-address-aware",
-            ],
-            &[],
-            "conflicts with --memory low31",
-        );
-        cli(
-            &["--memory", "low32", "--no-large-address-aware"],
+            &["--memory", "low32", "--laa", "off"],
             &[],
             "conflicts with --memory low32",
         );
         cli(
-            &[
-                "--target",
-                "dual",
-                "--memory",
-                "low32",
-                "--no-large-address-aware",
-            ],
+            &["--abi", "dual", "--memory", "low32", "--laa", "off"],
             &[],
             "conflicts with --memory low32",
         );
@@ -361,13 +308,13 @@ fn cargo_defaults_cli_overrides_and_rejections_from_outside_the_project() {
     assert_eq!(fs::read_to_string(&config).unwrap(), defaults);
     fs::write(&config,"[env]\nWINELIB_TARGET={value='wow64',force=true}\nWINELIB_MEMORY={value='low31',force=true}\n").unwrap();
     cli(
-        &["--target", "x86_64"],
+        &["--abi", "win64"],
         &[],
         "conflicting Cargo override for WINELIB_TARGET",
     );
     cli(
+        &["--memory", "mixed"],
         &[],
-        &[("WINELIB_MEMORY", "mixed")],
         "conflicting Cargo override for WINELIB_MEMORY",
     );
     cli(

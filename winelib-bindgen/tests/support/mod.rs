@@ -113,6 +113,9 @@ pub fn runtime_rustc(dir: &Path, source: &str, backend: &str) -> Command {
             "--extern",
         ])
         .arg(format!("runtime={}", runtime.display()));
+    rustc
+        .arg("--cfg")
+        .arg(format!("winelib_target={backend:?}"));
     for dep in dependencies {
         rustc.arg("-L").arg(format!("dependency={}", dep.display()));
     }

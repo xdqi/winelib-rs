@@ -20,7 +20,13 @@ const MEMORY: &str = "WINELIB_MEMORY";
 const DEFAULT_HOST_TARGET: Option<&str> = Some("x86_64-apple-darwin");
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const DEFAULT_HOST_TARGET: Option<&str> = Some("aarch64-unknown-linux-gnu");
-#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "aarch64"))))]
+#[cfg(all(target_os = "linux", target_arch = "x86"))]
+const DEFAULT_HOST_TARGET: Option<&str> = Some("i686-unknown-linux-gnu");
+#[cfg(not(any(
+    target_os = "macos",
+    target_arch = "x86",
+    all(target_os = "linux", target_arch = "aarch64")
+)))]
 const DEFAULT_HOST_TARGET: Option<&str> = None;
 
 pub fn normalize_host_target(host: Option<&str>) -> Result<Option<&'static str>> {
@@ -31,7 +37,7 @@ pub fn normalize_host_target(host: Option<&str>) -> Result<Option<&'static str>>
         Some("i686" | "i686-unknown-linux-gnu") => Ok(Some("i686-unknown-linux-gnu")),
         Some("x86_64-apple-darwin") => Ok(Some("x86_64-apple-darwin")),
         Some(other) => Err(format!(
-            "unsupported --host-target {other:?}; expected x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, i686-unknown-linux-gnu or x86_64-apple-darwin"
+            "unsupported --target {other:?}; expected x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, i686-unknown-linux-gnu or x86_64-apple-darwin"
         )
         .into()),
     }
@@ -170,7 +176,7 @@ impl Selection {
             }
             ("wow64" | "dual", _, _) => memory == "low32",
             (_, _, Some(_)) => {
-                return Err("large-address-aware switches require --target wow64 or dual".into())
+                return Err("large-address-aware switches require --abi wow64 or dual".into())
             }
             _ => false,
         };
@@ -387,10 +393,21 @@ impl Selection {
         let cfgs = msg["cfgs"]
             .as_array()
             .ok_or("missing Cargo build-script cfgs")?;
+        // A shared runtime advertises all the capabilities of the Rust target.
+        // Only the application and its generated binding crates select a policy.
+        let (target, memory) = if cfgs.iter().any(|v| v == "winelib_capabilities") {
+            if self.target == "i386" {
+                ("i386", "native")
+            } else {
+                ("dual", "mixed")
+            }
+        } else {
+            (self.target, self.memory)
+        };
         let expected = [
-            ("winelib_target", self.target),
-            ("winelib_memory", self.memory),
-            ("winelib_pointer_width", pointer_width(self.target)),
+            ("winelib_target", target),
+            ("winelib_memory", memory),
+            ("winelib_pointer_width", pointer_width(target)),
         ];
         let mut count = 0;
         for (key, value) in expected {

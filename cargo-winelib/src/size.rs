@@ -1,8 +1,16 @@
 //! Report file sizes and binary section breakdowns for built applications.
 use crate::Result;
+use object::{
+    read::{
+        elf::SectionHeader as _,
+        macho::{MachHeader, Section as _, Segment as _},
+    },
+    Bytes, Endianness, FileKind, LittleEndian as LE, ReadRef, StringTable,
+};
 use std::{
     fs::{self, File},
     io::Read,
+    mem,
     path::{Path, PathBuf},
 };
 
@@ -137,155 +145,69 @@ fn read_sections(path: &Path, len: u64) -> Option<Vec<Section>> {
     }
 }
 
-fn u16_at(data: &[u8], offset: usize, le: bool) -> Option<u16> {
-    let bytes: [u8; 2] = data.get(offset..offset.checked_add(2)?)?.try_into().ok()?;
-    Some(if le {
-        u16::from_le_bytes(bytes)
-    } else {
-        u16::from_be_bytes(bytes)
-    })
-}
-
-fn u32_at(data: &[u8], offset: usize, le: bool) -> Option<u32> {
-    let bytes: [u8; 4] = data.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
-    Some(if le {
-        u32::from_le_bytes(bytes)
-    } else {
-        u32::from_be_bytes(bytes)
-    })
-}
-
-fn u64_at(data: &[u8], offset: usize, le: bool) -> Option<u64> {
-    let bytes: [u8; 8] = data.get(offset..offset.checked_add(8)?)?.try_into().ok()?;
-    Some(if le {
-        u64::from_le_bytes(bytes)
-    } else {
-        u64::from_be_bytes(bytes)
-    })
-}
-
-fn slice_at(data: &[u8], offset: usize, size: usize) -> Option<&[u8]> {
-    data.get(offset..offset.checked_add(size)?)
-}
-
 fn c_name(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-fn elf_name(table: &[u8], offset: usize) -> String {
-    if offset >= table.len() {
-        return String::new();
-    }
-    c_name(&table[offset..])
-}
-
-#[derive(Clone, Copy)]
-struct ElfSectionHeader {
-    name: u32,
-    kind: u32,
-    offset: u64,
-    size: u64,
-    link: u32,
-}
-
 fn elf_sections(data: &[u8]) -> Option<Vec<Section>> {
-    if data.len() < 16 || &data[..4] != b"\x7fELF" {
+    match FileKind::parse(data).ok()? {
+        FileKind::Elf32 => elf_sections_for::<object::elf::FileHeader32<Endianness>>(data),
+        FileKind::Elf64 => elf_sections_for::<object::elf::FileHeader64<Endianness>>(data),
+        _ => None,
+    }
+}
+
+fn elf_sections_for<Elf>(data: &[u8]) -> Option<Vec<Section>>
+where
+    Elf: object::read::elf::FileHeader<Endian = Endianness>,
+{
+    let header: &Elf = data.read_at(0).ok()?;
+    let endian = header.endian().ok()?;
+    let shoff: u64 = header.e_shoff(endian).into();
+    if shoff == 0 {
         return None;
     }
-    let le = match data[5] {
-        1 => true,
-        2 => false,
-        _ => return None,
-    };
-    let wide = match data[4] {
-        1 => false,
-        2 => true,
-        _ => return None,
-    };
-    let (shoff, shentsize, shnum, shstrndx, min_header) = if wide {
-        if data.len() < 64 {
-            return None;
-        }
-        (
-            u64_at(data, 0x28, le)?,
-            u16_at(data, 0x3a, le)? as u64,
-            u16_at(data, 0x3c, le)? as u64,
-            u16_at(data, 0x3e, le)? as u64,
-            64usize,
-        )
-    } else {
-        if data.len() < 52 {
-            return None;
-        }
-        (
-            u32_at(data, 0x20, le)? as u64,
-            u16_at(data, 0x2e, le)? as u64,
-            u16_at(data, 0x30, le)? as u64,
-            u16_at(data, 0x32, le)? as u64,
-            40usize,
-        )
-    };
-    if shoff == 0 || shentsize < min_header as u64 {
+    let headers = header.section_headers(endian, data).ok()?;
+    if headers.len() > 1_000_000 {
         return None;
     }
-    let read_header = |index: u64| -> Option<ElfSectionHeader> {
-        let offset = usize::try_from(shoff.checked_add(index.checked_mul(shentsize)?)?).ok()?;
-        let header = slice_at(data, offset, min_header)?;
-        Some(if wide {
-            ElfSectionHeader {
-                name: u32_at(header, 0, le)?,
-                kind: u32_at(header, 4, le)?,
-                offset: u64_at(header, 24, le)?,
-                size: u64_at(header, 32, le)?,
-                link: u32_at(header, 40, le)?,
-            }
-        } else {
-            ElfSectionHeader {
-                name: u32_at(header, 0, le)?,
-                kind: u32_at(header, 4, le)?,
-                offset: u32_at(header, 16, le)? as u64,
-                size: u32_at(header, 20, le)? as u64,
-                link: u32_at(header, 24, le)?,
-            }
-        })
-    };
-    let first = read_header(0)?;
-    let count = if shnum == 0 { first.size } else { shnum };
-    if count > 1_000_000 {
-        return None;
-    }
-    let string_index = if shstrndx == 0xffff {
-        first.link as u64
+    let shstrndx = header.e_shstrndx(endian);
+    let string_index = if shstrndx == object::elf::SHN_XINDEX {
+        header.section_0(endian, data).ok()??.sh_link(endian)
     } else {
-        shstrndx
+        u32::from(shstrndx)
     };
-    let names: &[u8] = if string_index == 0 {
-        &[]
+    let strings = if string_index == 0 {
+        StringTable::default()
     } else {
-        let header = read_header(string_index)?;
-        if header.kind == 8 {
-            return None;
-        }
-        let start = usize::try_from(header.offset).ok()?;
-        let size = usize::try_from(header.size).ok()?;
-        slice_at(data, start, size)?
+        let shstrtab = headers.get(string_index as usize)?;
+        let (offset, size) = shstrtab.file_range(endian)?;
+        let end = offset.checked_add(size)?;
+        let start = usize::try_from(offset).ok()?;
+        let end = usize::try_from(end).ok()?;
+        let bytes = data.get(start..end)?;
+        StringTable::new(bytes, 0, size)
     };
     let mut sections = Vec::new();
-    for index in 1..count {
-        let header = read_header(index)?;
-        if header.kind == 0 || header.size == 0 {
+    for (index, header) in headers.iter().enumerate().skip(1) {
+        let kind = header.sh_type(endian);
+        let size: u64 = header.sh_size(endian).into();
+        if kind == object::elf::SHT_NULL || size == 0 {
             continue;
         }
-        let name = elf_name(names, header.name as usize);
+        let name = strings
+            .get(header.sh_name(endian))
+            .map(c_name)
+            .unwrap_or_default();
         sections.push(Section {
             name: if name.is_empty() {
                 format!("<section {index}>")
             } else {
                 name
             },
-            size: header.size,
-            nobits: header.kind == 8,
+            size,
+            nobits: kind == object::elf::SHT_NOBITS,
         });
     }
     Some(sections)
@@ -305,71 +227,64 @@ fn is_macho_magic(data: &[u8]) -> bool {
 }
 
 fn macho_sections(data: &[u8]) -> Option<Vec<Section>> {
-    let magic = u32_at(data, 0, true)?;
-    let (wide, le) = match magic {
-        0xfeedfacf => (true, true),
-        0xcffaedfe => (true, false),
-        0xfeedface => (false, true),
-        0xcefaedfe => (false, false),
-        _ => return None,
-    };
-    let header_size = if wide { 32 } else { 28 };
-    if data.len() < header_size {
-        return None;
+    match FileKind::parse(data).ok()? {
+        FileKind::MachO32 => macho_sections_for::<object::macho::MachHeader32<Endianness>>(data),
+        FileKind::MachO64 => macho_sections_for::<object::macho::MachHeader64<Endianness>>(data),
+        _ => None,
     }
-    let commands = u32_at(data, 16, le)? as usize;
-    let mut cursor = header_size;
+}
+
+fn macho_sections_for<Mach>(data: &[u8]) -> Option<Vec<Section>>
+where
+    Mach: MachHeader<Endian = Endianness>,
+{
+    let header: &Mach = data.read_at(0).ok()?;
+    let endian = header.endian().ok()?;
+    let wide = header.is_type_64();
+    let mut cursor = mem::size_of::<Mach>();
     let mut sections = Vec::new();
-    for _ in 0..commands {
-        let command_end = cursor.checked_add(8)?;
-        if command_end > data.len() {
+    for _ in 0..header.ncmds(endian) {
+        if cursor.checked_add(8)? > data.len() {
             return None;
         }
-        let command = u32_at(data, cursor, le)?;
-        let size = u32_at(data, cursor + 4, le)? as usize;
-        if size < 8 || cursor.checked_add(size)? > data.len() {
+        let mut command_bytes = Bytes(data.get(cursor..)?);
+        let command: &object::macho::LoadCommand<Endianness> = command_bytes.read().ok()?;
+        let command_kind = command.cmd.get(endian);
+        let size = command.cmdsize.get(endian) as usize;
+        let end = cursor.checked_add(size)?;
+        if size < 8 || end > data.len() {
             return None;
         }
-        let segment = match command {
-            0x19 if wide => Some(72usize),
-            0x1 if !wide => Some(56usize),
-            _ => None,
+        let is_segment = if wide {
+            command_kind == object::macho::LC_SEGMENT_64
+        } else {
+            command_kind == object::macho::LC_SEGMENT
         };
-        if let Some(segment_size) = segment {
+        if is_segment {
+            let segment_size = mem::size_of::<Mach::Segment>();
             if size < segment_size {
                 return None;
             }
-            let count = u32_at(data, cursor + segment_size - 8, le)? as usize;
-            let section_size = if wide { 80usize } else { 68usize };
-            let base = cursor.checked_add(segment_size)?;
-            let table_end = base.checked_add(count.checked_mul(section_size)?)?;
-            if table_end > cursor.checked_add(size)? {
-                return None;
+            let mut segment_bytes = Bytes(data.get(cursor..end)?);
+            let segment: &Mach::Segment = segment_bytes.read().ok()?;
+            // PAGEZERO and LINKEDIT normally have no section records.
+            if segment.nsects(endian) == 0 {
+                cursor = end;
+                continue;
             }
-            for index in 0..count {
-                let at = base + index * section_size;
-                let header = slice_at(data, at, section_size)?;
-                let name = c_name(&header[..16]);
-                let segment_name = c_name(&header[16..32]);
-                let (section_bytes, offset, flags) = if wide {
-                    (
-                        u64_at(header, 40, le)?,
-                        u64_at(header, 48, le)?,
-                        u32_at(header, 64, le)?,
-                    )
-                } else {
-                    (
-                        u32_at(header, 36, le)? as u64,
-                        u32_at(header, 40, le)? as u64,
-                        u32_at(header, 56, le)?,
-                    )
-                };
-                if name.is_empty() || section_bytes == 0 {
+            for section in segment.sections(endian, segment_bytes.0).ok()? {
+                let name = c_name(section.name());
+                let segment_name = c_name(section.segment_name());
+                let section_bytes_len: u64 = section.size(endian).into();
+                if name.is_empty() || section_bytes_len == 0 {
                     continue;
                 }
-                let nobits = matches!(flags & 0xff, 0x1 | 0xc | 0x12);
-                if !nobits && offset.checked_add(section_bytes)? > data.len() as u64 {
-                    return None;
+                let file_range = section.file_range(endian);
+                let nobits = file_range.is_none();
+                if let Some((offset, range_size)) = file_range {
+                    if offset.checked_add(range_size)? > data.len() as u64 {
+                        return None;
+                    }
                 }
                 sections.push(Section {
                     name: if segment_name.is_empty() {
@@ -377,34 +292,33 @@ fn macho_sections(data: &[u8]) -> Option<Vec<Section>> {
                     } else {
                         format!("{segment_name},{name}")
                     },
-                    size: section_bytes,
+                    size: section_bytes_len,
                     nobits,
                 });
             }
         }
-        cursor += size;
+        cursor = end;
     }
     Some(sections)
 }
 
 fn pe_sections(data: &[u8]) -> Option<Vec<Section>> {
-    if data.len() < 0x40 || !data.starts_with(b"MZ") {
+    let dos_header = object::pe::ImageDosHeader::parse(data).ok()?;
+    let nt = u64::from(dos_header.nt_headers_offset());
+    let signature = data.read_bytes_at(nt, 4).ok()?;
+    if signature != object::pe::IMAGE_NT_SIGNATURE.to_le_bytes().as_slice() {
         return None;
     }
-    let pe = u32_at(data, 0x3c, true)? as usize;
-    if slice_at(data, pe, 4)? != b"PE\0\0" {
-        return None;
-    }
-    let count = u16_at(data, pe + 6, true)? as usize;
-    let optional_size = u16_at(data, pe + 20, true)? as usize;
-    let table = pe.checked_add(24)?.checked_add(optional_size)?;
+    let mut offset = nt.checked_add(4)?;
+    let file_header =
+        <object::pe::ImageFileHeader as object::read::coff::CoffHeader>::parse(data, &mut offset)
+            .ok()?;
+    let table = object::read::pe::SectionTable::parse(file_header, data, offset).ok()?;
     let mut sections = Vec::new();
-    for index in 0..count {
-        let at = table.checked_add(index.checked_mul(40)?)?;
-        let header = slice_at(data, at, 40)?;
-        let raw_size = u32_at(header, 16, true)? as u64;
-        let raw_offset = u32_at(header, 20, true)? as u64;
-        let virtual_size = u32_at(header, 8, true)? as u64;
+    for (index, section) in table.iter().enumerate() {
+        let raw_size = u64::from(section.size_of_raw_data.get(LE));
+        let raw_offset = u64::from(section.pointer_to_raw_data.get(LE));
+        let virtual_size = u64::from(section.virtual_size.get(LE));
         let size = if raw_size > 0 { raw_size } else { virtual_size };
         if size == 0 {
             continue;
@@ -413,7 +327,7 @@ fn pe_sections(data: &[u8]) -> Option<Vec<Section>> {
         if !nobits && raw_offset.checked_add(raw_size)? > data.len() as u64 {
             return None;
         }
-        let name = c_name(&header[..8]);
+        let name = c_name(section.raw_name());
         sections.push(Section {
             name: if name.is_empty() {
                 format!("<section {index}>")
@@ -499,6 +413,33 @@ mod tests {
         data
     }
 
+    fn synthetic_elf32() -> Vec<u8> {
+        let names = b"\0.text\0.shstrtab\0";
+        let mut data = vec![0u8; 0x100 + names.len()];
+        data[..4].copy_from_slice(b"\x7fELF");
+        data[4] = 1;
+        data[5] = 1;
+        data[6] = 1;
+        push_u32(&mut data, 0x20, 52, true);
+        push_u16(&mut data, 0x2e, 40, true);
+        push_u16(&mut data, 0x30, 3, true);
+        push_u16(&mut data, 0x32, 2, true);
+        let sections = [
+            (0usize, 0u32, 0u32, 0u32),
+            (1, 1, 0x20, 0x10),
+            (7, 3, names.len() as u32, 0x100),
+        ];
+        for (index, (name, kind, size, offset)) in sections.into_iter().enumerate() {
+            let at = 52 + index * 40;
+            push_u32(&mut data, at, name as u32, true);
+            push_u32(&mut data, at + 4, kind, true);
+            push_u32(&mut data, at + 16, offset, true);
+            push_u32(&mut data, at + 20, size, true);
+        }
+        data[0x100..].copy_from_slice(names);
+        data
+    }
+
     #[test]
     fn el64_section_names_sizes_and_nobits() {
         let sections = elf_sections(&synthetic_elf64()).unwrap();
@@ -525,6 +466,38 @@ mod tests {
     }
 
     #[test]
+    fn el32_section_names_sizes_and_nobits() {
+        let sections = elf_sections(&synthetic_elf32()).unwrap();
+        assert_eq!(
+            sections,
+            vec![
+                Section {
+                    name: ".text".into(),
+                    size: 0x20,
+                    nobits: false,
+                },
+                Section {
+                    name: ".shstrtab".into(),
+                    size: 17,
+                    nobits: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn elf_without_shstrtab_uses_placeholders() {
+        let mut data = synthetic_elf64();
+        push_u16(&mut data, 0x3e, 0, true);
+        let names: Vec<_> = elf_sections(&data)
+            .unwrap()
+            .into_iter()
+            .map(|section| section.name)
+            .collect();
+        assert_eq!(names, ["<section 1>", "<section 2>", "<section 3>"]);
+    }
+
+    #[test]
     fn malformed_elf_is_ignored() {
         assert!(elf_sections(b"\x7fELF").is_none());
         let mut data = synthetic_elf64();
@@ -532,8 +505,7 @@ mod tests {
         assert!(elf_sections(&data).is_none());
     }
 
-    #[test]
-    fn macho_sections_and_zerofill() {
+    fn synthetic_macho64() -> Vec<u8> {
         let mut data = vec![0u8; 0x200];
         push_u32(&mut data, 0, 0xfeedfacf, true);
         push_u32(&mut data, 16, 1, true);
@@ -553,7 +525,22 @@ mod tests {
         data[bss + 16..bss + 22].copy_from_slice(b"__DATA");
         push_u64(&mut data, bss + 40, 0x30, true);
         push_u32(&mut data, bss + 64, 1, true);
-        let sections = macho_sections(&data).unwrap();
+        data
+    }
+
+    #[test]
+    fn macho_empty_segment_before_text() {
+        let mut data = synthetic_macho64();
+        data.splice(32..32, [0; 72]);
+        push_u32(&mut data, 16, 2, true);
+        push_u32(&mut data, 32, 0x19, true);
+        push_u32(&mut data, 36, 72, true);
+        assert_eq!(macho_sections(&data).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn macho_sections_and_zerofill() {
+        let sections = macho_sections(&synthetic_macho64()).unwrap();
         assert_eq!(
             sections,
             vec![
@@ -568,6 +555,39 @@ mod tests {
                     nobits: true,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn macho_truncated_section_data_is_ignored() {
+        let mut data = synthetic_macho64();
+        push_u32(&mut data, 32 + 72 + 48, 0x1f0, true);
+        assert!(macho_sections(&data).is_none());
+    }
+
+    #[test]
+    fn macho32_sections_are_read() {
+        let mut data = vec![0u8; 0x100];
+        push_u32(&mut data, 0, 0xfeedface, true);
+        push_u32(&mut data, 16, 1, true);
+        let command = 28usize;
+        push_u32(&mut data, command, 0x1, true);
+        push_u32(&mut data, command + 4, 56 + 68, true);
+        data[command + 8..command + 14].copy_from_slice(b"__TEXT");
+        push_u32(&mut data, command + 48, 1, true);
+        let text = command + 56;
+        data[text..text + 6].copy_from_slice(b"__text");
+        data[text + 16..text + 22].copy_from_slice(b"__TEXT");
+        push_u32(&mut data, text + 36, 0x40, true);
+        push_u32(&mut data, text + 40, 0x20, true);
+        push_u32(&mut data, text + 56, 0x80000400, true);
+        assert_eq!(
+            macho_sections(&data).unwrap(),
+            vec![Section {
+                name: "__TEXT,__text".into(),
+                size: 0x40,
+                nobits: false,
+            }]
         );
     }
 
@@ -603,6 +623,8 @@ mod tests {
                 },
             ]
         );
+        push_u32(&mut data, table + 20, 0x401, true);
+        assert!(pe_sections(&data).is_none());
     }
 
     #[test]

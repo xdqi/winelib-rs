@@ -1,13 +1,13 @@
 //! Resolve the Windows backend and memory policy for a Cargo target.
 //!
 //! The Rust target describes the host application (Linux or macOS). For example,
-//! an x86-64 application can call Win64 or use WoW64 for Win32. Use [`configure`]
+//! an x86-64 application can call Win64 or use WoW64 for Win32. Use `winelib_bindgen::configure`
 //! in a build script and [`resolve`] when no Cargo directives should be emitted.
 use std::env;
 
 /// Return the `(backend, memory)` pair, filling in its defaults.
 /// Only the CLI chooses the backend before the Rust target and passes `None`
-/// for `rust_target`. Build scripts should use [`configure`] instead.
+/// for `rust_target`. Build scripts should use `winelib_bindgen::configure` instead.
 ///
 /// ```
 /// use winelib_bindgen::selection::{pointer_width, resolve};
@@ -125,33 +125,8 @@ pub fn pointer_width(target: &str) -> &'static str {
     }
 }
 
-/// Emit Cargo directives for `winelib_target`, `winelib_pointer_width` and
-/// `winelib_memory`, and return the selected `(backend, memory)` pair.
-///
-/// Call this in `build.rs` if the package reads those cfgs but does not
-/// generate application bindings. Generation already calls it for you.
-/// Dependencies do not inherit another package's `rustc-cfg` directives.
-///
-/// # Panics
-///
-/// Panics outside a Cargo build script without `TARGET`, on unsupported
-/// selections or if these cfgs were set via compiler flags.
-#[track_caller]
-pub fn configure() -> (&'static str, &'static str) {
-    fn input(key: &str) -> Option<String> {
-        println!("cargo::rerun-if-env-changed={key}");
-        env::var_os(key).map(|s| {
-            s.into_string()
-                .unwrap_or_else(|_| panic!("invalid UTF-8 in {key}"))
-        })
-    }
-    let triple = env::var("TARGET").expect("Winelib selection requires Cargo's TARGET");
-    let (target, memory) = resolve(
-        Some(&triple),
-        input("WINELIB_TARGET").as_deref(),
-        input("WINELIB_MEMORY").as_deref(),
-    )
-    .unwrap_or_else(|e| panic!("winelib: {e}"));
+/// Emit the selected cfgs for the current package (not its dependants).
+pub fn emit(target: &str, memory: &str) {
     for (key, values, selected) in [
         (
             "winelib_target",
@@ -179,7 +154,6 @@ pub fn configure() -> (&'static str, &'static str) {
     println!("cargo::rustc-check-cfg=cfg(winelib_test)");
     println!("cargo::rustc-check-cfg=cfg(winelib_app)");
     println!("cargo::rustc-check-cfg=cfg(winelib_pe64)");
-    (target, memory)
 }
 
 #[cfg(test)]

@@ -1,17 +1,16 @@
+#[allow(dead_code)]
 mod build_selection;
 
 fn main() {
-    let (target, memory) = build_selection::configure();
-    let marker = format!(
-        r#"#[doc(hidden)] #[macro_export] macro_rules! __marker {{ () => {{ #[unsafe(no_mangle)] pub static __winelib_v3_{target}_{memory}: u8 = 1; }}; }}"#
-    );
-    std::fs::write(
-        std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("marker.rs"),
-        marker,
-    )
-    .unwrap();
-    println!("cargo::rustc-env=WINELIB_BUILD_TARGET={target}");
-    println!("cargo::rustc-env=WINELIB_BUILD_MEMORY={memory}");
+    // Compile the complete platform capability set. Only the final application
+    // consumes WINELIB_TARGET and WINELIB_MEMORY, never this shared rlib.
+    let triple = std::env::var("TARGET").unwrap();
+    let backend = (triple != "i686-unknown-linux-gnu").then_some("dual");
+    let (target, memory) = build_selection::resolve(Some(&triple), backend, None)
+        .unwrap_or_else(|e| panic!("winelib: {e}"));
+    build_selection::emit(target, memory);
+    println!("cargo::rustc-check-cfg=cfg(winelib_capabilities)");
+    println!("cargo::rustc-cfg=winelib_capabilities");
     println!("cargo::rustc-check-cfg=cfg(winelib_nightly)");
     let version = std::process::Command::new(std::env::var_os("RUSTC").unwrap())
         .arg("--version")

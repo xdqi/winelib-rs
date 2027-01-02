@@ -22,7 +22,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-const HELP: &str = "cargo winelib doctor [--target x86_64|aarch64|i386|wow64|dual] [--host-target TRIPLE] [--memory native|mixed|low31|low32] [--single-elf] [--manifest-path PATH] [--dll PATH]... [--large-address-aware|--no-large-address-aware] [--build-only|--runtime-only] [--json]\nRuns read-only diagnostics. The default checks project, build and runtime requirements; --build-only or --runtime-only limits the phase. Metadata is resolved with --frozen.";
+const HELP: &str = "cargo winelib doctor [--abi win64|arm64|win32|wow64|dual] [--target TRIPLE] [--memory native|mixed|low31|low32] [--single-file] [--manifest-path PATH] [--dll PATH]... [--laa on|off] [--build-only|--runtime-only] [--json]\nRuns read-only diagnostics. The default checks project, build and runtime requirements; --build-only or --runtime-only limits the phase. Metadata is resolved with --frozen.";
 
 const MIN_RUST: (u64, u64) = (1, 93);
 
@@ -60,64 +60,39 @@ impl Default for Options {
 }
 
 fn parse_args(args: Vec<String>) -> Result<Options> {
-    let mut args = args.into_iter();
-    let mut options = Options::default();
-    let mut first = true;
-    while let Some(arg) = args.next() {
-        if first && arg == "doctor" {
-            first = false;
-            continue;
-        }
-        first = false;
-        match arg.as_str() {
-            "--help" | "-h" => options.help = true,
-            "--manifest-path" => {
-                options.manifest = PathBuf::from(args.next().ok_or(HELP)?);
-            }
-            "--host-target" | "--target" | "--memory" => {
-                let value = args.next().ok_or(HELP)?;
-                let slot = match arg.as_str() {
-                    "--host-target" => &mut options.host_target,
-                    "--target" => &mut options.target,
-                    _ => &mut options.memory,
-                };
-                if slot.replace(value).is_some() {
-                    return Err(format!("duplicate {arg}").into());
-                }
-            }
-            "--dll" => options
-                .dlls
-                .push(std::path::absolute(args.next().ok_or(HELP)?)?),
-            "--large-address-aware" | "--no-large-address-aware" => {
-                let enabled = arg == "--large-address-aware";
-                if options
-                    .laa
-                    .replace(enabled)
-                    .is_some_and(|old| old != enabled)
-                {
-                    return Err("conflicting large-address-aware switches".into());
-                }
-            }
-            "--single-elf" => options.single_elf = true,
-            "--build-only" => {
-                if options.runtime_only {
-                    return Err("--build-only conflicts with --runtime-only".into());
-                }
-                options.build_only = true;
-            }
-            "--runtime-only" => {
-                if options.build_only {
-                    return Err("--build-only conflicts with --runtime-only".into());
-                }
-                options.runtime_only = true;
-            }
-            "--json" => options.json = true,
-            // Doctor is always offline and lockfile-preserving.
-            "--frozen" | "--offline" => {}
-            _ => return Err(format!("doctor: unknown argument {arg}\n{HELP}").into()),
-        }
+    use clap::Command;
+    let flags = ["build-only", "runtime-only", "json", "offline", "frozen"];
+    let mut args = args.into_iter().peekable();
+    if args.peek().is_some_and(|arg| arg == "doctor") {
+        args.next();
     }
-    Ok(options)
+    let matches = crate::cli::selection_command(Command::new("doctor"))
+        .no_binary_name(true)
+        .disable_help_flag(true)
+        .args(flags.map(crate::cli::flag))
+        .arg(crate::cli::flag("help").short('h'))
+        .mut_arg("build-only", |arg| arg.conflicts_with("runtime-only"))
+        .try_get_matches_from(args)?;
+    if matches.get_flag("help") {
+        return Ok(Options {
+            help: true,
+            ..Options::default()
+        });
+    }
+    let selection = crate::cli::Overrides::from_matches(&matches)?.resolve()?;
+    Ok(Options {
+        manifest: selection.manifest_path,
+        host_target: selection.host_target,
+        target: selection.target,
+        memory: selection.memory,
+        laa: selection.large_address_aware,
+        dlls: selection.dlls,
+        single_elf: selection.single_elf,
+        build_only: matches.get_flag("build-only"),
+        runtime_only: matches.get_flag("runtime-only"),
+        json: matches.get_flag("json"),
+        help: matches.get_flag("help"),
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,14 +374,14 @@ fn selection_remediation(error: &str) -> String {
     {
         "generate or update Cargo.lock (for example `cargo generate-lockfile`, then `cargo fetch --locked`); doctor runs Cargo metadata with --frozen to avoid changing files. If the lockfile is current, run `cargo metadata --format-version=1 --frozen --offline` for the full Cargo error".into()
     } else if lower.contains("conflicting cargo override") {
-        "use ordinary non-forced [env] defaults for WINELIB_TARGET / WINELIB_MEMORY in .cargo/config.toml".into()
+        "remove forced WINELIB_TARGET / WINELIB_MEMORY overrides and use [package.metadata.winelib] in Cargo.toml".into()
     } else if lower.contains("virtual workspace") || lower.contains("manifest") {
         "pass --manifest-path pointing at the application package Cargo.toml, not a virtual workspace root".into()
     } else if lower.contains("offline") || lower.contains("network") || lower.contains("registry") {
         "run `cargo fetch` while online first; doctor resolves dependencies offline".into()
     } else if lower.contains("unsupported") && (lower.contains("winelib_") || lower.contains("--"))
     {
-        "choose a supported --target/--memory combination for this host; see `cargo winelib doctor --help`".into()
+        "choose a supported --abi/--memory combination for this host; see `cargo winelib doctor --help`".into()
     } else {
         "check Cargo.toml and .cargo/config.toml, then run `cargo metadata --format-version=1 --frozen --offline` for details".into()
     }
@@ -560,7 +535,7 @@ fn diagnose(options: &Options) -> Report {
                         "project configuration unreadable; resolved {}/{} from environment/host defaults",
                         selection.target, selection.memory
                     ),
-                    "pass --target explicitly, or run from a package with an up-to-date Cargo.lock to use project WINELIB_TARGET/WINELIB_MEMORY",
+                    "pass --abi explicitly, or run from a package with an up-to-date Cargo.lock to use project settings",
                 ));
                 Some(selection)
             }
@@ -725,33 +700,12 @@ fn project_checks(
             Scope::Project,
             "project.winelib-dependency",
             "the application package has no normal `winelib` dependency",
-            concat!("add `winelib = { version = \"", env!("CARGO_PKG_VERSION"), "\", features = [\"wow64\"] }` (omit features if not using wow64/dual) under [dependencies]"),
+            concat!(
+                "add `winelib = { version = \"",
+                env!("CARGO_PKG_VERSION"),
+                "\" }` under [dependencies]"
+            ),
         )),
-    }
-
-    if selection.has_wow64() {
-        let enabled =
-            requested_features.contains(&"wow64") || resolve_winelib_has_wow64(info, package);
-        if enabled {
-            checks.push(Check::ok(
-                Scope::Project,
-                "project.wow64-feature",
-                format!(
-                    "the winelib `wow64` feature is enabled for {}/{}",
-                    selection.target, selection.memory
-                ),
-            ));
-        } else {
-            checks.push(Check::fail(
-                Scope::Project,
-                "project.wow64-feature",
-                format!(
-                    "target {} requires the winelib `wow64` feature, but it is not enabled",
-                    selection.target
-                ),
-                "add `features = [\"wow64\"]` to the winelib dependency; WINELIB_TARGET=wow64 and dual reject builds without it",
-            ));
-        }
     }
 
     let needs_generated_bridge =
@@ -822,6 +776,8 @@ fn project_checks(
             staged.validate_for_dual_arm64().map(|_| ())
         } else if selection.is_macos_dual() {
             staged.validate_for_dual_macos().map(|_| ())
+        } else if selection.is_dual() {
+            staged.validate_for_dual_x86_64().map(|_| ())
         } else if selection.has_wow64() {
             staged.validate_for(PeArch::I386)
         } else if selection.is_pe64() {
@@ -851,44 +807,7 @@ fn project_checks(
 }
 
 fn return_unsupported_dlls() -> Result<()> {
-    Err(
-        "--dll requires --target wow64, --target dual, macOS --target x86_64, or Linux ARM64"
-            .into(),
-    )
-}
-
-fn resolve_winelib_has_wow64(info: &Value, package: &Value) -> bool {
-    let Some(package_id) = package["id"].as_str() else {
-        return false;
-    };
-    let Some(nodes) = info["resolve"]["nodes"].as_array() else {
-        return false;
-    };
-    let Some(app_node) = nodes.iter().find(|node| node["id"] == package_id) else {
-        return false;
-    };
-    let mut winelib_ids = Vec::new();
-    if let Some(edges) = app_node["deps"].as_array() {
-        for edge in edges {
-            if edge["name"] != "winelib" {
-                continue;
-            }
-            let normal = edge["dep_kinds"].as_array().is_none_or(|kinds| {
-                kinds.is_empty() || kinds.iter().any(|kind| kind["kind"].is_null())
-            });
-            if normal {
-                if let Some(id) = edge["pkg"].as_str() {
-                    winelib_ids.push(id);
-                }
-            }
-        }
-    }
-    nodes.iter().any(|node| {
-        winelib_ids.contains(&node["id"].as_str().unwrap_or(""))
-            && node["features"]
-                .as_array()
-                .is_some_and(|features| features.iter().any(|f| f == "wow64"))
-    })
+    Err("--dll requires --abi wow64, --abi dual, macOS --abi win64, or Linux ARM64".into())
 }
 
 #[derive(Clone, Debug)]
@@ -1229,10 +1148,10 @@ fn build_checks(selection: Selection, options: &Options, checks: &mut Vec<Check>
                 Scope::Build,
                 "build.macos-single-elf",
                 format!(
-                    "macOS --memory {} with --target {} requires --single-elf",
+                    "macOS --memory {} with --abi {} requires --single-file",
                     selection.memory, selection.target
                 ),
-                "add --single-elf or choose --memory native for x86_64 / mixed for wow64 or dual",
+                "add --single-file or choose --memory native for x86_64 / mixed for wow64 or dual",
             ));
         } else {
             checks.push(Check::ok(
@@ -2082,13 +2001,13 @@ mod tests {
     fn parse_accepts_selection_scope_and_json_flags() {
         let parsed = parse_args(vec![
             "doctor".into(),
-            "--target".into(),
+            "--abi".into(),
             "wow64".into(),
             "--memory".into(),
             "low32".into(),
-            "--host-target".into(),
+            "--target".into(),
             "x86_64-unknown-linux-gnu".into(),
-            "--single-elf".into(),
+            "--single-file".into(),
             "--dll".into(),
             "sample.dll".into(),
             "--build-only".into(),
@@ -2113,9 +2032,9 @@ mod tests {
         assert!(parse_args(vec!["--build-only".into(), "--runtime-only".into()]).is_err());
         assert!(parse_args(vec!["--runtime-only".into(), "--build-only".into()]).is_err());
         assert!(parse_args(vec![
-            "--target".into(),
+            "--abi".into(),
             "x86_64".into(),
-            "--target".into(),
+            "--abi".into(),
             "dual".into()
         ])
         .is_err());
@@ -2436,9 +2355,6 @@ mod tests {
                 .map(|c| (&c.id, c.status, &c.message))
                 .collect::<Vec<_>>()
         );
-        assert!(checks
-            .iter()
-            .any(|check| check.id == "project.wow64-feature"));
     }
 
     #[test]
@@ -2460,7 +2376,6 @@ mod tests {
         for wanted in [
             "project.lib-target",
             "project.winelib-dependency",
-            "project.wow64-feature",
             "project.build-script",
             "project.bindgen-dependency",
         ] {

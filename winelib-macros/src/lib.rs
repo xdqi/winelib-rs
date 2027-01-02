@@ -1,4 +1,4 @@
-//! Procedural macros for [winelib](https://docs.rs/winelib/0.4.0/winelib/).
+//! Procedural macros for [winelib](https://docs.rs/winelib/0.5.0/winelib/).
 //!
 //! Applications should depend on `winelib`, **not** directly on this crate.
 //! The runtime re-exports the implementation appropriate for the application,
@@ -16,7 +16,7 @@
 //! The standalone [`macro@callback`] has no runtime scope check. It is not
 //! the application callback selected by `winelib`.
 //!
-//! The macros themselves are MIT-licensed. The [runtime linking exception](https://github.com/xdqi/winelib-rs/blob/v0.4.0/LICENSE)
+//! The macros themselves are MIT-licensed. The [runtime linking exception](https://github.com/xdqi/winelib-rs/blob/v0.5.0/LICENSE)
 //! covers the Wine entry points and callback adapters they emit, not your
 //! own function bodies.
 
@@ -236,6 +236,19 @@ pub fn aarch64_callback(attr: TokenStream, item: TokenStream) -> TokenStream {
     callback::expand(attr, item, callback::CallbackKind::Aarch64)
 }
 
+/// Select the correct PE64 callback table on ARM64 hosts.
+#[proc_macro_attribute]
+pub fn arm_host_callback(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let args = proc_macro2::TokenStream::from(attr);
+    let item = proc_macro2::TokenStream::from(item);
+    quote! {
+        #[cfg_attr(winelib_target="aarch64", ::winelib::aarch64_callback(#args))]
+        #[cfg_attr(not(winelib_target="aarch64"), ::winelib::pe64_callback(#args))]
+        #item
+    }
+    .into()
+}
+
 /// Declare a native Windows callback as `#[winelib::callback]`.
 ///
 /// Use a non-generic `fn` or `unsafe fn` with the exact Windows signature
@@ -254,6 +267,80 @@ pub fn native_callback(attr: TokenStream, item: TokenStream) -> TokenStream {
         .stmts
         .insert(0, syn::parse_quote!(::winelib::thread::require_native();));
     expand(function).unwrap_or_else(|e| e.into_compile_error().into())
+}
+
+// Resolve cfgs in the application, not in the proc-macro host or shared rlib.
+// Each row selects exactly one attribute before that attribute parses the item.
+fn dispatch(attr: TokenStream, item: TokenStream, names: [&str; 6]) -> TokenStream {
+    let args = proc_macro2::TokenStream::from(attr);
+    let item = proc_macro2::TokenStream::from(item);
+    let [native, wow, dual, dual_arm, pe, arm] = names.map(|name| format_ident!("{name}"));
+    quote! {
+        #[allow(unexpected_cfgs)]
+        #[cfg_attr(winelib_target="wow64", ::winelib::__macros::#wow(#args))]
+        #[cfg_attr(all(winelib_target="dual", target_arch="aarch64"), ::winelib::__macros::#dual_arm(#args))]
+        #[cfg_attr(all(winelib_target="dual", not(target_arch="aarch64")), ::winelib::__macros::#dual(#args))]
+        #[cfg_attr(winelib_target="aarch64", ::winelib::__macros::#arm(#args))]
+        #[cfg_attr(all(not(any(winelib_target="wow64", winelib_target="dual", winelib_target="aarch64")), any(target_arch="aarch64",target_os="macos")), ::winelib::__macros::#pe(#args))]
+        #[cfg_attr(all(not(any(winelib_target="wow64", winelib_target="dual", winelib_target="aarch64", target_arch="aarch64", target_os="macos"))), ::winelib::__macros::#native(#args))]
+        #item
+    }.into()
+}
+
+/// Choose the application entry from the consuming package's ABI.
+#[proc_macro_attribute]
+pub fn app_main(attr: TokenStream, item: TokenStream) -> TokenStream {
+    dispatch(
+        attr,
+        item,
+        [
+            "native_main",
+            "wow64_main",
+            "dual_main",
+            "dual_arm64_main",
+            "pe64_main",
+            "aarch64_main",
+        ],
+    )
+}
+
+/// Specialize only for the ABI(s) enabled by the consuming package.
+#[proc_macro_attribute]
+pub fn app_for_abi(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let args = proc_macro2::TokenStream::from(attr);
+    let item = proc_macro2::TokenStream::from(item);
+    quote! {
+        #[allow(unexpected_cfgs)]
+        #[cfg_attr(any(target_arch="x86",winelib_target="wow64"), ::winelib::__macros::for_win32(#args))]
+        #[cfg_attr(all(winelib_target="dual",target_arch="aarch64"), ::winelib::__macros::for_dual_arm64(#args))]
+        #[cfg_attr(all(winelib_target="dual",not(target_arch="aarch64")), ::winelib::__macros::for_dual(#args))]
+        #[cfg_attr(winelib_target="aarch64", ::winelib::__macros::for_aarch64(#args))]
+        #[cfg_attr(not(any(target_arch="x86",winelib_target="wow64",winelib_target="dual",winelib_target="aarch64")), ::winelib::__macros::for_win64(#args))]
+        #item
+    }.into()
+}
+
+/// Dispatch single-target callbacks; dual callbacks belong to a specialization.
+#[proc_macro_attribute]
+pub fn app_callback(attr: TokenStream, item: TokenStream) -> TokenStream {
+    dispatch(
+        attr,
+        item,
+        [
+            "native_callback",
+            "wow64_callback",
+            "ambiguous_callback",
+            "ambiguous_callback",
+            "pe64_callback",
+            "aarch64_callback",
+        ],
+    )
+}
+
+#[doc(hidden)]
+#[proc_macro_attribute]
+pub fn ambiguous_callback(_: TokenStream, _: TokenStream) -> TokenStream {
+    quote!(compile_error!("dual callbacks require #[api::callback] inside #[winelib::for_abi(...)]");).into()
 }
 
 /// Enter an ELF64 Rust application through its generated PE32 bridge.
@@ -342,6 +429,10 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
         },
         _ => quote! { fn __winelib_entry() -> i32 { ::winelib::testing::run() } },
     };
+    let install = quote! {
+        // SAFETY: only the generated final application entry installs its immutable policy.
+        if !unsafe { ::winelib::__set_memory(option_env!("WINELIB_APP_MEMORY").unwrap_or("native")) } { return 1; }
+    };
     let glue = match kind {
         EntryKind::Wow64 => quote! {
             include!(concat!(env!("OUT_DIR"), "/winelib.rs"));
@@ -349,6 +440,7 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
             #[unsafe(no_mangle)]
             pub static __wine_unix_call_wow64_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
                 unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
+                #install
                     unsafe { ::winelib::wow64::start(data, __WINELIB_TAG, __WINELIB_COUNT, __winelib_entry) }
                 }
                 [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
@@ -361,6 +453,7 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
             #[cfg(any(not(test), winelib_test))]
             #[unsafe(export_name = "main")]
             pub extern "C" fn __winelib_main(_: i32, _: *mut *mut ::core::ffi::c_char) -> i32 {
+                #install
                 unsafe { ::winelib::thread::start_native(__winelib_entry) }
             }
         },
@@ -369,17 +462,20 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
             #[cfg(any(not(test), winelib_test))]
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn winelib_dual_select(code_out: *mut i32) -> i32 {
+                #install
                 unsafe { ::winelib::dual::select(__winelib_entry, code_out) }
             }
             #[cfg(all(any(not(test), winelib_test), not(target_os = "macos")))]
             #[unsafe(export_name = "main")]
             pub extern "C" fn __winelib_main(_: i32, _: *mut *mut ::core::ffi::c_char) -> i32 {
+                #install
                 unsafe { ::winelib::dual::start_native(__winelib_entry) }
             }
             #[cfg(all(any(not(test), winelib_test), target_os = "macos"))]
             #[unsafe(no_mangle)]
             pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
                 unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
+                #install
                     unsafe {
                         ::winelib::dual::start_pe64(
                             data,
@@ -395,6 +491,7 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
             #[unsafe(no_mangle)]
             pub static __wine_unix_call_wow64_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
                 unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
+                #install
                     unsafe { ::winelib::dual::start_wow64(data, __WINELIB_TAG, __WINELIB_COUNT, __winelib_entry) }
                 }
                 [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
@@ -405,12 +502,14 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
             #[cfg(any(not(test), winelib_test))]
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn winelib_dual_select(code_out: *mut i32) -> i32 {
+                #install
                 unsafe { ::winelib::dual::select(__winelib_entry, code_out) }
             }
             #[cfg(any(not(test), winelib_test))]
             #[unsafe(no_mangle)]
             pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
                 unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
+                #install
                     unsafe {
                         ::winelib::dual::start_pe64(
                             data,
@@ -428,6 +527,7 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
             #[unsafe(no_mangle)]
             pub static __wine_unix_call_wow64_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
                 unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
+                #install
                     unsafe { ::winelib::dual::start_wow64(data, __WINELIB_TAG, __WINELIB_COUNT, __winelib_entry) }
                 }
                 [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
@@ -448,6 +548,7 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
             #[unsafe(no_mangle)]
             pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
                 unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
+                #install
                     unsafe { ::winelib::wow64::start_pe64(data, __WINELIB_TAG, __WINELIB_COUNT, __winelib_entry) }
                 }
                 [start, ::winelib::wow64::callback, ::winelib::wow64::worker]
@@ -468,6 +569,7 @@ fn entry(attr: TokenStream, item: TokenStream, kind: EntryKind) -> TokenStream {
             #[unsafe(no_mangle)]
             pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut ::core::ffi::c_void) -> i32; 3] = {
                 unsafe extern "C" fn start(data: *mut ::core::ffi::c_void) -> i32 {
+                #install
                     unsafe { ::winelib::wow64::start_aarch64(data, __WINELIB_TAG, __WINELIB_COUNT, __winelib_entry) }
                 }
                 [start, ::winelib::wow64::callback, ::winelib::wow64::worker]

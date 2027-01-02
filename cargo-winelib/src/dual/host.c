@@ -353,6 +353,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "winelib: cannot establish native Wine application identity\n");
             return 1;
         }
+        if (!maybe_set_winedllpath("x86_64-windows")) return 1;
         entry = path;
     } else {
         const struct ticket *ticket = bind_table(__wine_unix_call_wow64_funcs);

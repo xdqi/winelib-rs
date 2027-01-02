@@ -5,16 +5,7 @@
 )]
 #![cfg_attr(winelib_allocator_ext, feature(allocator_ext))]
 
-include!(concat!(env!("OUT_DIR"), "/marker.rs"));
-#[cfg(all(
-    test,
-    any(
-        winelib_target = "wow64",
-        winelib_target = "dual",
-        target_arch = "aarch64",
-        all(target_os = "macos", winelib_target = "x86_64")
-    )
-))]
+#[cfg(all(test, winelib_target = "dual"))]
 extern crate self as winelib;
 mod abi;
 #[doc(hidden)]
@@ -32,152 +23,46 @@ pub mod dual;
 /// assert_eq!(Error::Transport(status).execution(), Execution::Unknown);
 /// ```
 pub mod error;
-#[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
+#[cfg(winelib_target = "dual")]
 mod image;
-// Render both backends on docs.rs. Doctests link the actual selected runtime,
-// so collect WoW64 examples only when the library also exports those items.
-#[cfg(any(
-    winelib_target = "wow64",
-    winelib_target = "dual",
-    target_arch = "aarch64",
-    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64"),
-    winelib_memory = "low31",
-    winelib_memory = "low32"
-))]
+#[cfg(winelib_target = "dual")]
 mod low;
 /// ABI-specific storage helpers and optional low-address allocator diagnostics.
 pub mod memory;
-#[cfg(any(
-    winelib_target = "wow64",
-    winelib_target = "dual",
-    target_arch = "aarch64",
-    all(target_os = "macos", winelib_target = "x86_64"),
-    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64"),
-    winelib_memory = "low31",
-    winelib_memory = "low32"
-))]
-// The native low stack never switches back for individual calls, and only
-// mixed and the standalone probes need the mmap-backed entry.
-#[cfg_attr(
-    not(any(
-        all(
-            winelib_memory = "mixed",
-            any(winelib_target = "wow64", winelib_target = "dual")
-        ),
-        all(
-            target_os = "macos",
-            winelib_target = "x86_64",
-            winelib_memory = "native"
-        )
-    )),
-    allow(dead_code)
-)]
+#[cfg(winelib_target = "dual")]
 #[path = "wow64/stack.rs"]
 mod stack;
 pub mod thread;
-#[cfg(any(
-    winelib_target = "wow64",
-    winelib_target = "dual",
-    target_arch = "aarch64",
-    all(target_os = "macos", winelib_target = "x86_64"),
-    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
-))]
+#[cfg(winelib_target = "dual")]
 pub mod wow64;
-#[cfg(all(
-    any(winelib_target = "wow64", winelib_target = "dual"),
-    not(feature = "wow64")
-))]
-compile_error!("WINELIB_TARGET=wow64 and WINELIB_TARGET=dual require the winelib wow64 feature");
 
 pub use abi::{abi, abi_at, Abi};
 pub use dual::{launched_target, Backend, Launch};
 pub use error::{Error, Execution, NtStatus, Result, Win32Error};
 pub use memory::native;
 pub use thread::startup_thread_id;
-#[cfg(winelib_target = "aarch64")]
-pub use winelib_macros::for_aarch64 as for_abi;
-#[cfg(all(winelib_target = "dual", not(target_arch = "aarch64")))]
-pub use winelib_macros::for_dual as for_abi;
-#[cfg(all(winelib_target = "dual", target_arch = "aarch64"))]
-pub use winelib_macros::for_dual_arm64 as for_abi;
-#[cfg(winelib_pointer_width = "32")]
-pub use winelib_macros::for_win32 as for_abi;
-#[cfg(winelib_target = "x86_64")]
-pub use winelib_macros::for_win64 as for_abi;
-#[cfg(all(
-    doc,
-    not(doctest),
-    feature = "wow64",
-    target_arch = "x86_64",
-    not(target_os = "macos"),
-    winelib_target = "x86_64"
-))]
+#[doc(hidden)]
+pub use winelib_macros as __macros;
+#[cfg(target_arch = "aarch64")]
+pub use winelib_macros::aarch64_callback;
+#[cfg(target_arch = "aarch64")]
+pub use winelib_macros::arm_host_callback as native_callback;
+#[cfg(not(any(target_arch = "aarch64", target_os = "macos")))]
+pub use winelib_macros::native_callback;
+#[cfg(any(target_arch = "aarch64", target_os = "macos"))]
+pub use winelib_macros::pe64_callback;
+#[cfg(target_os = "macos")]
+pub use winelib_macros::pe64_callback as native_callback;
+#[cfg(winelib_target = "dual")]
 pub use winelib_macros::wow64_callback;
-#[cfg(winelib_target = "aarch64")]
 pub use winelib_macros::{
-    aarch64_callback, aarch64_callback as callback, aarch64_callback as native_callback,
-    aarch64_main as main,
+    abi, app_callback as callback, app_for_abi as for_abi, app_main as main, implement, test, w,
 };
-#[cfg(all(winelib_target = "dual", target_arch = "aarch64"))]
-pub use winelib_macros::{
-    aarch64_callback, dual_arm64_main as main, pe64_callback, pe64_callback as native_callback,
-    wow64_callback,
-};
-pub use winelib_macros::{abi, implement, test, w};
 #[doc(hidden)]
 pub mod testing;
-#[cfg(all(
-    winelib_target = "dual",
-    not(target_arch = "aarch64"),
-    not(target_os = "macos")
-))]
-pub use winelib_macros::{dual_main as main, native_callback, wow64_callback};
-#[cfg(all(
-    winelib_target = "dual",
-    not(target_arch = "aarch64"),
-    target_os = "macos"
-))]
-pub use winelib_macros::{
-    dual_main as main, pe64_callback, pe64_callback as native_callback, wow64_callback,
-};
-#[cfg(any(
-    winelib_target = "i386",
-    all(
-        winelib_target = "x86_64",
-        not(target_os = "macos"),
-        not(target_arch = "aarch64")
-    )
-))]
-pub use winelib_macros::{native_callback, native_callback as callback, native_main as main};
-#[cfg(winelib_target = "wow64")]
-pub use winelib_macros::{
-    native_callback, wow64_callback, wow64_callback as callback, wow64_main as main,
-};
-#[cfg(all(
-    winelib_target = "x86_64",
-    any(target_os = "macos", target_arch = "aarch64")
-))]
-pub use winelib_macros::{
-    pe64_callback, pe64_callback as callback, pe64_callback as native_callback, pe64_main as main,
-};
-#[cfg(any(
-    winelib_target = "wow64",
-    winelib_target = "dual",
-    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
-))]
+#[cfg(winelib_target = "dual")]
 pub use wow64::{ConstPtr32, Ptr32, Wow64Allocator, Wow64Box, Wow64Vec};
-#[cfg(all(
-    target_arch = "aarch64",
-    not(any(winelib_target = "wow64", winelib_target = "dual"))
-))]
-pub use wow64::{Wow64Allocator, Wow64Box, Wow64Vec};
 
-/// Windows backend selected at build time: `x86_64`, `aarch64`, `i386`, `wow64` or `dual`.
-/// Single-target modes fix the backend at build time; `dual` selects at launch.
-pub const WINELIB_TARGET: &str = env!("WINELIB_BUILD_TARGET");
-/// Memory policy selected at build time: `native`, `mixed`, `low31` or `low32`.
-/// The low policies constrain placement, not the width of Rust pointers.
-pub const WINELIB_MEMORY: &str = env!("WINELIB_BUILD_MEMORY");
 #[doc(hidden)]
 pub const fn matches_selection(target: &str, memory: &str) -> bool {
     const fn same(a: &[u8], b: &[u8]) -> bool {
@@ -193,29 +78,70 @@ pub const fn matches_selection(target: &str, memory: &str) -> bool {
         }
         true
     }
-    same(target.as_bytes(), WINELIB_TARGET.as_bytes())
-        && same(memory.as_bytes(), WINELIB_MEMORY.as_bytes())
+    let target = target.as_bytes();
+    let memory = memory.as_bytes();
+    if cfg!(target_arch = "x86") {
+        return same(target, b"i386") && same(memory, b"native");
+    }
+    let arm = cfg!(target_arch = "aarch64");
+    let x64 = same(target, b"x86_64");
+    let paired = same(target, b"wow64") || same(target, b"dual");
+    let supported = x64 || paired || (arm && same(target, b"aarch64"));
+    supported
+        && (same(memory, b"low31")
+            || same(memory, b"low32")
+            || ((arm || paired) && same(memory, b"mixed"))
+            || (!arm && x64 && same(memory, b"native")))
 }
 
-// Expand the allocator declaration only in the final crate. The target runtime,
-// not the host proc macro or a cfg in a downstream crate, selects the definition.
-#[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
+/// # Safety
+/// Only generated entry points may install the application's build-time policy.
+/// The global allocator, image placement and bridge must agree with it.
+#[doc(hidden)]
+pub unsafe fn __set_memory(memory: &str) -> bool {
+    memory::install(memory)
+}
+
+// These cfgs belong to the application. A crate without a build script has
+// neither the cfg declarations nor the environment variables.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __marker {
+    () => {
+        #[allow(unexpected_cfgs)]
+        const _: () = {
+            #[cfg_attr(winelib_app_marker, unsafe(export_name = env!("WINELIB_APP_MARKER")))]
+            #[cfg_attr(
+                all(not(winelib_app_marker), target_arch = "x86"),
+                unsafe(export_name = "__winelib_v3_i386_native")
+            )]
+            #[cfg_attr(
+                all(not(winelib_app_marker), target_arch = "x86_64"),
+                unsafe(export_name = "__winelib_v3_x86_64_native")
+            )]
+            #[cfg_attr(
+                all(not(winelib_app_marker), target_arch = "aarch64"),
+                unsafe(export_name = "__winelib_v3_x86_64_mixed")
+            )]
+            pub static WINELIB_MARKER: u8 = 1;
+        };
+    };
+}
+
+#[cfg(winelib_target = "dual")]
 #[doc(hidden)]
 pub use low::Global as LowGlobal;
-#[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __allocator {
     () => {
-        #[global_allocator]
-        static __WINELIB_ALLOC: $crate::LowGlobal = $crate::LowGlobal;
+        #[allow(unexpected_cfgs)]
+        const _: () = {
+            #[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
+            #[global_allocator]
+            static WINELIB_ALLOC: $crate::LowGlobal = $crate::LowGlobal;
+        };
     };
-}
-#[cfg(not(any(winelib_memory = "low31", winelib_memory = "low32")))]
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __allocator {
-    () => {};
 }
 
 #[doc(hidden)]

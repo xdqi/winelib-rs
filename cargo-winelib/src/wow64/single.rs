@@ -5,6 +5,19 @@ use crate::{manifest, Result};
 use image::{half, range, word};
 use std::{fs, path::Path, process::Command};
 
+#[cfg(target_os = "linux")]
+fn wow64_host_gc(cmd: &mut Command, selection: Selection) {
+    // Shared runtime objects can also contain unused native Windows imports.
+    // Keep the callback ranges referenced via __start/__stop, the ABI marker
+    // (possibly a separate archive member) and the optional test harness tag.
+    // The host directly references the Unix table; .init_array roots tests.
+    cmd.args([
+        "-Wl,--gc-sections,-z,nostart-stop-gc",
+        "-Wl,--export-dynamic-symbol=__winelib_test_entry",
+    ])
+    .arg(format!("-Wl,--require-defined={}", selection.marker()));
+}
+
 pub(super) fn package(
     stage: &Path,
     name: &str,
@@ -23,6 +36,11 @@ pub(super) fn package(
     }
     let pe64 = pe_arch.is_pe64();
     let section = pe_arch.callback_section();
+    #[cfg(target_os = "linux")]
+    if !selection.is_linux_arm64() && !pe64 {
+        // GC must not hide conflicting markers from other codegen units.
+        selection.check_symbols(archive, false, false)?;
+    }
     // host.c locates the runtime Wine's ntdll.so itself; nothing is linked
     // against a build-time Wine.
     #[cfg(not(target_os = "macos"))]
@@ -35,6 +53,8 @@ pub(super) fn package(
         cmd.current_dir(stage);
         if !arm64 {
             cmd.arg("-m64");
+            #[cfg(target_os = "linux")]
+            wow64_host_gc(&mut cmd, selection);
         }
         cmd.args([
             "-std=c11",
@@ -186,6 +206,71 @@ pub(crate) fn ticket_offset(pe: &[u8]) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn host_gc_preserves_indirect_roots_but_discards_unused_imports() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("winelib-wow64-gc-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let selection = Selection::new_for_host(None, Some("wow64"), Some("low31"), None)?;
+        fs::write(
+            dir.join("marker.c"),
+            format!("const char {} = 1;", selection.marker()),
+        )?;
+        fs::write(
+            dir.join("runtime.c"),
+            r#"
+extern void unavailable_native_import(void);
+void unused_native_path(void) { unavailable_native_import(); }
+const char __winelib_test_entry = 1;
+static int registered;
+__attribute__((constructor)) static void register_test(void) { registered = 1; }
+extern int dependency(void);
+const int descriptor __attribute__((section("winelib_cb"))) = 42;
+int (*adapter)(void) __attribute__((section("winelib_ad"))) = dependency;
+extern const int __start_winelib_cb[];
+extern int (*__start_winelib_ad[])(void);
+int __wine_unix_call_wow64_funcs(void) {
+    return !registered || __start_winelib_ad[0]() != __start_winelib_cb[0];
+}
+"#,
+        )?;
+        fs::write(
+            dir.join("dependency.c"),
+            "int dependency(void) { return 42; }",
+        )?;
+        fs::write(dir.join("host.c"), "extern int __wine_unix_call_wow64_funcs(void); int main(void) { return __wine_unix_call_wow64_funcs(); }")?;
+        check(Command::new("cc").current_dir(&dir).args([
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-c",
+            "runtime.c",
+            "dependency.c",
+            "marker.c",
+        ]))?;
+        check(Command::new("ar").current_dir(&dir).args([
+            "rcs",
+            "libdemo.a",
+            "runtime.o",
+            "dependency.o",
+            "marker.o",
+        ]))?;
+        let mut cmd = Command::new("cc");
+        wow64_host_gc(&mut cmd, selection);
+        check(
+            cmd.current_dir(&dir)
+                .args(["host.c", "libdemo.a", "-o", "demo"]),
+        )?;
+        let exe = dir.join("demo");
+        selection.check_symbols(&exe, false, true)?;
+        let symbols = crate::output(Command::new("nm").args(["-j", "--defined-only"]).arg(&exe))?;
+        assert!(symbols
+            .split(|&b| b == b'\n')
+            .any(|s| s == b"__winelib_test_entry"));
+        check(&mut Command::new(exe))?;
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn requires_one_read_only_unfilled_ticket() {

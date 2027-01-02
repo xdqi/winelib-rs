@@ -1268,6 +1268,13 @@ fn cli_handles_reports_json_and_usage_errors() {
     let dll = TempFile::new("cli.dll", &builder.build());
     let path = dll.path().display().to_string();
 
+    run(vec![
+        "diff".into(),
+        path.clone(),
+        "--json".into(),
+        path.clone(),
+    ])
+    .expect("options between paths");
     run(vec![path.clone()]).expect("text report");
     run(vec![path.clone(), "--json".into()]).expect("JSON report");
     run(vec!["--".into(), path.clone()]).expect("explicit end of options");

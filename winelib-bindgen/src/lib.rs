@@ -1,12 +1,57 @@
 #![doc = include_str!("lib.md")]
 #[path = "shared/build_selection.rs"]
-pub mod selection;
-pub use selection::configure;
+mod build_selection;
+/// Target and memory selection utilities for application build scripts.
+pub mod selection {
+    pub use crate::build_selection::{pointer_width, resolve};
+    pub use crate::configure;
+}
+/// Select this application's ABI from its manifest or a cargo-winelib override.
+/// This must run in the consuming package, never in the shared runtime.
+pub fn configure() -> (&'static str, &'static str) {
+    use std::env;
+    let triple = env::var("TARGET").expect("build script TARGET");
+    let manifest =
+        std::path::PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("application manifest"))
+            .join("Cargo.toml");
+    let config = project::load(&manifest, &triple).unwrap_or_else(|e| panic!("winelib: {e}"));
+    for file in config.manifests {
+        println!("cargo::rerun-if-changed={}", file.display());
+    }
+    // CLI overrides apply to the complete application graph, including binding
+    // libraries. Plain Cargo resolves each participating package independently.
+    for key in ["WINELIB_TARGET", "WINELIB_MEMORY", "WINELIB_CLI_SELECTION"] {
+        println!("cargo::rerun-if-env-changed={key}");
+    }
+    let option = |key, configured: Option<String>| {
+        let value = env::var_os(key).map(|s| {
+            s.into_string()
+                .unwrap_or_else(|_| panic!("invalid UTF-8 in {key}"))
+        });
+        if env::var_os("WINELIB_CLI_SELECTION").is_some() {
+            value.or(configured)
+        } else {
+            configured.or(value)
+        }
+    };
+    let abi = option("WINELIB_TARGET", config.abi);
+    let policy = option("WINELIB_MEMORY", config.memory);
+    let (target, memory) = selection::resolve(Some(&triple), abi.as_deref(), policy.as_deref())
+        .unwrap_or_else(|e| panic!("winelib: {e}"));
+    build_selection::emit(target, memory);
+    println!("cargo::rustc-check-cfg=cfg(winelib_app_marker)");
+    println!("cargo::rustc-cfg=winelib_app_marker");
+    println!("cargo::rustc-env=WINELIB_APP_TARGET={target}");
+    println!("cargo::rustc-env=WINELIB_APP_MEMORY={memory}");
+    println!("cargo::rustc-env=WINELIB_APP_MARKER=__winelib_v3_{target}_{memory}");
+    (target, memory)
+}
 mod builder;
 mod calls;
 mod com;
 mod guest;
 mod layout;
+pub mod project;
 mod projection;
 mod rust_abi;
 mod target;

@@ -60,7 +60,7 @@ fn main() {
         "IObjectCollection",
         &[("GetCount", U32), ("AddFromArray", Status)],
     );
-    if std::env::var("WINELIB_TARGET").as_deref() == Ok("wow64") {
+    if winelib_bindgen::configure().0 == "wow64" {
         winelib_bindgen::wow64_app().bindings("w", &b).write();
     } else {
         b.write();

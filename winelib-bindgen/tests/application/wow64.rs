@@ -1,6 +1,7 @@
 //! A recording dispatch boundary, with no live PE32 address space or callback
 //! table. Null inputs are valid; no invented non-null address is dereferenced.
 extern crate self as winelib;
+pub use runtime::__macros;
 pub use runtime::{abi, abi_at, error, fatal, matches_selection, ConstPtr32, Ptr32};
 use std::{cell::Cell, ffi::c_void, ptr};
 use wow64::{Callback32, Handle, Handle32};

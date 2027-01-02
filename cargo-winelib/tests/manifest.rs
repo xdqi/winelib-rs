@@ -147,16 +147,9 @@ fn main() {
         let mut cmd = Command::new(CLI);
         cmd.current_dir(&self.0)
             .env("CARGO_TARGET_DIR", self.0.join("out"))
-            .args([
-                "build",
-                "--target",
-                "wow64",
-                "--memory",
-                memory,
-                "--release",
-            ]);
+            .args(["build", "--abi", "wow64", "--memory", memory, "--release"]);
         if single {
-            cmd.arg("--single-elf");
+            cmd.arg("--single-file");
         }
         #[cfg(not(target_os = "macos"))]
         cmd.env("RUSTFLAGS", "-C link-arg=-Wl,--icf=all");
@@ -347,7 +340,7 @@ fn staged_manifests_and_constrained_launches() {
     let stale = fixture.copy(&rebuilt, "stale");
     fs::write(stale.join(DLL), original).unwrap();
     cases.push((stale, EXE, reject));
-    // macOS requires --single-elf for constrained low31/low32 bundles. They
+    // macOS requires --single-file for constrained low31/low32 bundles. They
     // have no separate launcher, PE bridge or staged ELF to mutate, so launch
     // both constrained executables instead.
     #[cfg(target_os = "macos")]

@@ -106,7 +106,7 @@ fn run(laa: bool) {
         cmd.args([
             "winelib",
             action,
-            "--target",
+            "--abi",
             "wow64",
             "--frozen",
             "--manifest-path",
@@ -114,9 +114,9 @@ fn run(laa: bool) {
         .arg(root.join("../hello-wow64/Cargo.toml"))
         .env("CARGO_TARGET_DIR", &target);
         if laa {
-            cmd.args(["--release", "--large-address-aware"]);
+            cmd.args(["--release", "--laa", "on"]);
         } else {
-            cmd.arg("--no-large-address-aware");
+            cmd.args(["--laa", "off"]);
         }
         cmd
     };
@@ -251,7 +251,7 @@ fn main() -> i32 {
     let result = Command::new(env!("CARGO_BIN_EXE_cargo-winelib"))
         .current_dir(&dir)
         .env("CARGO_TARGET_DIR", dir.join("target"))
-        .args(["run", "--release", "--target", "wow64"])
+        .args(["run", "--release", "--abi", "wow64"])
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&result.stdout);

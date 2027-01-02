@@ -225,8 +225,8 @@ fn main() {
     assert_ne!(worker, startup);
     println!(
         "COM PASS backend={} memory={} slot={} apartments=2 nested=32 written=8 destroyed=2 bstr=ok",
-        winelib::WINELIB_TARGET,
-        winelib::WINELIB_MEMORY,
+        env!("WINELIB_APP_TARGET"),
+        env!("WINELIB_APP_MEMORY"),
         size_of::<Slot>()
     );
 }

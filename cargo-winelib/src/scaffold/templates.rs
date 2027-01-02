@@ -8,7 +8,7 @@ pub struct GeneratedFile {
 
 pub const NAMES: &[&str] = &[
     "native",
-    "single-elf",
+    "single-file",
     "wow64",
     "dual",
     "dll",
@@ -22,7 +22,7 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
         "Native Winelib application calling Windows APIs directly (default)",
     ),
     (
-        "single-elf",
+        "single-file",
         "Native Winelib application packaged as one executable",
     ),
     (
@@ -35,15 +35,15 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "dll",
-        "Native x86_64 application loading a custom Windows DLL from a Rust ABI",
+        "Win64 application loading a custom Windows DLL from a Rust ABI",
     ),
     (
         "callback",
-        "Native x86_64 application receiving a Windows API callback",
+        "Win64 application receiving a Windows API callback",
     ),
     (
         "com",
-        "Native x86_64 application using COM projections and implementations",
+        "Win64 application using COM projections and implementations",
     ),
 ];
 
@@ -55,11 +55,11 @@ pub fn list() -> String {
     out
 }
 
-/// Returns `(template, single_elf)` for a user-facing template name.
+/// Returns `(template, single_file)` for a user-facing template name.
 pub fn normalize(input: &str) -> Option<(&'static str, bool)> {
     match input {
         "native" => Some(("native", false)),
-        "single-elf" => Some(("single-elf", true)),
+        "single-file" => Some(("single-file", true)),
         "wow64" => Some(("wow64", false)),
         "dual" => Some(("dual", false)),
         "dll" => Some(("dll", false)),
@@ -69,11 +69,11 @@ pub fn normalize(input: &str) -> Option<(&'static str, bool)> {
     }
 }
 
-pub fn default_target(template: &str) -> &'static str {
+pub fn default_abi(template: &str) -> &'static str {
     match template {
         "wow64" => "wow64",
         "dual" => "dual",
-        _ => "x86_64",
+        _ => "win64",
     }
 }
 
@@ -81,23 +81,18 @@ pub fn render(
     template: &str,
     name: &str,
     version: &str,
-    target: &str,
+    abi: &str,
     memory: Option<&str>,
-    single_elf: bool,
+    single_file: bool,
 ) -> Result<Vec<GeneratedFile>, String> {
-    let manifest = manifest(template, name, version)?;
-    let config = config(target, memory);
+    let manifest = manifest(template, name, version, abi, memory, single_file);
     let build_rs = build_rs(template)?;
     let lib_rs = lib_rs(template)?;
-    let readme = readme(template, name, target, memory, single_elf)?;
+    let readme = readme(template, name, abi, memory, single_file)?;
     let mut files = vec![
         GeneratedFile {
             path: "Cargo.toml",
             content: manifest,
-        },
-        GeneratedFile {
-            path: ".cargo/config.toml",
-            content: config,
         },
         GeneratedFile {
             path: "build.rs",
@@ -129,27 +124,37 @@ pub fn render(
     Ok(files)
 }
 
-fn manifest(template: &str, name: &str, version: &str) -> Result<String, String> {
-    let (crate_type, dependency) = match template {
-        "native" | "single-elf" | "dll" | "callback" | "com" => {
-            ("[\"staticlib\"]", format!("winelib = \"{version}\""))
-        }
-        "wow64" => (
-            "[\"cdylib\"]",
-            format!("winelib = {{ version = \"{version}\", features = [\"wow64\"] }}"),
-        ),
-        "dual" => (
-            "[\"lib\", \"staticlib\"]",
-            format!("winelib = {{ version = \"{version}\", features = [\"wow64\"] }}"),
-        ),
-        other => return Err(format!("unknown template {other:?}")),
+const PROVIDER: &str = "target/x86_64-pc-windows-gnu/release/sample_provider.dll";
+
+fn manifest(
+    template: &str,
+    name: &str,
+    version: &str,
+    abi: &str,
+    memory: Option<&str>,
+    single_file: bool,
+) -> String {
+    let crate_type = match abi {
+        "dual" => r#"["lib", "staticlib"]"#,
+        "wow64" | "arm64" if !single_file => r#"["cdylib"]"#,
+        _ => r#"["staticlib"]"#,
     };
+    let mut metadata = format!("[package.metadata.winelib]\nabi = \"{abi}\"\n");
+    if let Some(memory) = memory {
+        let _ = writeln!(metadata, "memory = \"{memory}\"");
+    }
+    if single_file {
+        metadata.push_str("single-file = true\n");
+    }
+    if template == "dll" && !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let _ = writeln!(metadata, "dll = [\"{PROVIDER}\"]");
+    }
     let workspace = if template == "dll" {
         "[workspace]\nmembers = [\"provider\"]\nresolver = \"2\""
     } else {
         "[workspace]"
     };
-    Ok(format!(
+    format!(
         "{workspace}\n\
          \n\
          [package]\n\
@@ -159,30 +164,21 @@ fn manifest(template: &str, name: &str, version: &str) -> Result<String, String>
          rust-version = \"1.93\"\n\
          publish = false\n\
          \n\
+         {metadata}\n\
          [lib]\n\
          crate-type = {crate_type}\n\
          \n\
          [dependencies]\n\
-         {dependency}\n\
+         winelib = \"{version}\"\n\
          \n\
          [build-dependencies]\n\
          winelib-bindgen = \"{version}\"\n"
-    ))
-}
-
-fn config(target: &str, memory: Option<&str>) -> String {
-    let mut out = format!("[env]\nWINELIB_TARGET = \"{target}\"\n");
-    if let Some(memory) = memory {
-        let _ = writeln!(out, "WINELIB_MEMORY = \"{memory}\"");
-    }
-    out
+    )
 }
 
 fn build_rs(template: &str) -> Result<&'static str, String> {
     match template {
-        "native" | "single-elf" => Ok(NATIVE_BUILD_RS),
-        "wow64" => Ok(WOW64_BUILD_RS),
-        "dual" => Ok(DUAL_BUILD_RS),
+        "native" | "single-file" | "wow64" | "dual" => Ok(APP_BUILD_RS),
         "dll" => Ok(DLL_BUILD_RS),
         "callback" => Ok(CALLBACK_BUILD_RS),
         "com" => Ok(COM_BUILD_RS),
@@ -192,9 +188,7 @@ fn build_rs(template: &str) -> Result<&'static str, String> {
 
 fn lib_rs(template: &str) -> Result<&'static str, String> {
     match template {
-        "native" | "single-elf" => Ok(NATIVE_LIB_RS),
-        "wow64" => Ok(WOW64_LIB_RS),
-        "dual" => Ok(DUAL_LIB_RS),
+        "native" | "single-file" | "wow64" | "dual" => Ok(APP_LIB_RS),
         "dll" => Ok(DLL_LIB_RS),
         "callback" => Ok(CALLBACK_LIB_RS),
         "com" => Ok(COM_LIB_RS),
@@ -205,9 +199,9 @@ fn lib_rs(template: &str) -> Result<&'static str, String> {
 fn readme(
     template: &str,
     name: &str,
-    target: &str,
+    abi: &str,
     memory: Option<&str>,
-    single_elf: bool,
+    single_file: bool,
 ) -> Result<String, String> {
     let mut out = String::new();
     let _ = writeln!(out, "# {name}\n");
@@ -215,7 +209,7 @@ fn readme(
         "native" => {
             "A standalone Winelib application that calls Windows APIs from Rust on Wine."
         }
-        "single-elf" => {
+        "single-file" => {
             "A standalone Winelib application that calls Windows APIs from Rust on Wine and is packaged as one executable."
         }
         "wow64" => {
@@ -238,57 +232,25 @@ fn readme(
     let _ = writeln!(out, "{summary}\n");
     let _ = writeln!(
         out,
-        "The project depends on the published `winelib` and `winelib-bindgen` crates and opts out of any parent Cargo workspace.\n"
+        "`Cargo.toml` selects the `{abi}` ABI. Plain `cargo check` and your IDE read the same metadata. After editing it, use **Rebuild Build Dependencies** in rust-analyzer if needed. For an unreleased checkout, point `winelib` and `winelib-bindgen` at matching local paths before fetching.\n"
     );
-    let _ = writeln!(out, "## Build and run\n");
-    let _ = writeln!(out, "```sh");
-    let _ = writeln!(out, "cargo fetch");
+    let _ = writeln!(out, "## Build and run\n\n```sh\ncargo fetch");
+    for command in run_commands(template, name, abi) {
+        let _ = writeln!(out, "{command}");
+    }
+    let _ = writeln!(out, "```\n");
     if template == "dll" {
-        for command in run_commands(template, target, name, single_elf) {
-            let _ = writeln!(out, "{command}");
-        }
-        let _ = writeln!(out, "```\n");
         let _ = writeln!(out, "These commands assume Cargo's default target directory. The Linux isolated runner exposes the application directory as `Z:\\app`. Pass another trusted Windows DLL path after `--` to override the default.\n");
         let _ = writeln!(
             out,
             "Building the provider requires the `x86_64-pc-windows-gnu` Rust target and a MinGW linker. `contract.rs` is shared by `build.rs` and the provider crate, so rebuild both together after changing the ABI.\n"
         );
-        if single_elf {
-            let _ = writeln!(
-                out,
-                "`--single-elf` writes one directly executable file. Use `cargo winelib run --single-elf` for the isolated smoke test; direct execution is not isolated.\n"
-            );
-        }
     } else if template == "dual" {
-        let single = if single_elf { " --single-elf" } else { "" };
-        let _ = writeln!(
-            out,
-            "cargo winelib build --target dual{single} --release --frozen"
-        );
-        let _ = writeln!(
-            out,
-            "cargo winelib run --target dual{single} --release --frozen -- --win64"
-        );
-        let _ = writeln!(
-            out,
-            "cargo winelib run --target dual{single} --release --frozen -- --wow64"
-        );
-        let _ = writeln!(out, "```\n");
         let _ = writeln!(
             out,
             "On Linux AArch64, `-- --aarch64` selects the pure ARM64 backend. Building WoW64 requires `i686-w64-mingw32-gcc`; macOS also needs `x86_64-w64-mingw32-gcc` for the PE64 bridge.\n"
         );
     } else {
-        let single = if single_elf { "--single-elf " } else { "" };
-        let _ = writeln!(
-            out,
-            "cargo winelib build {single}--target {target} --release --frozen"
-        );
-        let _ = writeln!(
-            out,
-            "cargo winelib run {single}--target {target} --release --frozen"
-        );
-        let _ = writeln!(out, "```\n");
         if template == "wow64" {
             let _ = writeln!(
                 out,
@@ -307,21 +269,15 @@ fn readme(
                 "Keep the COM apartment alive until every projected owner is dropped. Probe the stream and the Rust implementation on the startup thread before moving to other work.\n"
             );
         }
-        if single_elf {
-            let _ = writeln!(
-                out,
-                "`--single-elf` writes one directly executable file. Use `cargo winelib run --single-elf` for the isolated smoke test; direct execution is not isolated.\n"
-            );
-        }
     }
-    let _ = writeln!(
-        out,
-        "`cargo winelib` resolves dependencies offline, so run `cargo fetch` once first. `.cargo/config.toml` sets the development target selection; explicit CLI flags override it."
-    );
+    if single_file {
+        let _ = writeln!(out, "`single-file = true` packages one executable. Use `--no-single-file` to override it. Direct execution is not isolated.\n");
+    }
+    let _ = writeln!(out, "`cargo winelib` resolves dependencies offline. Explicit CLI flags override `[package.metadata.winelib]` in `Cargo.toml`.");
     if let Some(memory) = memory {
         let _ = writeln!(
             out,
-            "\nThe project also selects the `{memory}` memory policy in `.cargo/config.toml`."
+            "\nThe project also selects the `{memory}` memory policy in `Cargo.toml`."
         );
     }
     let _ = writeln!(out);
@@ -333,114 +289,33 @@ fn readme(
     Ok(out)
 }
 
-pub fn run_commands(template: &str, target: &str, name: &str, single_elf: bool) -> Vec<String> {
+pub fn run_commands(template: &str, name: &str, abi: &str) -> Vec<String> {
+    let host = match abi {
+        "win32" => " --target i686-unknown-linux-gnu",
+        "arm64" => " --target aarch64-unknown-linux-gnu",
+        _ => "",
+    };
+    let mut steps = vec![format!("cargo check{host}")];
     if template == "dll" {
-        let provider = "target/x86_64-pc-windows-gnu/release/sample_provider.dll";
-        let mut steps = vec!["cargo build --release --target x86_64-pc-windows-gnu --manifest-path provider/Cargo.toml".to_owned()];
-        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            let crate_name = name.replace('-', "_");
-            steps.push("cargo winelib build --target x86_64 --release --frozen".into());
-            steps.push(format!(
-                "cp {provider} target/winelib/release/{crate_name}/app/"
-            ));
-            steps.push("cargo winelib run --target x86_64 --release --frozen".into());
-        } else {
-            let single = if single_elf { " --single-elf" } else { "" };
-            steps.push(format!(
-                "cargo winelib run --target x86_64{single} --release --frozen --dll {provider}"
-            ));
-        }
-        steps
-    } else if template == "dual" {
-        let single = if single_elf { " --single-elf" } else { "" };
-        vec![
-            format!("cargo winelib build --target dual{single} --release --frozen"),
-            format!("cargo winelib run --target dual{single} --release --frozen -- --win64"),
-            format!("cargo winelib run --target dual{single} --release --frozen -- --wow64"),
-        ]
-    } else {
-        let single = if single_elf { "--single-elf " } else { "" };
-        vec![
-            format!("cargo winelib build {single}--target {target} --release --frozen"),
-            format!("cargo winelib run {single}--target {target} --release --frozen"),
-        ]
+        steps.push("cargo build --release --target x86_64-pc-windows-gnu --manifest-path provider/Cargo.toml".into());
     }
+    steps.push(format!("cargo winelib build{host} --release --frozen"));
+    if template == "dll" && cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let crate_name = name.replace('-', "_");
+        steps.push(format!(
+            "cp {PROVIDER} target/winelib/release/{crate_name}/app/"
+        ));
+    }
+    if template == "dual" {
+        steps.push("cargo winelib run --release --frozen -- --win64".into());
+        steps.push("cargo winelib run --release --frozen -- --wow64".into());
+    } else {
+        steps.push(format!("cargo winelib run{host} --release --frozen"));
+    }
+    steps
 }
 
-const NATIVE_BUILD_RS: &str = r#"fn main() {
-    println!("cargo::rerun-if-changed=build.rs");
-    winelib_bindgen::builder()
-        .filters(["GetCurrentThreadId", "GetSystemTime"])
-        .write();
-}
-"#;
-
-const NATIVE_LIB_RS: &str = r#"//! Minimal Winelib application: calls Windows APIs on two Wine threads.
-
-#[allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
-mod windows {
-    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
-}
-
-fn report() -> winelib::Result<u32> {
-    let mut time = windows::mem::new(windows::SYSTEMTIME::default())?;
-    // SAFETY: `time` is writable storage borrowed only during the call.
-    unsafe { windows::GetSystemTime(&mut *time) };
-    let tid = unsafe { windows::GetCurrentThreadId() };
-    println!("winelib: wine-tid={tid} utc-year={}", time.wYear);
-    Ok(tid)
-}
-
-#[winelib::main]
-fn main() -> winelib::Result<()> {
-    let startup = winelib::startup_thread_id();
-    let owner = report()?;
-    assert_eq!(owner, startup);
-    let worker = winelib::thread::spawn(report)
-        .join()
-        .expect("worker thread panicked")?;
-    assert_ne!(owner, worker);
-    Ok(())
-}
-"#;
-
-const WOW64_BUILD_RS: &str = r#"fn main() {
-    println!("cargo::rerun-if-changed=build.rs");
-    winelib_bindgen::wow64_app()
-        .bindings(
-            "windows",
-            winelib_bindgen::builder().filters(["GetCurrentThreadId", "GetSystemTime"]),
-        )
-        .write();
-}
-"#;
-
-const WOW64_LIB_RS: &str = r#"//! Minimal paired WoW64 application. `#[winelib::main]` includes the
-//! generated `windows` module from `wow64_app()`.
-
-fn report() -> winelib::Result<u32> {
-    let mut time = windows::mem::new(windows::SYSTEMTIME::default())?;
-    // SAFETY: `time` is writable storage borrowed only during the call.
-    unsafe { windows::GetSystemTime(&mut *time) };
-    let tid = unsafe { windows::GetCurrentThreadId() };
-    println!("winelib wow64: wine-tid={tid} utc-year={}", time.wYear);
-    Ok(tid)
-}
-
-#[winelib::main]
-fn main() -> winelib::Result<()> {
-    let startup = winelib::startup_thread_id();
-    let owner = report()?;
-    assert_eq!(owner, startup);
-    let worker = winelib::thread::spawn(report)
-        .join()
-        .expect("worker thread panicked")?;
-    assert_ne!(owner, worker);
-    Ok(())
-}
-"#;
-
-const DUAL_BUILD_RS: &str = r#"fn main() {
+pub(super) const APP_BUILD_RS: &str = r#"fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     let mut windows = winelib_bindgen::builder();
     windows.filters(["GetCurrentThreadId", "GetSystemTime"]);
@@ -450,8 +325,7 @@ const DUAL_BUILD_RS: &str = r#"fn main() {
 }
 "#;
 
-const DUAL_LIB_RS: &str = r#"//! Minimal multi-ABI application. Select the backend with `--win64` or
-//! `--wow64` (`--aarch64` is available on Linux AArch64).
+pub(super) const APP_LIB_RS: &str = r#"//! One application body, specialized for the selected Windows ABI(s).
 
 #[winelib::for_abi(win32, win64, aarch64)]
 mod app {
@@ -460,7 +334,7 @@ mod app {
         // SAFETY: `time` is writable storage borrowed only during the call.
         unsafe { api::windows::GetSystemTime(&mut *time) };
         let tid = unsafe { api::windows::GetCurrentThreadId() };
-        println!("winelib dual: wine-tid={tid} utc-year={}", time.wYear);
+        println!("winelib: wine-tid={tid} utc-year={}", time.wYear);
         Ok(tid)
     }
 
@@ -476,6 +350,19 @@ mod app {
     }
 }
 
+#[cfg(not(winelib_target = "dual"))]
+#[winelib::main]
+fn main() -> winelib::Result<()> {
+    #[cfg(winelib_pointer_width = "32")]
+    use app::win32 as selected;
+    #[cfg(winelib_target = "aarch64")]
+    use app::aarch64 as selected;
+    #[cfg(winelib_target = "x86_64")]
+    use app::win64 as selected;
+    selected::run()
+}
+
+#[cfg(winelib_target = "dual")]
 #[winelib::main]
 fn main() -> winelib::Launch {
     match std::env::args().nth(1).as_deref() {
@@ -531,26 +418,36 @@ pub extern "system" fn add_v2(left: u32, right: u32) -> u32 {
 const DLL_BUILD_RS: &str = r#"fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=contract.rs");
-    winelib_bindgen::builder()
+    let mut bindings = winelib_bindgen::builder();
+    bindings
         .abi(include_str!("contract.rs"))
         .dynamic_library_name("Sample")
-        .optional("add_v2")
-        .write();
+        .optional("add_v2");
+    winelib_bindgen::app().bindings("sample", &bindings).write();
 }
 "#;
 
 const DLL_LIB_RS: &str = r#"//! Load a custom Windows DLL through the shared `contract.rs` ABI.
 
-#[allow(dead_code, non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
-mod sample {
-    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
-}
+use win64::sample;
 
 #[winelib::main]
 fn main() -> winelib::Result<()> {
-    let path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| r"Z:\app\sample_provider.dll".to_owned());
+    let path = std::env::args().nth(1).unwrap_or_else(|| {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let dll = std::path::PathBuf::from("/app/sample_provider.dll");
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let dll = {
+            let paths = std::env::var_os("WINEDLLPATH").unwrap_or_default();
+            std::env::split_paths(&paths)
+                .filter(|dir| dir.is_absolute())
+                .chain(std::iter::once(std::path::PathBuf::from("/app")))
+                .map(|dir| dir.join("x86_64-windows/sample_provider.dll"))
+                .find(|path| path.is_file())
+                .expect("staged sample_provider.dll")
+        };
+        format!("Z:{}", dll.to_str().expect("UTF-8 DLL path").replace('/', "\\"))
+    });
     // SAFETY: pass a trusted DLL whose exports match `contract.rs`.
     let api = unsafe { sample::Sample::load(&path) }.expect("load sample_provider.dll");
     let sum = unsafe { api.add_v1(20, 22) };
@@ -565,15 +462,16 @@ fn main() -> winelib::Result<()> {
 
 const CALLBACK_BUILD_RS: &str = r#"fn main() {
     println!("cargo::rerun-if-changed=build.rs");
-    winelib_bindgen::builder()
+    let mut bindings = winelib_bindgen::builder();
+    bindings
         .filters([
             "GetCurrentThreadId",
             "SetTimer",
             "KillTimer",
             "PeekMessageW",
             "DispatchMessageW",
-        ])
-        .write();
+        ]);
+    winelib_bindgen::app().bindings("windows", &bindings).write();
 }
 "#;
 
@@ -581,10 +479,7 @@ const CALLBACK_LIB_RS: &str = r#"//! Register a thread timer and receive its cal
 
 use std::{cell::Cell, ptr, time::{Duration, Instant}};
 
-#[allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
-mod windows {
-    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
-}
+use win64::windows;
 
 thread_local! {
     static TIMER_TICKS: Cell<u32> = const { Cell::new(0) };
@@ -667,7 +562,7 @@ fn main() {
                 ("GetHelpFile", Bstr),
             ],
         );
-    bindings.write();
+    winelib_bindgen::app().bindings("w", &bindings).write();
 }
 "#;
 
@@ -680,10 +575,7 @@ const E_POINTER: i32 = 0x80004003u32 as i32;
 // Includes an embedded NUL and a non-BMP character.
 const DESCRIPTION: &[u16] = &[0x41, 0, 0xd83d, 0xde03];
 
-#[allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
-mod w {
-    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
-}
+use win64::w;
 
 #[winelib::implement(com::IErrorInfo)]
 struct ErrorInfo;

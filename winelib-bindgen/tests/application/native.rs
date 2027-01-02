@@ -1,5 +1,6 @@
 //! Win64 ABI import stubs, not a Wine process.
 extern crate self as winelib;
+pub use runtime::__macros;
 pub use runtime::{abi, error, matches_selection, native};
 use std::{
     cell::Cell,

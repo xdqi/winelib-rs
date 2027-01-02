@@ -61,43 +61,38 @@ impl Default for Sections {
 }
 
 pub fn run(args: Vec<String>) -> Result<()> {
-    let mut json = false;
-    let mut only_imports = false;
-    let mut only_exports = false;
-    let mut positional = Vec::new();
-    let mut options = true;
-    let mut optional = std::collections::BTreeSet::new();
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        if options && arg == "--optional" {
-            optional.insert(args.next().ok_or("--optional requires an export name")?);
-            continue;
-        }
-        if options && arg == "--" {
-            options = false;
-            continue;
-        }
-        if options && arg == "--json" {
-            json = true;
-            continue;
-        }
-        if options && arg == "--imports" {
-            only_imports = true;
-            continue;
-        }
-        if options && arg == "--exports" {
-            only_exports = true;
-            continue;
-        }
-        if options && matches!(arg.as_str(), "-h" | "--help") {
-            emit(&format!("{HELP}\n"))?;
-            return Ok(());
-        }
-        if options && arg.starts_with('-') && arg != "-" {
-            return Err(format!("inspect: unknown option {arg}\n{HELP}").into());
-        }
-        positional.push(arg);
+    use clap::{Arg, ArgAction, Command};
+    let mut matches = Command::new("inspect")
+        .no_binary_name(true)
+        .disable_help_flag(true)
+        .args(["json", "imports", "exports"].map(crate::cli::flag))
+        .arg(crate::cli::flag("help").short('h'))
+        .arg(
+            Arg::new("optional")
+                .long("optional")
+                .action(ArgAction::Append)
+                .allow_hyphen_values(true),
+        )
+        .arg(Arg::new("paths").num_args(0..))
+        .try_get_matches_from(args)
+        .map_err(|err| format!("inspect: {err}\n{HELP}"))?;
+    if matches.get_flag("help") {
+        emit(&format!("{HELP}\n"))?;
+        return Ok(());
     }
+    let json = matches.get_flag("json");
+    let only_imports = matches.get_flag("imports");
+    let only_exports = matches.get_flag("exports");
+    let positional: Vec<_> = matches
+        .remove_many::<String>("paths")
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut optional: std::collections::BTreeSet<_> = matches
+        .remove_many::<String>("optional")
+        .into_iter()
+        .flatten()
+        .collect();
     if !optional.is_empty() && positional.first().map(String::as_str) != Some("check-abi") {
         return Err("--optional requires check-abi".into());
     }

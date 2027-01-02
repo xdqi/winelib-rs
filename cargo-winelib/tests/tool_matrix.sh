@@ -27,16 +27,16 @@ replay() {
 for variant in i386 dual single; do
     opts=()
     if [[ $variant == i386 ]]; then
-        target=i386; manifest="$repo/hello-wine/Cargo.toml"; arch=win32
+        target=win32; manifest="$repo/hello-wine/Cargo.toml"; arch=win32
         app="$CARGO_TARGET_DIR/winelib/i386/tests/release/hello_wine/app"; exe=hello_wine.exe
         backends=(i386)
     else
         target=dual; manifest="$repo/cargo-winelib/tests/dual/Cargo.toml"; arch=dual
         base="$CARGO_TARGET_DIR/winelib/dual/tests/release/dual_check"
         app="$base/app"; exe=launch; backends=(win64 wow64)
-        if [[ $variant == single ]]; then opts+=(--single-elf); app="$base/single/app"; exe=dual_check.dll; fi
+        if [[ $variant == single ]]; then opts+=(--single-file); app="$base/single/app"; exe=dual_check.dll; fi
     fi
-    "$cli" test --list --release --optimize-size --target "$target" --frozen --manifest-path "$manifest" "${opts[@]}"
+    "$cli" test --list --release --optimize-size --abi "$target" --frozen --manifest-path "$manifest" "${opts[@]}"
     find "$app" -type f -exec sha256sum {} + > "$CARGO_TARGET_DIR/checksums"
     for root in "$@"; do
         pids=()

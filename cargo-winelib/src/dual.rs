@@ -34,6 +34,15 @@ fn read_bridge_libs(dir: &Path, label: &str) -> Result<String> {
     Ok(libs)
 }
 
+fn stage_dlls(app: &Path, dlls: Vec<(&str, std::path::PathBuf)>) -> Result<()> {
+    for (subdir, dll) in dlls {
+        let dir = app.join(subdir);
+        fs::create_dir_all(&dir)?;
+        fs::copy(&dll, dir.join(dll.file_name().unwrap()))?;
+    }
+    Ok(())
+}
+
 impl Tools {
     /// Configures `cargo rustc` without consulting any Wine installation.
     pub fn configure(
@@ -55,7 +64,7 @@ impl Tools {
         if macos_dual && !single {
             if selection.base().is_some() {
                 return Err(
-                    "macOS --memory low31/low32 requires --single-elf (dyld relocates dynamic libraries above 4 GiB)"
+                    "macOS --memory low31/low32 requires --single-file (dyld relocates dynamic libraries above 4 GiB)"
                         .into(),
                 );
             }
@@ -97,11 +106,9 @@ impl Tools {
 
         let app = stage.join("app");
         let pe = app.join("i386-windows");
-        if !self.single || !options.dlls.is_empty() {
+        stage_dlls(&app, options.validate_for_dual_x86_64()?)?;
+        if !self.single {
             fs::create_dir_all(&pe)?;
-        }
-        for dll in &options.dlls {
-            fs::copy(dll, pe.join(dll.file_name().unwrap()))?;
         }
         fs::write(stage.join("bridge.c"), include_str!("wow64/bridge.c"))?;
         fs::write(stage.join("main.c"), include_str!("wow64/main.c"))?;
@@ -146,12 +153,7 @@ impl Tools {
         let libs_aarch64 = read_bridge_libs(&gen_aarch64, "aarch64 PE64")?;
 
         let app = stage.join("app");
-        let staged_dlls = options.validate_for_dual_arm64()?;
-        for (subdir, dll) in &staged_dlls {
-            let dir = app.join(subdir);
-            fs::create_dir_all(&dir)?;
-            fs::copy(dll, dir.join(dll.file_name().unwrap()))?;
-        }
+        stage_dlls(&app, options.validate_for_dual_arm64()?)?;
         fs::write(stage.join("bridge.c"), include_str!("wow64/bridge.c"))?;
         fs::write(stage.join("main.c"), include_str!("wow64/main.c"))?;
 
@@ -191,12 +193,7 @@ impl Tools {
         let libs_win64 = read_bridge_libs(&gen_win64, "x86_64 PE64")?;
 
         let app = stage.join("app");
-        let staged_dlls = options.validate_for_dual_macos()?;
-        for (subdir, dll) in &staged_dlls {
-            let dir = app.join(subdir);
-            fs::create_dir_all(&dir)?;
-            fs::copy(dll, dir.join(dll.file_name().unwrap()))?;
-        }
+        stage_dlls(&app, options.validate_for_dual_macos()?)?;
         fs::write(stage.join("bridge.c"), include_str!("wow64/bridge.c"))?;
         fs::write(stage.join("main.c"), include_str!("wow64/main.c"))?;
 
@@ -955,6 +952,43 @@ impl Tools {
 mod tests {
     use super::*;
     use std::env;
+
+    #[test]
+    fn x86_dual_stages_same_name_by_machine_before_single_publish() -> Result<()> {
+        let dir = env::temp_dir().join(format!("winelib-dual-dll-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let mut options = wow64::Options::default();
+        for (src, machine, magic) in [("first", [0x64, 0x86], 2), ("second", [0x4c, 1], 1)] {
+            fs::create_dir(dir.join(src))?;
+            let path = dir.join(src).join("sample.dll");
+            let mut pe = [0u8; 90];
+            pe[..2].copy_from_slice(b"MZ");
+            pe[60] = 64;
+            pe[64..68].copy_from_slice(b"PE\0\0");
+            pe[68..70].copy_from_slice(&machine);
+            pe[87..].copy_from_slice(&[0x20, 0x0b, magic]);
+            fs::write(&path, pe)?;
+            options.dlls.push(path);
+        }
+        let stage = dir.join("stage");
+        let app = stage.join("app");
+        stage_dlls(&app, options.validate_for_dual_x86_64()?)?;
+        fs::write(app.join("demo.dll"), "host")?;
+        let single = dir.join("single");
+        wow64::publish_single(&stage, &single, "demo")?;
+        for (src, subdir) in options.dlls.iter().zip(["x86_64-windows", "i386-windows"]) {
+            assert_eq!(
+                fs::read(src)?,
+                fs::read(single.join("app").join(subdir).join("sample.dll"))?
+            );
+        }
+        let duplicate = dir.join("SAMPLE.DLL");
+        fs::copy(&options.dlls[0], &duplicate)?;
+        options.dlls.push(duplicate);
+        assert!(options.validate_for_dual_x86_64().is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn ld_r_preserves_callback_sections_across_multiple_cgus() -> Result<()> {

@@ -3,7 +3,7 @@
 Call Windows APIs and DLLs from Rust under Wine on Linux (x86-64, AArch64, i686)
 and macOS (x86-64). Use native Winelib for matching-architecture Win64 or Win32,
 paired bridges for WoW64 PE32 and PE64 (including macOS x86-64 and Linux ARM64),
-or `--target dual` (Linux x86-64/AArch64) to select the Windows ABI at runtime
+or `--abi dual` to select the Windows ABI at runtime
 before Wine loads.
 
 **Experimental.** Wine starts the application. Bindings are unsafe: the caller
@@ -33,14 +33,14 @@ cargo winelib build --manifest-path hello-wine/Cargo.toml --release --frozen
 `i686-w64-mingw32-gcc` to link and a Wine runtime with new WoW64 to run. See the
 [application guide] for setup, dual/macOS/ARM64 targets and isolated runs.
 
-## Developer tools in 0.4.0
+## Developer tools
 
-- `cargo winelib new demo --target dual` creates a standalone application.
+- `cargo winelib new demo --abi dual` creates a standalone application.
   Use `cargo winelib new --list` to see the DLL, callback and COM examples.
 - `cargo winelib doctor` checks the project, build tools and Wine installation.
 - `cargo winelib inspect vendor.dll` reads imports, exports and version metadata
   without loading the image. Use `inspect --help` for ABI checks and comparisons.
-- `cargo winelib test --target dual --all-backends` runs `#[winelib::test]`
+- `cargo winelib test --abi dual --backend all` runs `#[winelib::test]`
   cases on the Wine startup thread. `--isolate` gives each case its own prefix.
 - `cargo winelib build --release --optimize-size` enables size-oriented LTO.
   Measure the resulting bundle with `cargo winelib size PATH`.
@@ -49,21 +49,35 @@ cargo winelib build --manifest-path hello-wine/Cargo.toml --release --frozen
 
 ## Use in your project
 
-Install the CLI with `cargo install cargo-winelib --version 0.4.0 --locked`.
-Add `winelib` as a dependency and `winelib-bindgen` as a build dependency.
+Install the CLI with `cargo install cargo-winelib --version 0.5.0 --locked` or build it as above.
+`cargo winelib new demo --abi wow64 --memory mixed --single-file` writes:
 
-- [Runtime and application setup](https://docs.rs/winelib/0.4.0/winelib/)
-- [Binding generator](https://docs.rs/winelib-bindgen/0.4.0/winelib_bindgen/)
-- [Testing and validation](https://github.com/xdqi/winelib-rs/blob/v0.4.0/docs/testing.md)
+```toml
+[package.metadata.winelib]
+abi = "wow64"
+memory = "mixed"
+single-file = true
+```
+
+For source builds, replace the generated registry dependencies with paths to
+`winelib` and `winelib-bindgen` in the same checkout before `cargo fetch`.
+Plain `cargo check` and rust-analyzer use the manifest, without a `wow64`
+feature. After edits, use **Rebuild Build Dependencies** if needed.
+`--abi` selects the Windows ABI; `--target` takes a Rust host triple.
+See the [application guide] for workspace defaults, DLLs and overrides.
+
+- [Runtime and application setup](winelib/)
+- [Binding generator](winelib-bindgen/)
+- [Testing and validation](docs/testing.md)
 
 ## License
 
-`cargo-winelib`, `winelib-bindgen` and `winelib-macros` are [MIT](https://github.com/xdqi/winelib-rs/blob/v0.4.0/LICENSE-MIT) tools.
-Only the [Wine runtime code](https://github.com/xdqi/winelib-rs/blob/v0.4.0/LICENSE), including the runtime parts emitted by the tools,
-uses `LGPL-2.1-or-later WITH GCC-exception-2.0`. The [linking exception](https://github.com/xdqi/winelib-rs/blob/v0.4.0/LINKING-EXCEPTION)
+`cargo-winelib`, `winelib-bindgen` and `winelib-macros` are [MIT](LICENSE-MIT) tools.
+Only the [Wine runtime code](LICENSE), including the runtime parts emitted by the tools,
+uses `LGPL-2.1-or-later WITH GCC-exception-2.0`. The [linking exception](LINKING-EXCEPTION)
 lets you distribute linked applications under your own terms. Third-party
 licenses still apply.
 
-[hello-wine]: https://github.com/xdqi/winelib-rs/tree/v0.4.0/hello-wine
-[hello-wow64]: https://github.com/xdqi/winelib-rs/tree/v0.4.0/hello-wow64
-[application guide]: https://github.com/xdqi/winelib-rs/blob/v0.4.0/docs/guide.md
+[hello-wine]: hello-wine
+[hello-wow64]: hello-wow64
+[application guide]: docs/guide.md

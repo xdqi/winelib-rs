@@ -1,15 +1,15 @@
 Generate Windows bindings for Rust applications running under Wine on Linux
 (x86-64, AArch64, i686) and macOS (x86-64).
 
-Put `winelib-bindgen = "0.4.0"` under `[build-dependencies]` and
-`winelib = "0.4.0"` under `[dependencies]`. The generator runs on the build
+Put `winelib-bindgen = "0.5.0"` under `[build-dependencies]` and
+`winelib = "0.5.0"` under `[dependencies]`. The generator runs on the build
 host; it chooses layouts for Cargo's **target**, not the host. See the
-[application guide](https://docs.rs/winelib/0.4.0/winelib/) for entry points
+[application guide](https://docs.rs/winelib/0.5.0/winelib/) for entry points
 and the final link step.
 
 The generator and standalone layout helpers are MIT-licensed. Wine runtime
 implementations such as loaders and PE32/PE64 dispatchers have a separate
-[license and linking exception](https://github.com/xdqi/winelib-rs/blob/v0.4.0/LICENSE).
+[license and linking exception](https://github.com/xdqi/winelib-rs/blob/v0.5.0/LICENSE).
 This does not change the license of your input declarations.
 
 ## Choose a generation mode
@@ -19,7 +19,7 @@ This does not change the license of your input declarations.
 | Call a native Windows API | [`builder`] → [`filter`](Bindgen::filter) → [`write`](Bindgen::write) | Imports, records and `mem` |
 | Load a DLL by path | [`abi`](Bindgen::abi) + [`dynamic_library_name`](Bindgen::dynamic_library_name) | An owning loader with typed methods |
 | Call PE32 from a 64-bit host | [`wow64_app`] with one or more [bindings](Wow64App::bindings) | Rust modules and matching PE32 dispatchers |
-| Single or `--target dual` multi-ABI app | [`app`] with one or more [bindings](App::bindings) | Symmetric Win64/Win32 (and AArch64 on ARM64) module trees and dispatchers |
+| Single or `--abi dual` multi-ABI app | [`app`] with one or more [bindings](App::bindings) | Symmetric Win64/Win32 (and AArch64 on ARM64) module trees and dispatchers |
 | Inspect Win32 data only | [`guest32`](Bindgen::guest32) | PE32 records without callable imports |
 | Generate native bindings without the runtime | [`standalone`](Bindgen::standalone) | Raw imports or a self-contained loader |
 
@@ -72,7 +72,7 @@ Finish all uses and unregister callbacks before dropping the binding.
 
 ## WoW64 applications
 
-Enable the runtime's `wow64` feature and select `WINELIB_TARGET=wow64`. Use
+Set `abi = "wow64"` in `[package.metadata.winelib]`. Use
 one registry for all application modules, including custom DLLs:
 
 ```no_run
@@ -93,7 +93,7 @@ Do not include `bindings.rs` yourself or override individual outputs. Use
 ## Standalone layouts
 
 To run the generator from a regular Rust binary instead of `build.rs`, put
-`winelib-bindgen = "0.4.0"` in that binary's **`[dependencies]`**, not just
+`winelib-bindgen = "0.5.0"` in that binary's **`[dependencies]`**, not just
 `[build-dependencies]`. No Wine runtime is needed. In the binary's `main`,
 select a 64-bit consumer target explicitly and supply an output path:
 
@@ -125,5 +125,5 @@ winelib_bindgen::builder()
 ```
 
 Keep the COM apartment alive until every owner has been dropped. See the
-[COM guide](https://github.com/xdqi/winelib-rs/blob/v0.4.0/docs/guide.md#experimental-com-projection)
+[COM guide](https://github.com/xdqi/winelib-rs/blob/v0.5.0/docs/guide.md#experimental-com-projection)
 for reverse calls and `#[winelib::implement]`.

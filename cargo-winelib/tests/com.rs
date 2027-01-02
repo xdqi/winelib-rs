@@ -29,13 +29,13 @@ fn native_low32() {
 #[test]
 #[ignore = "requires new WoW64, i686 MinGW and the isolated runner"]
 fn paired_x86() {
-    run("wow64", "mixed", &["--large-address-aware"]);
+    run("wow64", "mixed", &["--laa", "on"]);
 }
 
 #[test]
 #[ignore = "requires new WoW64, i686 MinGW and the isolated runner"]
 fn paired_no_laa() {
-    run("wow64", "mixed", &["--no-large-address-aware"]);
+    run("wow64", "mixed", &["--laa", "off"]);
 }
 
 #[test]
@@ -73,8 +73,12 @@ fn run(backend: &str, memory: &str, flags: &[&str]) {
             "run",
             "--release",
             "--frozen",
-            "--target",
-            backend,
+            "--abi",
+            match backend {
+                "x86_64" => "win64",
+                "i386" => "win32",
+                other => other,
+            },
             "--memory",
             memory,
         ])
@@ -83,7 +87,7 @@ fn run(backend: &str, memory: &str, flags: &[&str]) {
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/com/Cargo.toml"))
         .env("CARGO_TARGET_DIR", &target);
         if single {
-            cmd.arg("--single-elf");
+            cmd.arg("--single-file");
         }
         let result = cmd.output().unwrap();
         let stdout = String::from_utf8_lossy(&result.stdout);

@@ -1,6 +1,94 @@
 //! The binding chooses the owner types. Neither pointer width nor the current
 //! thread changes the allocator of an existing owner.
 
+use std::sync::OnceLock;
+
+static POLICY: OnceLock<&'static str> = OnceLock::new();
+
+pub(crate) fn install(memory: &str) -> bool {
+    install_into(&POLICY, memory)
+}
+
+fn install_into(slot: &OnceLock<&'static str>, memory: &str) -> bool {
+    let policy = match memory {
+        // The no-build-script entry passes native on every host.
+        "native" if cfg!(target_arch = "aarch64") => "mixed",
+        "native" => "native",
+        "mixed" if cfg!(winelib_target = "dual") => "mixed",
+        "low31" if cfg!(winelib_target = "dual") => "low31",
+        "low32" if cfg!(winelib_target = "dual") => "low32",
+        _ => return false,
+    };
+    *slot.get_or_init(|| policy) == policy
+}
+
+/// The application memory policy, or `None` before the generated entry runs.
+pub fn policy() -> Option<&'static str> {
+    POLICY.get().copied()
+}
+
+#[cfg(winelib_target = "dual")]
+pub(crate) fn low_limit() -> Option<usize> {
+    match policy() {
+        Some("low31") => Some(i32::MAX as usize),
+        Some("low32") => Some(u32::MAX as usize),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn policy_can_only_be_installed_once() {
+        for first in ["native", "mixed", "low31", "low32"] {
+            let slot = OnceLock::new();
+            assert!(!install_into(&slot, "invalid"));
+            if cfg!(target_arch = "x86") && first != "native" {
+                assert!(!install_into(&slot, first));
+                continue;
+            }
+            let expected = if cfg!(target_arch = "aarch64") && first == "native" {
+                "mixed"
+            } else {
+                first
+            };
+            assert!(install_into(&slot, first));
+            assert!(install_into(&slot, expected));
+            for other in ["mixed", "low31", "low32"] {
+                assert_eq!(install_into(&slot, other), expected == other);
+            }
+            assert_eq!(slot.get(), Some(&expected));
+        }
+    }
+
+    #[test]
+    fn capabilities_reject_incompatible_selections() {
+        use crate::matches_selection as supports;
+        let arm = cfg!(target_arch = "aarch64");
+        let x86 = cfg!(target_arch = "x86");
+        assert_eq!(supports("i386", "native"), x86);
+        assert!(!supports("i386", "low31"));
+        assert_eq!(supports("x86_64", "native"), !x86 && !arm);
+        assert_eq!(supports("x86_64", "mixed"), arm);
+        assert_eq!(supports("aarch64", "mixed"), arm);
+        assert!(!supports("aarch64", "native"));
+        for target in ["wow64", "dual"] {
+            assert_eq!(supports(target, "mixed"), !x86);
+            assert!(!supports(target, "native"));
+        }
+        for memory in ["low31", "low32"] {
+            for target in ["x86_64", "dual", "wow64"] {
+                assert_eq!(supports(target, memory), !x86);
+            }
+            assert_eq!(supports("aarch64", memory), arm);
+            assert!(!supports("unknown", memory));
+        }
+        assert!(!supports("dual", "unknown"));
+    }
+}
+
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __winelib_native_vec {
@@ -157,7 +245,7 @@ pub mod native {
         Vec::new()
     }
 
-    #[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
+    #[cfg(winelib_target = "dual")]
     pub use crate::low::stats::{
         memory_stats_enabled, report_memory_stats, report_memory_stats_if_enabled, MemoryScope,
         MemoryStats,

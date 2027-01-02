@@ -4,14 +4,14 @@ use std::{fs, path::Path, process::Command};
 #[test]
 #[ignore = "requires a runtime Wine loader and the isolated runner"]
 fn unix_and_winsock_share_a_process() {
-    check("x86_64", 64);
+    check("win64", 64);
 }
 
 #[cfg(not(target_os = "macos"))]
 #[test]
 #[ignore = "requires Linux i686 Rust std, multilib and a 32-bit runtime Wine loader"]
 fn i386_unix_and_winsock_share_a_process() {
-    check("i386", 32);
+    check("win32", 32);
 }
 
 fn check(arch: &str, bits: usize) {
@@ -20,7 +20,7 @@ fn check(arch: &str, bits: usize) {
         std::env::temp_dir().join(format!("winelib-sockets-{arch}-{}", std::process::id()));
     fs::create_dir(&target).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_cargo-winelib"))
-        .args(["run", "--target", arch, "--frozen", "--manifest-path"])
+        .args(["run", "--abi", arch, "--frozen", "--manifest-path"])
         .arg(dir.join("Cargo.toml"))
         .env("CARGO_TARGET_DIR", &target)
         .output()

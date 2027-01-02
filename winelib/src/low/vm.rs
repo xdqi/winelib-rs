@@ -73,16 +73,12 @@ fn checked_limit_for(limit: usize, max: usize, low31: bool) -> Result<usize> {
 }
 
 pub(super) fn checked_limit(limit: usize) -> Result<usize> {
-    let max = if cfg!(all(
-        target_arch = "aarch64",
-        winelib_memory = "mixed",
-        not(winelib_target = "wow64")
-    )) {
+    let max = if cfg!(target_arch = "aarch64") && crate::memory::policy() == Some("mixed") {
         WIN64_USER_LIMIT
     } else {
         u32::MAX as usize
     };
-    checked_limit_for(limit, max, cfg!(winelib_memory = "low31"))
+    checked_limit_for(limit, max, crate::memory::policy() == Some("low31"))
 }
 
 impl Vm {

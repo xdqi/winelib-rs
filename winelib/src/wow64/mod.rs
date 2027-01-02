@@ -1,6 +1,6 @@
 //! Call 32-bit Windows code from a 64-bit Linux application.
 //!
-//! **Requires `WINELIB_TARGET=wow64` and the `wow64` feature.** The generated
+//! In a `wow64` or `dual` application, the generated
 //! PE32 bridge calls the DLL synchronously on the invoking Wine thread. A
 //! callback can re-enter Rust on that thread before the original call returns.
 //! Rust still has 64-bit pointers. The bridge does not walk or relocate data.
@@ -361,8 +361,8 @@ fn limits(laa: u32) -> Option<(usize, usize)> {
         || info.highest < info.lowest
         || info.highest > u32::MAX as usize
         || laa != u32::from(info.highest > i32::MAX as usize)
-        || (cfg!(winelib_memory = "low31") && laa != 0)
-        || (cfg!(winelib_memory = "low32") && laa != 1)
+        || (crate::memory::policy() == Some("low31") && laa != 0)
+        || (crate::memory::policy() == Some("low32") && laa != 1)
     {
         return None;
     }
@@ -411,6 +411,9 @@ pub unsafe fn start<T: MainResult>(
     count: u32,
     main: fn() -> T,
 ) -> i32 {
+    if !thread::set_backend(crate::Backend::Wow64) {
+        return INVALID;
+    }
     unsafe { start_closure(data, tag, count, main) }
 }
 
@@ -436,15 +439,14 @@ pub(crate) unsafe fn start_closure<T: MainResult>(
         || count == 0
         || h.control == 0
         || !check_tid(h.windows_tid)
-        || !thread::begin(h.windows_tid)
+        || !thread::begin(h.windows_tid, create)
     {
         return INVALID;
     }
     let Some((lowest, highest)) = limits(h.laa) else {
         return INVALID;
     };
-    #[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
-    if !crate::image::verify(highest) {
+    if crate::memory::low_limit().is_some() && !crate::image::verify(highest) {
         return INVALID;
     }
     let table = args.add(1).cast::<u32>();
@@ -500,13 +502,7 @@ pub(crate) unsafe fn peek_pe64_is_aarch64(data: *mut c_void) -> Option<bool> {
 
 /// # Safety
 /// Called only by Wine with a live startup packet from the matching PE64 bridge.
-#[cfg(any(
-    all(
-        winelib_target = "x86_64",
-        any(target_os = "macos", target_arch = "aarch64")
-    ),
-    all(target_os = "macos", winelib_target = "dual")
-))]
+#[cfg(any(target_os = "macos", target_arch = "aarch64"))]
 #[doc(hidden)]
 pub unsafe fn start_pe64<T: MainResult>(
     data: *mut c_void,
@@ -514,12 +510,15 @@ pub unsafe fn start_pe64<T: MainResult>(
     count: u32,
     main: fn() -> T,
 ) -> i32 {
+    if !thread::set_backend(crate::Backend::Win64) {
+        return INVALID;
+    }
     unsafe { start_pe64_closure(data, tag, count, false, main) }
 }
 
 /// # Safety
 /// Called only by Wine with a live startup packet from the matching pure ARM64 PE64 bridge.
-#[cfg(all(target_arch = "aarch64", winelib_target = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 #[doc(hidden)]
 pub unsafe fn start_aarch64<T: MainResult>(
     data: *mut c_void,
@@ -527,6 +526,9 @@ pub unsafe fn start_aarch64<T: MainResult>(
     count: u32,
     main: fn() -> T,
 ) -> i32 {
+    if !thread::set_backend(crate::Backend::Aarch64) {
+        return INVALID;
+    }
     unsafe { start_pe64_closure(data, tag, count, true, main) }
 }
 
@@ -564,24 +566,22 @@ pub(crate) unsafe fn start_pe64_closure<T: MainResult>(
         || count == 0
         || h.control == 0
         || !check_tid(h.windows_tid)
-        || !thread::begin(h.windows_tid)
+        || !thread::begin(h.windows_tid, create)
     {
         return INVALID;
     }
     let Some((lowest, highest)) = limits_pe64() else {
         return INVALID;
     };
-    #[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
-    let limit = {
-        let limit = if cfg!(winelib_memory = "low31") {
-            i32::MAX as usize
-        } else {
-            u32::MAX as usize
-        };
+    let allocation_range = if let Some(limit) = crate::memory::low_limit() {
         if !crate::image::verify(limit) {
             return INVALID;
         }
-        limit
+        Some((0x10000, limit))
+    } else if cfg!(target_arch = "aarch64") {
+        Some((lowest, highest))
+    } else {
+        None
     };
     let table = args.add(1).cast::<u64>();
     let dispatchers: std::vec::Vec<_> = (0..count as usize)
@@ -619,15 +619,11 @@ pub(crate) unsafe fn start_pe64_closure<T: MainResult>(
     {
         return INVALID;
     }
-    #[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
-    if let Err(error) = crate::low::init(0x10000, limit) {
-        eprintln!("winelib: PE64 allocation initialization: {error}");
-        return STATUS_UNSUCCESSFUL;
-    }
-    #[cfg(all(target_arch = "aarch64", winelib_memory = "mixed"))]
-    if let Err(error) = crate::low::init(lowest, highest) {
-        eprintln!("winelib: PE64 allocation initialization: {error}");
-        return STATUS_UNSUCCESSFUL;
+    if let Some((base, limit)) = allocation_range {
+        if let Err(error) = crate::low::init(base, limit) {
+            eprintln!("winelib: PE64 allocation initialization: {error}");
+            return STATUS_UNSUCCESSFUL;
+        }
     }
     if INSTANCE
         .set(Instance {

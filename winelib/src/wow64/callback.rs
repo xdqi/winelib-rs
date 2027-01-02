@@ -647,32 +647,35 @@ fn bind_adapters(sec: Section, mut entries: Vec<Entry>, n: usize) -> Option<Vec<
     Some(entries)
 }
 
-#[cfg(any(
-    winelib_target = "wow64",
-    winelib_target = "dual",
-    all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
-))]
-fn validate(
-    sec: Section,
+fn validate_rows(
     manifest: &[u8],
     n: usize,
     guest: RangeInclusive<usize>,
+    is_pe64: bool,
+    info_at: impl Fn(usize) -> Descriptor,
 ) -> Option<Vec<Entry>> {
     let mut entries = Vec::<Entry>::new();
     entries.try_reserve_exact(n).ok()?;
-    let (rows, addresses) = manifest.split_at_checked(n * (wire::SIZE + 4))?;
-    if addresses.len() != n * 4 {
+    let width = if is_pe64 { 8 } else { 4 };
+    let row_width = wire::SIZE + width;
+    let (rows, addresses) = manifest.split_at_checked(n * row_width)?;
+    if addresses.len() != n * width {
         return None;
     }
-    let (rows, _) = rows.as_chunks::<{ wire::SIZE + 4 }>();
-    for (i, row) in rows.iter().enumerate() {
-        let info = unsafe { *linked::<Descriptor>(sec.cb_start, i) };
-        let address = u64::from(u32::from_le_bytes(row[wire::SIZE..].try_into().ok()?));
+    for (i, row) in rows.chunks_exact(row_width).enumerate() {
+        let info = info_at(i);
+        let address_row = addresses.get(width * i..width * (i + 1))?;
+        let bytes = &row[wire::SIZE..];
+        let address = if is_pe64 {
+            u64::from_le_bytes(bytes.try_into().ok()?)
+        } else {
+            u64::from(u32::from_le_bytes(bytes.try_into().ok()?))
+        };
         if !info.valid()
             || info.0 != row[..wire::SIZE]
-            || row[wire::SIZE..] != addresses[4 * i..4 * i + 4]
+            || bytes != address_row
+            || (address != 0 && !guest.contains(&usize::try_from(address).ok()?))
             || (info == Descriptor::ANCHOR) != (address == 0)
-            || (address != 0 && !guest.contains(&(address as usize)))
             || entries
                 .iter()
                 .any(|e| e.info.id() == info.id() || e.address == address)
@@ -685,70 +688,22 @@ fn validate(
             adapter: None,
         });
     }
-    bind_adapters(sec, entries, n)
+    Some(entries)
 }
 
-#[cfg(any(
-    all(
-        winelib_target = "x86_64",
-        any(target_os = "macos", target_arch = "aarch64")
-    ),
-    all(target_os = "macos", winelib_target = "dual"),
-    all(
-        target_arch = "aarch64",
-        any(winelib_target = "aarch64", winelib_target = "dual")
-    )
-))]
-fn validate_pe64(
-    sec: Section,
-    manifest: &[u8],
-    n: usize,
-    guest: RangeInclusive<usize>,
-) -> Option<Vec<Entry>> {
-    let mut entries = Vec::<Entry>::new();
-    entries.try_reserve_exact(n).ok()?;
-    let (rows, addresses) = manifest.split_at_checked(n * (wire::SIZE + 8))?;
-    if addresses.len() != n * 8 {
-        return None;
-    }
-    let (rows, _) = rows.as_chunks::<{ wire::SIZE + 8 }>();
-    for (i, row) in rows.iter().enumerate() {
-        let info = unsafe { *linked::<Descriptor>(sec.cb_start, i) };
-        let address = u64::from_le_bytes(row[wire::SIZE..].try_into().ok()?);
-        if !info.valid()
-            || info.0 != row[..wire::SIZE]
-            || row[wire::SIZE..] != addresses[8 * i..8 * i + 8]
-            || (info == Descriptor::ANCHOR) != (address == 0)
-            || (address != 0 && !usize::try_from(address).is_ok_and(|a| guest.contains(&a)))
-            || entries
-                .iter()
-                .any(|e| e.info.id() == info.id() || e.address == address)
-        {
-            return None;
-        }
-        entries.push(Entry {
-            info,
-            address,
-            adapter: None,
-        });
-    }
-    bind_adapters(sec, entries, n)
-}
-
-type Check = fn(Section, &[u8], usize, RangeInclusive<usize>) -> Option<Vec<Entry>>;
-
-#[allow(clippy::too_many_arguments)]
 unsafe fn init_with(
     sec: Section,
     is_pe64: bool,
     address: u64,
-    align: u64,
-    expected: [u32; 4],
-    n: usize,
     lowest: usize,
     highest: usize,
-    check: Check,
 ) -> bool {
+    let Some(n) = count(sec) else { return false };
+    let (align, expected) = if is_pe64 {
+        (8, wire::header_64(n))
+    } else {
+        (4, wire::header(n))
+    };
     let guest = lowest..=highest;
     let Ok(start) = usize::try_from(address) else {
         return false;
@@ -768,7 +723,12 @@ unsafe fn init_with(
         return false;
     }
     let data = unsafe { core::slice::from_raw_parts(base.add(16), expected[1] as usize - 16) };
-    check(sec, data, n, guest).is_some_and(|entries| {
+    // count checked the linked section extent and alignment before reading rows.
+    validate_rows(data, n, guest, is_pe64, |i| unsafe {
+        *linked::<Descriptor>(sec.cb_start, i)
+    })
+    .and_then(|entries| bind_adapters(sec, entries, n))
+    .is_some_and(|entries| {
         TABLE
             .set(Table {
                 cb_start: sec.cb_start.addr(),
@@ -789,19 +749,13 @@ unsafe fn init_with(
     all(doc, not(doctest), feature = "wow64", target_arch = "x86_64")
 ))]
 pub(super) unsafe fn init(address: u32, lowest: usize, highest: usize) -> bool {
-    let sec = sec_pe32::section();
-    let Some(n) = count(sec) else { return false };
     unsafe {
         init_with(
-            sec,
+            sec_pe32::section(),
             false,
             u64::from(address),
-            4,
-            wire::header(n),
-            n,
             lowest,
             highest,
-            validate,
         )
     }
 }
@@ -817,21 +771,7 @@ pub(super) unsafe fn init(address: u32, lowest: usize, highest: usize) -> bool {
     all(target_arch = "aarch64", winelib_target = "dual")
 ))]
 pub(super) unsafe fn init_pe64(address: u64, lowest: usize, highest: usize) -> bool {
-    let sec = sec_pe64::section();
-    let Some(n) = count(sec) else { return false };
-    unsafe {
-        init_with(
-            sec,
-            true,
-            address,
-            8,
-            wire::header_64(n),
-            n,
-            lowest,
-            highest,
-            validate_pe64,
-        )
-    }
+    unsafe { init_with(sec_pe64::section(), true, address, lowest, highest) }
 }
 
 /// SAFETY: the paired pure ARM64 (`aarch64`) PE64 bridge supplies its checked,
@@ -841,21 +781,7 @@ pub(super) unsafe fn init_pe64(address: u64, lowest: usize, highest: usize) -> b
     any(winelib_target = "aarch64", winelib_target = "dual")
 ))]
 pub(super) unsafe fn init_aarch64(address: u64, lowest: usize, highest: usize) -> bool {
-    let sec = sec_aarch64::section();
-    let Some(n) = count(sec) else { return false };
-    unsafe {
-        init_with(
-            sec,
-            true,
-            address,
-            8,
-            wire::header_64(n),
-            n,
-            lowest,
-            highest,
-            validate_pe64,
-        )
-    }
+    unsafe { init_with(sec_aarch64::section(), true, address, lowest, highest) }
 }
 
 /// SAFETY: the current Wine thread has resumed its live app stack. `data`
@@ -927,6 +853,29 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn descriptor(name: &str) -> Descriptor {
+        let descriptor = Descriptor::new(name, "fn()", kind::U32, &[]);
+        assert!(descriptor.valid());
+        descriptor
+    }
+
+    fn check_rows(
+        rows: &[(Descriptor, u64)],
+        guest: RangeInclusive<usize>,
+        width: usize,
+    ) -> Option<Vec<u64>> {
+        let mut bytes = Vec::new();
+        for (info, address) in rows {
+            bytes.extend_from_slice(&info.0);
+            bytes.extend_from_slice(&address.to_le_bytes()[..width]);
+        }
+        for (_, address) in rows {
+            bytes.extend_from_slice(&address.to_le_bytes()[..width]);
+        }
+        validate_rows(&bytes, rows.len(), guest, width == 8, |i| rows[i].0)
+            .map(|entries| entries.iter().map(|e| e.address).collect())
+    }
 
     #[winelib_macros::pe64_callback]
     fn first() -> u32 {
@@ -1066,5 +1015,73 @@ mod tests {
         let ret = unsafe { adapter.invoke.unwrap()(adapter.info, Some(&words)) };
         assert_eq!(ret, Some(rw_ptr.addr() as u64));
         assert_eq!(output, 100);
+    }
+
+    #[test]
+    fn pe32_rows_validate_bounds_and_reject_bad_entries() {
+        let a = descriptor("pe32_a");
+        let b = descriptor("pe32_b");
+        let guest = 0x1000..=0xffff_fffeusize;
+        assert_eq!(
+            check_rows(
+                &[(a, 0x1000), (b, 0xffff_fffe), (Descriptor::ANCHOR, 0)],
+                guest.clone(),
+                4
+            ),
+            Some(vec![0x1000, 0xffff_fffe, 0])
+        );
+        assert!(check_rows(&[(a, 0xfff)], guest.clone(), 4).is_none());
+        assert!(check_rows(&[(a, 0xffff_ffff)], guest.clone(), 4).is_none());
+        assert!(check_rows(&[(Descriptor::ANCHOR, 0x1000)], guest.clone(), 4).is_none());
+        assert!(check_rows(&[(a, 0)], 0..=0x7fff, 4).is_none());
+        assert!(check_rows(&[(a, 0x1000), (a, 0x2000)], 0..=usize::MAX, 4).is_none());
+        assert!(check_rows(&[(a, 0x1000), (b, 0x1000)], 0..=usize::MAX, 4).is_none());
+        let bad = Descriptor::new("pe32_bad", "fn()", kind::F64 + 1, &[]);
+        assert!(check_rows(&[(bad, 0x1000)], 0..=usize::MAX, 4).is_none());
+        assert_eq!(
+            check_rows(&[(a, u32::MAX.into())], 0..=usize::MAX, 4),
+            Some(vec![u32::MAX.into()])
+        );
+    }
+
+    #[test]
+    fn pe64_rows_validate_wide_addresses_and_bounds() {
+        let a = descriptor("pe64_a");
+        let wide = 0x1_2345_6789u64;
+        let high = 0x7fff_ffff_ffffusize;
+        let guest = 0x1000..=high;
+        assert_eq!(check_rows(&[(a, wide)], guest.clone(), 8), Some(vec![wide]));
+        assert_eq!(
+            check_rows(&[(a, high as u64)], guest.clone(), 8),
+            Some(vec![high as u64])
+        );
+        assert!(check_rows(&[(a, 0xfff)], guest.clone(), 8).is_none());
+        assert!(check_rows(&[(a, high as u64 + 1)], guest.clone(), 8).is_none());
+        assert!(check_rows(&[(a, wide)], 0x1000..=0xffff_ffff, 8).is_none());
+        assert!(check_rows(&[(Descriptor::ANCHOR, wide)], guest.clone(), 8).is_none());
+        assert!(check_rows(&[(a, 0)], 0..=high, 8).is_none());
+    }
+
+    #[test]
+    fn rows_reject_manifest_and_descriptor_mismatches() {
+        let a = descriptor("shape_a");
+        let b = descriptor("shape_b");
+        for width in [4usize, 8] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&a.0);
+            bytes.extend_from_slice(&0x1000u64.to_le_bytes()[..width]);
+            let address = bytes[wire::SIZE..].to_vec();
+            bytes.extend_from_slice(&address);
+            let guest = 0x1000..=0x2000;
+            assert!(validate_rows(&bytes, 1, guest.clone(), width == 8, |_| a).is_some());
+            assert!(validate_rows(&bytes, 1, guest.clone(), width == 8, |_| b).is_none());
+            let mut trailing = bytes.clone();
+            trailing.push(0);
+            assert!(validate_rows(&trailing, 1, guest.clone(), width == 8, |_| a).is_none());
+            let mut table_mismatch = bytes.clone();
+            let index = table_mismatch.len() - width;
+            table_mismatch[index] ^= 1;
+            assert!(validate_rows(&table_mismatch, 1, guest, width == 8, |_| a).is_none());
+        }
     }
 }

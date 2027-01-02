@@ -1,7 +1,7 @@
 //! Scaffold standalone Winelib Cargo projects.
 //!
 //! `cargo winelib new <name>` writes a small project that depends on the
-//! published `winelib` and `winelib-bindgen` crates. Generation is local and
+//! `winelib` and `winelib-bindgen` crates. Generation is local and
 //! offline: it never fetches packages, runs Cargo or overwrites an existing
 //! destination.
 
@@ -41,15 +41,15 @@ Arguments:
   <name>    Package name, or a destination path whose final component is the package name
 
 Options:
-  --template <name>   native (default), single-elf, wow64, dual, dll, callback, or com
-  --target <abi>      x86_64, aarch64, i386, wow64, or dual (dll, callback and com require x86_64)
-  --memory <policy>   native, mixed, low31, or low32 (written to .cargo/config.toml)
-  --single-elf        Package the generated project as one executable
+  --template <name>   native (default), single-file, wow64, dual, dll, callback, or com
+  --abi <abi>         win64, arm64, win32, wow64, or dual (dll, callback and com require win64)
+  --memory <policy>   native, mixed, low31, or low32 (written to Cargo.toml)
+  --single-file       Package the generated project as one executable
   --path <dir>        Destination directory (default: ./<name>)
   --list              List available templates
   -h, --help          Print this help
 
-The generated project uses the published winelib and winelib-bindgen versions
+The generated project uses the winelib and winelib-bindgen versions
 matching this CLI. It is never written into an existing destination.";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -57,9 +57,9 @@ struct Request {
     name: String,
     path: Option<String>,
     template: Option<String>,
-    target: Option<String>,
+    abi: Option<String>,
     memory: Option<String>,
-    single_elf: bool,
+    single_file: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -69,90 +69,50 @@ enum Command {
     New(Request),
 }
 
-fn option_value(
-    args: &[String],
-    index: &mut usize,
-    inline: Option<&str>,
-    flag: &str,
-) -> Result<String, String> {
-    if let Some(value) = inline {
-        return if value.is_empty() {
-            Err(format!("missing value for {flag}"))
-        } else {
-            Ok(value.to_owned())
-        };
-    }
-    *index += 1;
-    args.get(*index)
-        .cloned()
-        .ok_or_else(|| format!("missing value for {flag}"))
-}
-
-fn set_once(slot: &mut Option<String>, value: String, flag: &str) -> Result<(), String> {
-    if slot.replace(value).is_some() {
-        Err(format!("duplicate {flag}"))
-    } else {
-        Ok(())
-    }
-}
-
 fn parse(args: &[String]) -> Result<Command, String> {
-    let mut request = Request {
-        name: String::new(),
-        path: None,
-        template: None,
-        target: None,
-        memory: None,
-        single_elf: false,
+    use clap::{
+        error::{ContextKind, ErrorKind},
+        Arg,
     };
-    let mut name = None;
-    let mut command = None;
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        let (flag, inline) = match arg.split_once('=') {
-            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
-            _ => (arg.as_str(), None),
-        };
-        let mut take = |flag: &str| option_value(args, &mut index, inline, flag);
-        match flag {
-            "-h" | "--help" => command = Some(Command::Help),
-            "--list" => command = Some(Command::List),
-            "--single-elf" if inline.is_none() => request.single_elf = true,
-            "--template" => {
-                let value = take(flag)?;
-                set_once(&mut request.template, value, flag)?;
-            }
-            "--target" => {
-                let value = take(flag)?;
-                set_once(&mut request.target, value, flag)?;
-            }
-            "--memory" => {
-                let value = take(flag)?;
-                set_once(&mut request.memory, value, flag)?;
-            }
-            "--path" => {
-                let value = take(flag)?;
-                set_once(&mut request.path, value, flag)?;
-            }
-            _ if inline.is_some() || flag.starts_with('-') => {
-                return Err(format!("unknown option {arg:?}\n\n{HELP}"));
-            }
-            _ => {
-                if let Some(previous) = name.replace(arg.clone()) {
-                    return Err(format!(
-                        "unexpected extra argument {arg:?} after {previous:?}\n\n{HELP}"
-                    ));
+    let mut matches = clap::Command::new("new")
+        .no_binary_name(true)
+        .disable_help_flag(true)
+        .arg(Arg::new("name"))
+        .args(["template", "abi", "memory", "path"].map(|id| Arg::new(id).long(id)))
+        .args(["help", "list", "single-file"].map(crate::cli::flag))
+        .mut_arg("help", |arg| arg.short('h').overrides_with("list"))
+        .try_get_matches_from(args)
+        .map_err(|err| {
+            let arg = err
+                .get(ContextKind::InvalidArg)
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            let reason = match err.kind() {
+                ErrorKind::ArgumentConflict => format!("duplicate {arg}"),
+                ErrorKind::InvalidValue => format!("missing value for {arg}"),
+                ErrorKind::UnknownArgument if !arg.starts_with('-') => {
+                    format!("unexpected extra argument {arg:?}")
                 }
-            }
-        }
-        index += 1;
+                _ => format!("unknown option {arg:?}"),
+            };
+            format!("{reason}\n\n{HELP}")
+        })?;
+    if matches.get_flag("help") {
+        return Ok(Command::Help);
     }
-    if let Some(command) = command {
-        return Ok(command);
+    if matches.get_flag("list") {
+        return Ok(Command::List);
     }
-    request.name = name.ok_or_else(|| format!("missing project name\n\n{HELP}"))?;
-    Ok(Command::New(request))
+    Ok(Command::New(Request {
+        name: matches
+            .remove_one("name")
+            .ok_or_else(|| format!("missing project name\n\n{HELP}"))?,
+        path: matches.remove_one("path"),
+        template: matches.remove_one("template"),
+        abi: matches.remove_one("abi"),
+        memory: matches.remove_one("memory"),
+        single_file: matches.get_flag("single-file"),
+    }))
 }
 
 fn help_error(message: impl Into<String>) -> Box<dyn std::error::Error> {
@@ -164,8 +124,7 @@ struct Plan {
     name: String,
     destination: PathBuf,
     template: &'static str,
-    target: &'static str,
-    single_elf: bool,
+    abi: &'static str,
     files: Vec<templates::GeneratedFile>,
 }
 
@@ -218,54 +177,54 @@ fn plan(request: Request) -> Result<Plan, Box<dyn std::error::Error>> {
                 templates::NAMES.join(", ")
             ))
         })?,
-        None => match request.target.as_deref() {
+        None => match request.abi.as_deref() {
             Some("dual") => ("dual", false),
             Some("wow64") => ("wow64", false),
             _ => ("native", false),
         },
     };
-    let single_elf = template_single || request.single_elf;
-    if template == "dll" && single_elf && cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    let single_file = template_single || request.single_file;
+    if template == "dll" && single_file && cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return Err(help_error(
-            "the native DLL template requires a sidecar directory; omit --single-elf",
+            "the native DLL template requires a sidecar directory; omit --single-file",
         ));
     }
 
-    let target: &'static str = match request.target.as_deref() {
+    let abi: &'static str = match request.abi.as_deref() {
         Some(input) => {
-            let target = match input {
-                "x86_64" => "x86_64",
-                "aarch64" => "aarch64",
-                "i386" => "i386",
+            let abi = match input {
+                "win64" => "win64",
+                "arm64" => "arm64",
+                "win32" => "win32",
                 "wow64" => "wow64",
                 "dual" => "dual",
                 _ => {
                     return Err(help_error(format!(
-                        "unknown target {input:?}; expected x86_64, aarch64, i386, wow64 or dual"
+                        "unknown ABI {input:?}; expected win64, arm64, win32, wow64 or dual"
                     )))
                 }
             };
             let compatible = match template {
-                "wow64" => target == "wow64",
-                "dual" => target == "dual",
-                "dll" | "callback" | "com" => target == "x86_64",
-                _ => matches!(target, "x86_64" | "aarch64" | "i386"),
+                "wow64" => abi == "wow64",
+                "dual" => abi == "dual",
+                "dll" | "callback" | "com" => abi == "win64",
+                _ => matches!(abi, "win64" | "arm64" | "win32"),
             };
             if !compatible {
-                let hint = if template == "single-elf" && matches!(target, "wow64" | "dual") {
-                    format!(" (use --template {target} --single-elf)")
+                let hint = if template == "single-file" && matches!(abi, "wow64" | "dual") {
+                    format!(" (use --template {abi} --single-file)")
                 } else if matches!(template, "dll" | "callback" | "com") {
-                    format!(" (template {template:?} supports only native x86_64)")
+                    format!(" (template {template:?} supports only win64)")
                 } else {
                     String::new()
                 };
                 return Err(help_error(format!(
-                    "template {template:?} is not compatible with target {target:?}{hint}"
+                    "template {template:?} is not compatible with ABI {abi:?}{hint}"
                 )));
             }
-            target
+            abi
         }
-        None => templates::default_target(template),
+        None => templates::default_abi(template),
     };
     if let Some(memory) = request.memory.as_deref() {
         if !matches!(memory, "native" | "mixed" | "low31" | "low32") {
@@ -278,16 +237,15 @@ fn plan(request: Request) -> Result<Plan, Box<dyn std::error::Error>> {
         template,
         &name,
         env!("CARGO_PKG_VERSION"),
-        target,
+        abi,
         request.memory.as_deref(),
-        single_elf,
+        single_file,
     )?;
     Ok(Plan {
         name,
         destination,
         template,
-        target,
-        single_elf,
+        abi,
         files,
     })
 }
@@ -371,9 +329,11 @@ fn create(request: Request) -> crate::Result<()> {
     }
     println!("Next:");
     println!("  cd {}", shell_path(destination));
+    println!(
+        "  # For unreleased builds, set matching local dependency paths first (see README.md)."
+    );
     println!("  cargo fetch");
-    for command in templates::run_commands(plan.template, plan.target, &plan.name, plan.single_elf)
-    {
+    for command in templates::run_commands(plan.template, &plan.name, plan.abi) {
         println!("  {command}");
     }
     Ok(())

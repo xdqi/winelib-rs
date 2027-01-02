@@ -96,16 +96,13 @@ winelib-bindgen = {{ path = {:?} }}
             .env("CARGO_NET_OFFLINE", "true")
             .args([
                 "build",
-                "--target",
+                "--abi",
                 "wow64",
                 "--memory",
                 "mixed",
                 "--release",
-                if laa {
-                    "--large-address-aware"
-                } else {
-                    "--no-large-address-aware"
-                },
+                "--laa",
+                if laa { "on" } else { "off" },
                 "--dll",
             ])
             .arg(&dll)

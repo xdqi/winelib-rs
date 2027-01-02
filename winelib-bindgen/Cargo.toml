@@ -13,6 +13,7 @@ categories = ["development-tools::ffi"]
 exclude = ["/tests/"]
 
 [dependencies]
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 windows-bindgen = "=0.104.0"
 windows-metadata = { version = "=0.102.0", features = ["writer"] }
 syn = { version = "2", features = ["full", "visit-mut", "extra-traits"] }

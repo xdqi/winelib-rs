@@ -8,7 +8,6 @@ mod vm;
 
 use crate::{Error, Result};
 use std::alloc::Layout;
-#[cfg(any(test, winelib_memory = "low31", winelib_memory = "low32"))]
 use std::alloc::{GlobalAlloc, System};
 use std::ptr;
 use std::sync::{
@@ -40,16 +39,6 @@ fn install(vm: Vm) -> Result<()> {
 }
 
 /// Allocate a whole region, without allocator metadata (for guarded stacks).
-#[cfg(any(
-    test,
-    winelib_memory = "low31",
-    winelib_memory = "low32",
-    all(
-        target_arch = "aarch64",
-        winelib_memory = "mixed",
-        not(winelib_target = "wow64")
-    )
-))]
 pub(crate) fn map(bytes: usize) -> Result<*mut u8> {
     let vm = VM.get().ok_or(Error::AllocationFailed)?;
     let _error = vm.preserve();
@@ -72,7 +61,6 @@ pub(crate) unsafe fn release(base: *mut u8) -> bool {
 // thread or new size. A live block and its prefix always move together.
 #[derive(Clone, Copy)]
 enum Origin {
-    #[cfg(any(test, winelib_memory = "low31", winelib_memory = "low32"))]
     System,
     Heap(*mut u8),
     Mapping(*mut u8),
@@ -121,12 +109,10 @@ unsafe fn publish_mapping(base: *mut u8, offset: usize, origin: Origin, bytes: u
     data
 }
 
-#[cfg(any(test, winelib_memory = "low31", winelib_memory = "low32"))]
 fn low_kind(origin: Origin) -> Option<stats::Kind> {
     match origin {
         Origin::Heap(_) => Some(stats::Kind::Heap),
         Origin::Mapping(_) => Some(stats::Kind::Direct),
-        #[cfg(any(test, winelib_memory = "low31", winelib_memory = "low32"))]
         Origin::System => None,
     }
 }
@@ -206,7 +192,6 @@ unsafe fn free_raw(ptr: *mut u8, _layout: Layout) -> Freed {
     // SAFETY: read the prefix exactly once before handing the storage back.
     let origin = unsafe { ptr.cast::<Origin>().sub(1).read() };
     match origin {
-        #[cfg(any(test, winelib_memory = "low31", winelib_memory = "low32"))]
         Origin::System => {
             let Some((storage, offset)) = prefixed(_layout) else {
                 crate::fatal(format_args!("invalid global deallocation layout"));
@@ -256,10 +241,8 @@ pub(crate) unsafe fn deallocate(ptr: *mut u8, layout: Layout) {
 }
 
 /// Global allocator for constrained `low31`/`low32` applications.
-#[cfg(any(test, winelib_memory = "low31", winelib_memory = "low32"))]
 pub struct Global;
 
-#[cfg(any(test, winelib_memory = "low31", winelib_memory = "low32"))]
 impl Global {
     fn allocate(layout: Layout, zeroed: bool, low: bool) -> *mut u8 {
         if low {
@@ -286,7 +269,6 @@ impl Global {
 
 // SAFETY: only a fresh allocation consults the dispatch scope. Allocation
 // metadata is private, precedes the payload and remains valid until free.
-#[cfg(any(test, winelib_memory = "low31", winelib_memory = "low32"))]
 unsafe impl GlobalAlloc for Global {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         Self::allocate(layout, false, crate::thread::active())

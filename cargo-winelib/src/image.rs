@@ -218,7 +218,7 @@ fn validate_macho(file: &Path, selection: Selection, single: bool) -> Result<()>
 
     if let Some(base) = selection.base() {
         if !single {
-            return Err("constrained Mach-O images require --single-elf".into());
+            return Err("constrained Mach-O images require --single-file".into());
         }
         let ceiling = if selection.memory == "low31" {
             1u64 << 31
@@ -488,6 +488,9 @@ pub fn launcher(stage: &Path, app: &Path, exe: &str, selection: Selection) -> Re
     } else if wow64 || dual {
         files.push(format!("i386-windows/{exe}"));
         files.extend(collect_extra("i386-windows", true)?);
+        if dual {
+            files.extend(collect_extra("x86_64-windows", false)?);
+        }
     }
     write_config(stage, app, config, files, false)?;
     fs::write(stage.join("launch.c"), include_str!("launch.c"))?;

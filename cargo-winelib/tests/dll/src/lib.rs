@@ -542,7 +542,7 @@ fn main() -> i32 {
         println!(
             "dynamic DLL checks passed ({}-bit, {})",
             usize::BITS,
-            winelib::WINELIB_MEMORY
+            env!("WINELIB_APP_MEMORY")
         );
         0
     })

@@ -19,6 +19,15 @@ checksums after every pair of isolated runs. It tests native i386 and both dual
 backends (sidecar and single ELF). The app assertions check Wine thread identity
 or the selected backend. This is not an ARM64, macOS or Windows hardware test.
 
+On Apple Silicon with Rosetta and the x86-64 Rust standard library installed,
+set the Cargo target for nested builds as well as the outer test command:
+
+```sh
+export CARGO_BUILD_TARGET=x86_64-apple-darwin
+cargo test --locked --workspace --all-features
+cargo test --locked -p cargo-winelib --test dual -- dual_bundle_mixed_laa dual_single_elf_mixed_laa --ignored --test-threads=1
+```
+
 ## Documentation and packaging
 
 ```sh
@@ -105,7 +114,7 @@ for that row. See the [validation matrix](com-validation.md) for details.
 ### Dual-target integration
 
 `cargo test --locked -p cargo-winelib --test dual -- --ignored --test-threads=2`
-exercises `--target dual` in both default `app/` bundles and `--single-elf`
+exercises `--abi dual` in both default `app/` bundles and `--single-file`
 binaries across `mixed` (LAA on/off), `low31` and `low32`. The full suite
 requires new WoW64, MinGW, Windows x86-64 and i686 Rust targets, OpenSSL
 development headers (for `low31`/`low32`), and the isolated Linux runner.
@@ -121,7 +130,7 @@ This is in-process COM, not apartment marshaling.
 
 ### Experimental WoW64 round trip
 
-This [paired release test](../cargo-winelib/tests/wow64_gates.rs) is separate from `cargo winelib --target i386`. It runs a **PE32** executable and builtin DLL paired with an **ELF64** Rust library under new WoW64. It does not build an ELF32 application or require an i686 Linux Rust target.
+This [paired release test](../cargo-winelib/tests/wow64_gates.rs) is separate from `cargo winelib --abi win32`. It runs a **PE32** executable and builtin DLL paired with an **ELF64** Rust library under new WoW64. It does not build an ELF32 application or require an i686 Linux Rust target.
 
 The script uses the same `wow64_app()` generator, packager, allocator and static callbacks as a downstream application. If the locked dependencies are not cached, run `cargo fetch --locked` from the workspace root first.
 

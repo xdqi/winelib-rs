@@ -303,7 +303,6 @@ pub(crate) fn record_dealloc(kind: Kind, bytes: usize, mapped: usize, released: 
     }
 }
 
-#[cfg(any(test, winelib_memory = "low31", winelib_memory = "low32"))]
 pub(crate) fn record_realloc(
     old_kind: Kind,
     old_bytes: usize,
@@ -344,7 +343,6 @@ pub(crate) fn record_realloc(
     }
 }
 
-#[cfg(any(test, winelib_memory = "low31", winelib_memory = "low32"))]
 pub(crate) fn record_realloc_failure() {
     if ACTIVE.load(Relaxed) {
         REALLOCATION_FAILURES.fetch_add(1, Relaxed);

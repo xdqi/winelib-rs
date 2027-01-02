@@ -18,6 +18,8 @@ const RESERVED_MODULES: &[&str] = &[
     "IS_WIN32",
     "IS_AARCH64",
     "POINTER_WIDTH",
+    "TARGET",
+    "MEMORY",
     "on_win64",
     "on_win32",
     "on_aarch64",
@@ -225,6 +227,8 @@ pub mod win64 {
     pub const IS_WIN32: bool = false;
     pub const IS_AARCH64: bool = false;
     pub const POINTER_WIDTH: usize = 64;
+    pub const TARGET: &str = env!("WINELIB_APP_TARGET");
+    pub const MEMORY: &str = env!("WINELIB_APP_MEMORY");
     pub use ::winelib::__winelib_keep as on_win64;
     pub use ::winelib::__winelib_drop as on_win32;
     pub use ::winelib::__winelib_drop as on_aarch64;
@@ -263,6 +267,8 @@ pub mod win64 {{
     pub const IS_WIN32: bool = false;
     pub const IS_AARCH64: bool = false;
     pub const POINTER_WIDTH: usize = 64;
+    pub const TARGET: &str = env!("WINELIB_APP_TARGET");
+    pub const MEMORY: &str = env!("WINELIB_APP_MEMORY");
     pub use ::winelib::__winelib_keep as on_win64;
     pub use ::winelib::__winelib_drop as on_win32;
     pub use ::winelib::__winelib_drop as on_aarch64;
@@ -308,6 +314,8 @@ pub mod aarch64 {{
     pub const IS_WIN32: bool = false;
     pub const IS_AARCH64: bool = true;
     pub const POINTER_WIDTH: usize = 64;
+    pub const TARGET: &str = env!("WINELIB_APP_TARGET");
+    pub const MEMORY: &str = env!("WINELIB_APP_MEMORY");
     pub use ::winelib::__winelib_drop as on_win64;
     pub use ::winelib::__winelib_drop as on_win32;
     pub use ::winelib::__winelib_keep as on_aarch64;
@@ -345,6 +353,8 @@ pub mod win32 {
     pub const IS_WIN32: bool = true;
     pub const IS_AARCH64: bool = false;
     pub const POINTER_WIDTH: usize = 32;
+    pub const TARGET: &str = env!("WINELIB_APP_TARGET");
+    pub const MEMORY: &str = env!("WINELIB_APP_MEMORY");
     pub use ::winelib::__winelib_drop as on_win64;
     pub use ::winelib::__winelib_keep as on_win32;
     pub use ::winelib::__winelib_drop as on_aarch64;
@@ -375,6 +385,8 @@ pub mod win32 {
     pub const IS_WIN32: bool = true;
     pub const IS_AARCH64: bool = false;
     pub const POINTER_WIDTH: usize = 32;
+    pub const TARGET: &str = env!("WINELIB_APP_TARGET");
+    pub const MEMORY: &str = env!("WINELIB_APP_MEMORY");
     pub use ::winelib::__winelib_drop as on_win64;
     pub use ::winelib::__winelib_keep as on_win32;
     pub use ::winelib::__winelib_drop as on_aarch64;

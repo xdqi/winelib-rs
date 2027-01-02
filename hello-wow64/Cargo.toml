@@ -6,11 +6,14 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[package.metadata.winelib]
+abi = "wow64"
+
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-winelib = { path = "../winelib", features = ["wow64"] }
+winelib = { path = "../winelib" }
 
 [build-dependencies]
 winelib-bindgen = { path = "../winelib-bindgen" }

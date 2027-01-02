@@ -13,7 +13,7 @@ fn test_entry_selects_backends_and_propagates_failure() {
                 "test",
                 "--test",
                 "dual",
-                "--target",
+                "--abi",
                 "dual",
                 "--frozen",
                 "--manifest-path",
@@ -37,14 +37,14 @@ fn test_entry_selects_backends_and_propagates_failure() {
         list.contains("::startup_thread: test") && list.contains("::intentional_failure: test"),
         "{list}"
     );
-    let log = run(&["--all-backends", "--single-elf"], true);
+    let log = run(&["--backend", "all", "--single-file"], true);
     let count = if cfg!(target_arch = "aarch64") { 3 } else { 2 };
     assert_eq!(
         log.matches("1 passed; 0 failed; 1 skipped").count(),
         count,
         "{log}"
     );
-    let isolated_all = run(&["--all-backends", "--isolate", "startup_thread"], true);
+    let isolated_all = run(&["--backend", "all", "--isolate", "startup_thread"], true);
     assert_eq!(
         isolated_all
             .matches("1 passed; 0 failed; 0 skipped")

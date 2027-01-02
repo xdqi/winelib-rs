@@ -29,20 +29,23 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicBool;
 #[cfg(winelib_target = "dual")]
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::{
     cell::Cell,
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::{
-        atomic::{AtomicU32, Ordering},
-        Arc, Condvar, Mutex,
-    },
+    sync::{Arc, Condvar, Mutex, OnceLock},
 };
 
 thread_local! {
     static TID: Cell<u32> = const { Cell::new(0) };
 }
-static STARTUP: AtomicU32 = AtomicU32::new(0);
+// Publish the worker entry together with the thread ID. Only the selected
+// startup path references its imports: a PE-only image has no native thunks.
+struct Startup {
+    tid: u32,
+    create: fn(u32) -> bool,
+}
+static STARTUP: OnceLock<Startup> = OnceLock::new();
 #[cfg(winelib_target = "dual")]
 static BACKEND: AtomicU8 = AtomicU8::new(0);
 
@@ -72,7 +75,7 @@ pub(crate) fn active_backend() -> Option<Backend> {
 
 /// Windows thread ID of the original application entry, not the current caller.
 pub fn startup_thread_id() -> u32 {
-    STARTUP.load(Ordering::Acquire)
+    STARTUP.get().map_or(0, |startup| startup.tid)
 }
 
 pub(crate) fn current() -> u32 {
@@ -82,39 +85,18 @@ pub(crate) fn current() -> u32 {
 #[doc(hidden)]
 pub fn active() -> bool {
     let attached = current() != 0;
-    #[cfg(all(
-        winelib_memory = "native",
-        not(all(target_os = "macos", winelib_target = "x86_64"))
-    ))]
-    {
-        attached
+    #[cfg(winelib_target = "dual")]
+    if !uses_native_stack() {
+        return attached && crate::stack::contains(&[std::hint::black_box(0)]);
     }
-    #[cfg(all(
-        winelib_target = "dual",
-        winelib_memory = "mixed",
-        not(target_arch = "aarch64"),
-        not(target_os = "macos")
-    ))]
-    {
-        attached
-            && (active_backend() == Some(Backend::Win64)
-                || crate::stack::contains(&[std::hint::black_box(0)]))
-    }
-    #[cfg(all(
-        any(
-            not(winelib_memory = "native"),
-            all(target_os = "macos", winelib_target = "x86_64")
-        ),
-        not(all(
-            winelib_target = "dual",
-            winelib_memory = "mixed",
-            not(target_arch = "aarch64"),
-            not(target_os = "macos")
-        ))
-    ))]
-    {
-        attached && crate::stack::contains(&[std::hint::black_box(0)])
-    }
+    attached
+}
+
+#[cfg(winelib_target = "dual")]
+fn uses_native_stack() -> bool {
+    cfg!(all(target_arch = "x86_64", target_os = "linux"))
+        && active_backend() == Some(Backend::Win64)
+        && crate::memory::low_limit().is_none()
 }
 
 #[doc(hidden)]
@@ -195,11 +177,8 @@ pub fn require_aarch64() {
     }
 }
 
-pub(crate) fn begin(tid: u32) -> bool {
-    tid != 0
-        && STARTUP
-            .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+pub(crate) fn begin(tid: u32, create: fn(u32) -> bool) -> bool {
+    tid != 0 && crate::memory::policy().is_some() && STARTUP.set(Startup { tid, create }).is_ok()
 }
 
 fn scope(tid: u32, f: impl FnOnce()) -> bool {
@@ -212,57 +191,12 @@ fn scope(tid: u32, f: impl FnOnce()) -> bool {
         TID.set(0);
         0
     };
-    #[cfg(all(
-        winelib_target = "dual",
-        winelib_memory = "mixed",
-        not(target_arch = "aarch64"),
-        not(target_os = "macos")
-    ))]
-    {
-        if active_backend() == Some(Backend::Win64) {
-            run();
-            return true;
+    #[cfg(winelib_target = "dual")]
+    if !uses_native_stack() {
+        let arm_pe64 = cfg!(target_arch = "aarch64") && active_backend() != Some(Backend::Wow64);
+        if !arm_pe64 && crate::memory::low_limit().is_none() {
+            return crate::stack::run(run) == 0;
         }
-        crate::stack::run(run) == 0
-    }
-    #[cfg(all(
-        winelib_target = "dual",
-        winelib_memory = "mixed",
-        target_arch = "aarch64"
-    ))]
-    {
-        if matches!(active_backend(), Some(Backend::Win64 | Backend::Aarch64)) {
-            let Ok(base) = crate::low::map(crate::stack::MAPPING) else {
-                return false;
-            };
-            // SAFETY: a dedicated mapping, released only after switching back.
-            unsafe {
-                let status = crate::stack::run_on(base, run);
-                crate::low::release(base);
-                return status == 0;
-            }
-        }
-        crate::stack::run(run) == 0
-    }
-    #[cfg(any(
-        all(winelib_target = "wow64", winelib_memory = "mixed"),
-        all(
-            target_os = "macos",
-            any(winelib_target = "x86_64", winelib_target = "dual"),
-            any(winelib_memory = "native", winelib_memory = "mixed")
-        )
-    ))]
-    return crate::stack::run(run) == 0;
-    #[cfg(any(
-        winelib_memory = "low31",
-        winelib_memory = "low32",
-        all(
-            target_arch = "aarch64",
-            winelib_memory = "mixed",
-            any(winelib_target = "x86_64", winelib_target = "aarch64")
-        )
-    ))]
-    {
         let Ok(base) = crate::low::map(crate::stack::MAPPING) else {
             return false;
         };
@@ -270,17 +204,11 @@ fn scope(tid: u32, f: impl FnOnce()) -> bool {
         unsafe {
             let status = crate::stack::run_on(base, run);
             crate::low::release(base);
-            status == 0
+            return status == 0;
         }
     }
-    #[cfg(all(
-        winelib_memory = "native",
-        not(all(target_os = "macos", winelib_target = "x86_64"))
-    ))]
-    {
-        run();
-        true
-    }
+    run();
+    true
 }
 
 pub(crate) fn application<T: MainResult>(main: impl FnOnce() -> T) -> Option<i32> {
@@ -299,13 +227,7 @@ pub(crate) fn application<T: MainResult>(main: impl FnOnce() -> T) -> Option<i32
             worker.wait();
         }
         // Wine may terminate without running the host libc exit handlers.
-        #[cfg(any(
-            winelib_target = "wow64",
-            winelib_target = "dual",
-            target_arch = "aarch64",
-            winelib_memory = "low31",
-            winelib_memory = "low32"
-        ))]
+        #[cfg(winelib_target = "dual")]
         crate::low::stats::report_memory_stats_if_enabled();
     })
     .then_some(exit)
@@ -720,7 +642,10 @@ where
         registry.workers.push(worker.clone());
         worker
     };
-    if !create(worker.id) {
+    if !STARTUP
+        .get()
+        .is_some_and(|startup| (startup.create)(worker.id))
+    {
         worker.publish(Exit::Failed);
         worker.forget();
         return Err(Error::WorkerUnavailable);
@@ -734,58 +659,12 @@ where
     Ok(JoinHandle { worker, result })
 }
 
-#[cfg(any(
-    target_arch = "aarch64",
-    winelib_target = "wow64",
-    all(
-        target_os = "macos",
-        any(winelib_target = "x86_64", winelib_target = "dual")
-    )
-))]
-use crate::wow64::create;
-#[cfg(not(any(
-    target_arch = "aarch64",
-    winelib_target = "wow64",
-    winelib_target = "dual",
-    all(target_os = "macos", winelib_target = "x86_64")
-)))]
-use native::create;
-#[cfg(all(
-    winelib_target = "dual",
-    not(target_arch = "aarch64"),
-    not(target_os = "macos")
-))]
-fn create(id: u32) -> bool {
-    match active_backend() {
-        Some(Backend::Win64) => native::create(id),
-        Some(Backend::Wow64) => crate::wow64::create(id),
-        None => false,
-    }
-}
-#[cfg(not(any(
-    target_arch = "aarch64",
-    winelib_target = "wow64",
-    all(
-        target_os = "macos",
-        any(winelib_target = "x86_64", winelib_target = "dual")
-    )
-)))]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 pub use native::start_native;
-#[cfg(all(
-    winelib_target = "dual",
-    not(target_arch = "aarch64"),
-    not(target_os = "macos")
-))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use native::start_native_closure;
 
-#[cfg(not(any(
-    target_arch = "aarch64",
-    winelib_target = "wow64",
-    all(
-        target_os = "macos",
-        any(winelib_target = "x86_64", winelib_target = "dual")
-    )
-)))]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 mod native {
     use super::*;
     macro_rules! imports {
@@ -854,20 +733,19 @@ mod native {
     /// Only from Wine's application CRT entry on its live startup thread.
     #[doc(hidden)]
     pub unsafe fn start_native<T: MainResult>(main: fn() -> T) -> i32 {
+        #[cfg(winelib_target = "dual")]
+        if !set_backend(Backend::Win64) {
+            return 1;
+        }
         unsafe { start_native_closure(main) }
     }
 
     pub(crate) unsafe fn start_native_closure<T: MainResult>(main: impl FnOnce() -> T) -> i32 {
-        if !begin(unsafe { tid() }) {
+        if !begin(unsafe { tid() }, create) {
             return 1;
         }
-        #[cfg(any(winelib_memory = "low31", winelib_memory = "low32"))]
-        {
-            let limit = if cfg!(winelib_memory = "low31") {
-                i32::MAX as usize
-            } else {
-                u32::MAX as usize
-            };
+        #[cfg(winelib_target = "dual")]
+        if let Some(limit) = crate::memory::low_limit() {
             if !crate::image::verify(limit) || crate::low::init(0x10000, limit).is_err() {
                 eprintln!("winelib: native constrained image or allocator initialization failed");
                 return 1;

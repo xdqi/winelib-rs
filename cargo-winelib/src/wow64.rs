@@ -282,27 +282,23 @@ impl Options {
     }
 
     pub fn validate_for_dual_macos(&self) -> Result<Vec<(&'static str, PathBuf)>> {
-        let mut seen = BTreeSet::new();
-        let mut staged = Vec::with_capacity(self.dlls.len());
-        for path in &self.dlls {
-            let name = check_dll_filename(path, "PE")?;
-            let lower = name.to_ascii_lowercase();
-            if lower == "winelib_bridge.dll" || lower == "winelib_bridge_ec.dll" {
-                return Err(format!("duplicate or reserved DLL name {name}").into());
-            }
-            let subdir = detect_dll_subdir(path)
-                .map_err(|e| format!("{}: {e}", path.display()))?
-                .filter(|subdir| matches!(*subdir, "i386-windows" | "x86_64-windows"))
-                .ok_or_else(|| format!("expected an i386 or x86_64 PE DLL: {}", path.display()))?;
-            if !seen.insert((subdir, lower)) {
-                return Err(format!("duplicate DLL name {name} in {subdir}").into());
-            }
-            staged.push((subdir, path.clone()));
-        }
-        Ok(staged)
+        self.validate_for_dual_x86_64()
+    }
+
+    pub fn validate_for_dual_x86_64(&self) -> Result<Vec<(&'static str, PathBuf)>> {
+        self.validate_dual(false)
     }
 
     pub fn validate_for_dual_arm64(&self) -> Result<Vec<(&'static str, PathBuf)>> {
+        self.validate_dual(true)
+    }
+
+    fn validate_dual(&self, arm64: bool) -> Result<Vec<(&'static str, PathBuf)>> {
+        let expected = if arm64 {
+            "i386, x86_64/ARM64EC, or aarch64"
+        } else {
+            "i386 or x86_64"
+        };
         let mut seen = BTreeSet::new();
         let mut staged = Vec::with_capacity(self.dlls.len());
         for path in &self.dlls {
@@ -313,12 +309,8 @@ impl Options {
             }
             let subdir = detect_dll_subdir(path)
                 .map_err(|e| format!("{}: {e}", path.display()))?
-                .ok_or_else(|| {
-                    format!(
-                        "expected an i386, x86_64/ARM64EC, or aarch64 PE DLL: {}",
-                        path.display()
-                    )
-                })?;
+                .filter(|dir| arm64 || matches!(*dir, "i386-windows" | "x86_64-windows"))
+                .ok_or_else(|| format!("expected an {expected} PE DLL: {}", path.display()))?;
             if !seen.insert((subdir, lower)) {
                 return Err(format!("duplicate DLL name {name} in {subdir}").into());
             }
@@ -446,7 +438,7 @@ impl Tools {
         if !single {
             if selection.base().is_some() {
                 return Err(
-                    "macOS --memory low31/low32 requires --single-elf (dyld relocates dynamic libraries above 4 GiB)"
+                    "macOS --memory low31/low32 requires --single-file (dyld relocates dynamic libraries above 4 GiB)"
                         .into(),
                 );
             }
@@ -636,8 +628,7 @@ fn contents(app: &Path, layout: Layout<'_>) -> Result<String> {
             _ => {}
         }
         let allowed_pe = match layout {
-            Layout::Dual(_) => dir == "i386-windows",
-            Layout::DualMacos => dir == "i386-windows" || dir == "x86_64-windows",
+            Layout::Dual(_) | Layout::DualMacos => dir == "i386-windows" || dir == "x86_64-windows",
             _ => dir == "i386-windows" || dir == "x86_64-windows" || dir == "aarch64-windows",
         };
         let allowed_unix = match layout {
@@ -908,6 +899,11 @@ mod tests {
             fs::create_dir_all(s.join("x86_64-unix")).unwrap();
             fs::write(s.join("launch"), tag).unwrap();
             fs::write(s.join("demo.exe.so"), tag).unwrap();
+            if tag == "v1" {
+                fs::create_dir(s.join("x86_64-windows")).unwrap();
+                fs::write(s.join("x86_64-windows/demo.dll"), tag).unwrap();
+                fs::write(s.join("i386-windows/demo.dll"), tag).unwrap();
+            }
             fs::write(s.join("i386-windows/demo.exe"), tag).unwrap();
             fs::write(s.join("i386-windows/winelib_bridge.dll"), tag).unwrap();
             symlink("../demo.exe.so", s.join("x86_64-unix/winelib_bridge.so")).unwrap();
@@ -922,11 +918,17 @@ mod tests {
         publish_dual(&stage, &app, "demo").unwrap();
         assert_eq!(fs::read_to_string(app.join("demo.exe.so")).unwrap(), "v1");
 
+        let inventory = dual_inventory(&app, "demo.exe.so").unwrap();
+        assert!(inventory.contains("x86_64-windows/demo.dll\n"));
+        assert!(inventory.contains("i386-windows/demo.dll\n"));
         // Unmodified dual bundle can be atomically replaced.
         make_staged("v2");
         publish_dual(&stage, &app, "demo").unwrap();
         assert_eq!(fs::read_to_string(app.join("demo.exe.so")).unwrap(), "v2");
         let _ = fs::remove_dir_all(stage.join("previous"));
+
+        assert!(!app.join("x86_64-windows").exists());
+        assert!(!app.join("i386-windows/demo.dll").exists());
 
         // Tampering with the bridge symlink must fail and preserve the existing bundle.
         fs::remove_file(app.join("x86_64-unix/winelib_bridge.so")).unwrap();

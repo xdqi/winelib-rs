@@ -116,15 +116,11 @@ int main(int argc, char **argv)
     }
 
     if (setenv("WINELOADERNOEXEC", "1", 1)) return 1;
-#ifdef DUAL_ARM64
     if (wow64 && setenv("WINEARCH", "wow64", 0)) return 1;
     if (!prepend_winedllpath(dir)) return 1;
+#ifdef DUAL_ARM64
     char *entry = choice == 1 ? pe_win64 : (choice == 2 ? pe_wow64 : pe_aarch64);
 #else
-    if (wow64) {
-        if (setenv("WINEARCH", "wow64", 0)) return 1;
-        if (!prepend_winedllpath(dir)) return 1;
-    }
     char *entry = wow64 ? pe_path : so_path;
 #endif
 
