@@ -1,6 +1,6 @@
 //! Static callbacks belong to the binding, not a concrete Rust object. Each
 //! face stores the matching Rust trait object after its foreign header.
-use super::{base, Interface, Metadata};
+use super::{Interface, Metadata};
 use crate::projection::{Mode, Types};
 use std::collections::BTreeSet;
 use syn::{parse_quote, Ident, Item, Type};
@@ -39,12 +39,8 @@ pub(super) fn generate(
         let mut ids = Vec::new();
         let mut current = Some(name.clone());
         while let Some(id) = current {
-            ids.push(
-                *md.iids
-                    .get(&id)
-                    .ok_or_else(|| format!("missing IID for {id}"))?,
-            );
-            current = base(md.table(&id)?)?;
+            ids.push(md.declarations[&id].iid);
+            current = md.parent(&id);
         }
         let mut methods = Vec::<syn::TraitItemFn>::new();
         let mut fields = Vec::<syn::FieldValue>::new();

@@ -316,6 +316,7 @@ dependencies = [
  "syn",
  "toml_edit",
  "windows-bindgen",
+ "windows-default",
  "windows-metadata",
 ]
 

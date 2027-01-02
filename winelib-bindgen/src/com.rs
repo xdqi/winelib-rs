@@ -1,6 +1,7 @@
 //! Experimental native and WoW64 COM projection. Bind only named SDK methods, not guest code addresses.
 mod reverse;
 mod typed;
+mod winmd;
 pub use typed::ComReturn;
 pub(super) type MethodSelection = (String, String, ComReturn);
 use std::{
@@ -32,120 +33,95 @@ pub(crate) struct Projection {
 struct Metadata {
     tables: BTreeMap<String, ItemStruct>,
     methods: BTreeMap<(String, String), syn::Signature>,
-    iids: BTreeMap<String, u128>,
+    declarations: BTreeMap<String, winmd::Declaration>,
     aliases: BTreeMap<String, Type>,
     records: BTreeSet<String>,
 }
 
-fn base(table: &ItemStruct) -> Result<Option<String>, String> {
-    if table.ident == "IUnknown_Vtbl" {
-        return Ok(None);
-    }
-    let prefix = table.fields.iter().next().ok_or("empty COM interface")?;
-    if !prefix.attrs.is_empty() || prefix.ident.as_ref().is_none_or(|id| id != "base__") {
-        return Err(format!("invalid COM prefix in {}", table.ident));
-    }
-    if prefix.ty == parse_quote!(windows_core::IUnknown_Vtbl) {
-        return Ok(None);
-    }
-    let Type::Path(p) = &prefix.ty else {
-        return Err("invalid COM base".into());
-    };
-    let id = p
-        .path
-        .get_ident()
-        .ok_or("unsupported COM base")?
-        .to_string();
-    Ok(Some(
-        id.strip_suffix("_Vtbl").ok_or("not a COM vtable")?.into(),
-    ))
-}
-
 impl Metadata {
-    // WinMD emits private usize placeholders for methods on a dependency-only
-    // base interface. Explicitly request the complete ancestry before lowering.
+    // Explicit selection prevents dependency-only bases from receiving private
+    // usize placeholders. IUnknown is intrinsic and comes from the sys pass.
     fn load(mut names: BTreeSet<String>, out: &Path) -> Result<Self, String> {
-        names.remove("IUnknown");
-        if names.is_empty() {
-            return Ok(Self::default());
+        let mut md = Self::default();
+        names.insert("IUnknown".into());
+        while let Some(name) = names.pop_first() {
+            if md.declarations.contains_key(&name) {
+                continue;
+            }
+            if name == "IInspectable" {
+                return Err("unsupported COM intrinsic IInspectable".into());
+            }
+            let declaration = winmd::lookup(&name)?;
+            if let Some(base) = &declaration.base {
+                names.insert(base.clone());
+            } else if name != "IUnknown" {
+                return Err(format!("not an IUnknown-based interface: {name}"));
+            }
+            md.declarations.insert(name, declaration);
         }
-        loop {
-            let (_, source) = windows_bindgen::builder()
-                .filters(&names)
-                .output(out.with_extension("com.raw.rs"))
-                .write_diff();
-            let mut md = Self::default();
-            for item in syn::parse_file(&source).map_err(|e| e.to_string())?.items {
-                match item {
-                    Item::Macro(m)
-                        if m.mac.path == parse_quote!(windows_core::imp::define_interface) =>
-                    {
-                        let args = m.mac.parse_body_with(
-                            syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
-                        ).map_err(|e| e.to_string())?;
-                        if let [syn::Expr::Path(name), syn::Expr::Path(vt), syn::Expr::Lit(iid)] =
-                            args.iter().collect::<Vec<_>>()[..]
-                        {
-                            let name = name
-                                .path
-                                .get_ident()
-                                .ok_or("invalid COM interface")?
-                                .to_string();
-                            let syn::Lit::Int(id) = &iid.lit else {
-                                return Err("invalid interface IID".into());
-                            };
-                            if !vt.path.is_ident(format!("{name}_Vtbl").as_str())
-                                || md
-                                    .iids
-                                    .insert(name, id.base10_parse().map_err(|e| e.to_string())?)
-                                    .is_some()
-                            {
-                                return Err("inconsistent COM identity".into());
-                            }
+        if md.declarations.len() == 1 {
+            return Ok(md);
+        }
+        let (_, source) = windows_bindgen::builder()
+            .filters(
+                md.declarations
+                    .keys()
+                    .filter(|name| *name != "IUnknown")
+                    .map(|name| format!("Windows.Win32.{name}")),
+            )
+            .output(out.with_extension("com.raw.rs"))
+            .write_diff();
+        md.collect(&source)?;
+        for (name, declaration) in &md.declarations {
+            if name != "IUnknown" {
+                declaration.verify(md.table(name)?)?;
+            }
+        }
+        Ok(md)
+    }
+
+    fn collect(&mut self, source: &str) -> Result<(), String> {
+        for item in syn::parse_file(source).map_err(|e| e.to_string())?.items {
+            match item {
+                Item::Impl(i) if i.trait_.is_none() => {
+                    let Type::Path(path) = &*i.self_ty else {
+                        continue;
+                    };
+                    let Some(id) = path.path.get_ident() else {
+                        continue;
+                    };
+                    for item in i.items {
+                        if let syn::ImplItem::Fn(f) = item {
+                            self.methods
+                                .insert((id.to_string(), f.sig.ident.to_string()), f.sig);
                         }
                     }
-                    Item::Impl(i) if i.trait_.is_none() => {
-                        let Type::Path(path) = &*i.self_ty else {
-                            continue;
-                        };
-                        let Some(id) = path.path.get_ident() else {
-                            continue;
-                        };
-                        for item in i.items {
-                            if let syn::ImplItem::Fn(f) = item {
-                                md.methods
-                                    .insert((id.to_string(), f.sig.ident.to_string()), f.sig);
-                            }
-                        }
-                    }
-                    Item::Struct(s) if s.ident.to_string().ends_with("_Vtbl") => {
-                        md.tables.insert(s.ident.to_string(), s);
-                    }
-                    Item::Struct(s) => {
-                        md.records.insert(s.ident.to_string());
-                    }
-                    Item::Union(u) => {
-                        md.records.insert(u.ident.to_string());
-                    }
-                    Item::Type(t) => {
-                        md.aliases.insert(t.ident.to_string(), *t.ty);
-                    }
-                    _ => (),
                 }
-            }
-            let mut missing = BTreeSet::new();
-            for name in &names {
-                if let Some(parent) = base(md.table(name)?)? {
-                    if !names.contains(&parent) {
-                        missing.insert(parent);
-                    }
+                Item::Struct(s) if s.ident.to_string().ends_with("_Vtbl") => {
+                    self.tables.insert(s.ident.to_string(), s);
                 }
+                Item::Struct(s) => {
+                    self.records.insert(s.ident.to_string());
+                }
+                Item::Union(u) => {
+                    self.records.insert(u.ident.to_string());
+                }
+                Item::Type(t) => {
+                    self.aliases.insert(t.ident.to_string(), *t.ty);
+                }
+                _ => (),
             }
-            if missing.is_empty() {
-                return Ok(md);
-            }
-            names.extend(missing);
         }
+        Ok(())
+    }
+
+    // Derived tables keep the sys IUnknown prefix rather than nesting it
+    // again. Reverse dispatch also handles IUnknown separately.
+    fn parent(&self, name: &str) -> Option<String> {
+        self.declarations[name]
+            .base
+            .clone()
+            .filter(|b| b != "IUnknown")
     }
 
     fn table(&self, name: &str) -> Result<&ItemStruct, String> {
@@ -161,7 +137,7 @@ impl Metadata {
         for selection in selections {
             let mut current = Some(selection.name.clone());
             while let Some(name) = current {
-                let iid = self.iids.get(&name).copied().unwrap_or_default();
+                let iid = self.declarations[&name].iid;
                 if iid == 0 {
                     return Err(format!("missing or zero IID for {name}"));
                 }
@@ -172,7 +148,7 @@ impl Metadata {
                     // An ancestor shared by several selected interfaces.
                     break;
                 }
-                current = base(self.table(&name)?)?;
+                current = self.declarations[&name].base.clone();
             }
         }
         Ok(())
@@ -189,8 +165,8 @@ impl Metadata {
                 return Err("cyclic COM inheritance".into());
             }
             let table = self.table(&id)?;
+            current = self.parent(&id);
             chain.push((id, table));
-            current = base(table)?;
         }
         let mut table = self.table(name)?.clone();
         let Fields::Named(fields) = &mut table.fields else {
@@ -198,7 +174,7 @@ impl Metadata {
         };
         // Track the declaring type of every slot, including the sys prefix.
         // A derived WinMD method can hide a base slot of the same name.
-        let mut owners = vec!["IUnknown".to_owned(); self.table("IUnknown")?.fields.len()];
+        let mut owners = vec!["IUnknown".to_owned(); self.declarations["IUnknown"].slots.len()];
         if name != "IUnknown" {
             fields.named.clear();
             for (id, ancestor) in chain.into_iter().rev() {
@@ -207,7 +183,7 @@ impl Metadata {
                 if fields.named.is_empty() {
                     fields.named.push(prefix.clone());
                 }
-                for slot in slots {
+                for (_, slot) in self.declarations[&id].slots.iter().zip(slots) {
                     owners.push(id.clone());
                     fields.named.push(slot.clone());
                 }
@@ -321,10 +297,8 @@ pub(crate) fn extend(
     if !md.tables.contains_key("IUnknown_Vtbl") {
         return Err("select CoCreateInstance for the IUnknown ABI".into());
     }
+    md.declarations["IUnknown"].verify(md.table("IUnknown")?)?;
     if outputs.is_some() {
-        // The non-sys projection treats IUnknown as a windows_core intrinsic.
-        md.iids
-            .insert("IUnknown".into(), 0x00000000_0000_0000_c000_000000000046);
         md.check_identities(selections)?;
     }
     let mut extra = syn::File {
@@ -553,7 +527,7 @@ impl Projection {
         });
         for i in selections {
             let name = &i.name;
-            let iid = md.iids[name];
+            let iid = md.declarations[name].iid;
             let data1 = (iid >> 96) as u32;
             let data2 = (iid >> 80) as u16;
             let data3 = (iid >> 64) as u16;
@@ -586,21 +560,21 @@ mod tests {
     #[test]
     fn owners_validate_unselected_ancestors_and_reject_iid_collisions() {
         let mut md = Metadata::default();
-        md.tables.insert(
-            "IDerived_Vtbl".into(),
-            parse_quote!(
-                struct IDerived_Vtbl {
-                    base__: IBase_Vtbl,
-                }
-            ),
+        md.declarations.insert(
+            "IDerived".into(),
+            winmd::Declaration {
+                base: Some("IBase".into()),
+                iid: 1,
+                slots: vec![],
+            },
         );
-        md.tables.insert(
-            "IBase_Vtbl".into(),
-            parse_quote!(
-                struct IBase_Vtbl {
-                    base__: windows_core::IUnknown_Vtbl,
-                }
-            ),
+        md.declarations.insert(
+            "IBase".into(),
+            winmd::Declaration {
+                base: None,
+                iid: 0,
+                slots: vec![],
+            },
         );
         let derived = Interface {
             header: "test.h".into(),
@@ -609,15 +583,14 @@ mod tests {
             sink: false,
         };
         let selections = std::slice::from_ref(&derived);
-        md.iids.insert("IDerived".into(), 1);
         for invalid in [0, 1] {
-            md.iids.insert("IBase".into(), invalid);
+            md.declarations.get_mut("IBase").unwrap().iid = invalid;
             assert!(md
                 .check_identities(selections)
                 .unwrap_err()
                 .contains("IBase"));
         }
-        md.iids.insert("IBase".into(), 2);
+        md.declarations.get_mut("IBase").unwrap().iid = 2;
         md.check_identities(selections).unwrap();
     }
 }

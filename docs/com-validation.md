@@ -31,6 +31,30 @@ artifacts rather than assuming a `debug/deps` layout.
   outstanding owners. A separate process rejected a callback on another
   thread. The latter is not a Wine threading or marshaling test.
 
+### Offline Win32 metadata audit
+
+Run `cargo test --frozen -p winelib-bindgen --lib full_sdk -- --ignored --nocapture`
+for the [SDK scan](../winelib-bindgen/src/com/sdk.rs) alone. This checks the
+embedded windows-default 0.103.0 metadata against windows-bindgen 0.104.0,
+not installed headers. It generates both projections in bounded batches.
+
+- 4,341 interface rows yield 4,340 names: both architecture rows for
+  `IViewObject` must agree on logical layout, not necessarily ABI types.
+  19 rows lack GUIDs. 1,231 overrides across 180 interfaces retain their
+  inherited slots and owners.
+- The scan compares sys IID constants and table order, including `IUnknown`,
+  and checks flattened owners for 4,262 ordinary derived COM interfaces.
+  The 32 `IInspectable`-family interfaces are not flattened: the intrinsic
+  has only a sys table. The 45 native interfaces outside the `IUnknown` tree
+  have no sys IID constants and are not COM selections. WinRT-only dependencies
+  are classified separately and excluded from Win32 comparisons.
+- Counts of renamed fields, raw identifiers and private `usize` placeholders
+  include repeated dependencies. A matching projected slot does not promise
+  a usable C identifier, a supported typed signature or a callable wrapper.
+  The PE32 checks for `IDebugSystemObjects2.GetNumberThreads`, raw
+  `IVssWMDependency.Release` and `IViewObject.Unfreeze` inspect generated
+  offsets, not execution or target-specific SDK compilation.
+
 ## Runtime checks
 
 The [CLI tests](../cargo-winelib/tests/com.rs) run the same [application](../cargo-winelib/tests/com/)

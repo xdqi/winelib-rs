@@ -43,6 +43,15 @@ fn named_com_slots() {
                 )
                 .com_interface("textstor.h", "ITextStoreACP", &["GetSelection"], true)
                 .com_interface("msctf.h", "ITfContext", &["GetSelection"], false),
+            "metadata" => b
+                .com_interface(
+                    "dbgeng.h",
+                    "IDebugSystemObjects2",
+                    &["GetNumberThreads"],
+                    false,
+                )
+                .com_interface("vswriter.h", "IVssWMDependency", &["Release"], false)
+                .com_interface("oleidl.h", "IViewObject", &["Unfreeze"], false),
             "missing" => b.com_interface("msctf.h", "ITfSource", &["NoSuchMethod"], false),
             "header" => b.com_interface("../msctf.h", "ITfSource", &["AdviseSink"], false),
             "missing-base" => {
@@ -124,6 +133,20 @@ fn named_com_slots() {
         );
         assert_eq!(rust, read("slot0.rs"));
         assert_eq!(pe, read("slot0.pe32.h"));
+    }
+    let result = generate(&dir, "metadata");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let pe = read("slot0.pe32.h");
+    for check in [
+        "offsetof(IDebugSystemObjects2Vtbl, GetNumberThreads) == 36",
+        "offsetof(IVssWMDependencyVtbl, Release) == 8",
+        "offsetof(IViewObjectVtbl, Unfreeze) == 24",
+    ] {
+        assert!(pe.contains(check), "missing {check}");
     }
     fs::remove_dir_all(dir).unwrap();
 }
