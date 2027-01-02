@@ -38,8 +38,20 @@ winelib_bindgen::builder()
 In the application, use `include!(concat!(env!("OUT_DIR"), "/bindings.rs"))`
 inside a module. The other files are diagnostics; do not link the list in
 `bindings.imports.txt`. The generated functions are unsafe. A Windows result
-is not a Rust success predicate and the generator cannot infer buffer lengths,
-thread affinity or callback lifetimes.
+is not a Rust success predicate. Raw calls leave buffer lengths, thread
+affinity and callback lifetimes to the caller.
+
+For reviewed synchronous calls, [`Bindgen::marshal`] adds a `params` module
+alongside the raw imports. It uses WinMD count relationships for slices and
+selects the application's storage backend for temporary arguments. The
+adapters remain unsafe and return `winelib::Result` for preparation errors,
+not for Windows failure results. Unreviewed calls need raw bindings.
+
+```no_run
+winelib_bindgen::builder()
+    .marshal(&["GetModuleHandleW", "GetModuleFileNameW", "StrCmpW"])
+    .write();
+```
 
 ## Custom DLLs
 

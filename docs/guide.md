@@ -312,6 +312,84 @@ Rebuild both halves together: the v3 startup/worker and callback contracts are
 not compatible with old bundles. The internal 24-byte v2 reply still distinguishes
 rejection, a returned result and uncertain execution in fault-injection tests.
 
+### Synchronous Win32 parameters (experimental)
+
+Select reviewed calls in `build.rs`. `marshal` also imports their raw versions;
+no duplicate `filter` is needed. This is for application system bindings, not
+layout-only output, standalone bindings or custom DLLs.
+
+```rust
+let mut b = winelib_bindgen::builder();
+b.filter("GetCurrentProcess")
+    .marshal(&["GetModuleHandleW", "GetModuleFileNameW", "GetExitCodeProcess"]);
+winelib_bindgen::app().bindings("sys", &b).write();
+```
+
+Use the same calls inside a `#[winelib::for_abi(...)]` module on each backend:
+
+```rust,ignore
+use api::sys::{self, params};
+let mut path = [0u16; 1024];
+let mut exit_code = 0u32;
+// SAFETY: kernel32 remains loaded and the process pseudo-handle is current.
+unsafe {
+    let module = params::GetModuleHandleW("kernel32.dll")?;
+    if !module.is_null() {
+        let n = params::GetModuleFileNameW(Some(module), &mut path)? as usize;
+        if n > 0 && n < path.len() {
+            println!("{}", String::from_utf16_lossy(&path[..n]));
+        }
+    }
+    if params::GetExitCodeProcess(sys::GetCurrentProcess(), &mut exit_code)? != 0 {
+        println!("exit code: {exit_code}");
+    }
+}
+```
+
+`?` handles argument preparation, **not Windows success**. Null, zero, a
+truncated path (count equals capacity), and the original BOOL are preserved.
+Use the raw `sys::GetLastError` immediately where specified, selecting it
+separately. `None` selects the process image for both module calls. A string
+is encoded as NUL-terminated UTF-16 for the call; interior NULs are rejected.
+Pass `&name` from `let name = api::mem::wstr("kernel32.dll")?;` to reuse it.
+
+Path buffers must be nonempty and fit a DWORD count of UTF-16 units. Native
+and PE64 calls borrow outputs directly. PE32 checks the entire byte range;
+if inaccessible it copies the initialized slice or scalar into temporary low
+storage and copies it back after the call, preserving untouched elements.
+Pass `&mut buf` from `api::mem::vec!` to avoid this copy. The same address
+check applies to borrowed input bytes, without copying them back.
+
+The reviewed set also includes:
+
+- `GetExitCodeThread` and `GetWindowThreadProcessId` for required and optional
+  scalar outputs. Pass `Some(&mut pid)` or `None` to the latter.
+- `GetCurrentDirectoryW` and `GetUserDefaultLocaleName` for UTF-16 outputs.
+  `GetCurrentDirectoryW(None)` queries the required capacity. `Some(&mut [])`
+  is rejected rather than silently treated as a query.
+- `GetFileAttributesW`, `StrCmpW`, `StrCmpIW`, `UrlIsW` and `MessageBoxW`
+  for required or nullable wide strings. `UrlIsW` keeps the SDK `URLIS`
+  selector type. A modal message box can reenter application code.
+- `HashData` for separate nonempty `&[u8]` and `&mut [u8]` arguments. Each
+  byte count is derived independently; embedded zero bytes are ordinary data.
+
+```rust,ignore
+// With GetCurrentDirectoryW, StrCmpIW and HashData selected in build.rs:
+let mut cwd = [0u16; 512];
+let mut output = [0u8; 8];
+unsafe {
+    let count = params::GetCurrentDirectoryW(Some(&mut cwd))?;
+    let ordering = params::StrCmpIW("Kernel32.dll", "kernel32.dll")?;
+    let hr = params::HashData(b"a\0b", &mut output)?;
+    // Interpret each raw result according to the corresponding Windows API.
+}
+```
+
+WinMD supplies the types, directions and count relationships, but cannot
+prove that a pointer is no longer used on return. `marshal` rejects unreviewed
+functions instead of guessing. Use `filter` and explicit storage for retained
+pointers, asynchronous operations and unsupported modes.
+
 ### Choosing storage
 
 * `native` retains the application's ordinary Rust allocation policy (used on
