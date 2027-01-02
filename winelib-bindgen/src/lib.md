@@ -110,20 +110,37 @@ Wine thread initialization. Independent files own distinct error types.
 
 ## COM (experimental)
 
-Start with system bindings, select exact slots with [`Bindgen::com_interface`],
-then request apartment-bound owners with [`Bindgen::com_projection`]. Only
-request a typed [`ComReturn`] when the SDK contract matches the output
-direction and success rule. Metadata alone cannot establish either.
+Use [`Bindgen::com`] once per interface. The SDK header supplies C vtables
+for paired builds. Select only the calls you need:
 
 ```no_run
 winelib_bindgen::builder()
-    .filter("CoCreateInstance")
-    .com_interface("unknwn.h", "IUnknown", &["QueryInterface", "AddRef", "Release"], false)
-    .com_interface("objectarray.h", "IObjectArray", &["GetCount"], false)
-    .com_projection(&[("IObjectArray", "GetCount")])
+    .com("objectarray.h", "IObjectArray", |i| {
+        i.raw(&["GetAt"]).s_ok(&["GetCount"]).implement()
+    })
+    .com("oaidl.h", "IErrorInfo", |i| i.s_ok_owned(&["GetDescription"]))
+    .com("objidl.h", "IStream", |i| i)
     .write();
 ```
 
-Keep the COM apartment alive until every owner has been dropped. See the
-[COM guide](https://github.com/xdqi/winelib-rs/blob/v0.5.0/docs/guide.md#experimental-com-projection)
-for reverse calls and `#[winelib::implement]`.
+- `raw` keeps the SDK ABI. All typed calls also retain their raw functions.
+- `s_ok` asserts that **only S_OK** means success. WinMD and the ABI must
+  agree on status, UINT/DWORD, BOOL, or in/out BOOL followed by a DWORD output.
+- `s_ok_owned` additionally asserts that S_OK transfers one interface reference
+  or BSTR, with nothing to release on other results. The generator adds owner
+  types for interface dependencies, not calls on them. It adds `SysStringLen`
+  and `SysFreeString` for BSTRs and `SysAllocStringLen` for BSTR implementations.
+- `implement` generates the complete callback trait and table. Unselected
+  callbacks stay raw and do not add forward calls. `|i| i` requests just an owner.
+
+Check the SDK contract before asserting success or ownership. If pointer
+direction is unspecified, use [`ComInterface::typed`] with an explicit
+[`ComReturn`]. A conflicting final direction needs a verified reason via
+[`ComInterface::typed_output_override`]. Use raw calls for unsupported shapes
+such as buffers, or when the success or ownership rules differ.
+
+The lower-level [`Bindgen::com_interface`], [`Bindgen::com_projection`] and
+[`Bindgen::com_typed`] remain available for manual selections, including
+reverse-only typed slots. Neither API initializes COM or activates objects;
+request those functions separately with [`Bindgen::filter`]. Keep the COM
+apartment alive until every owner has been dropped.

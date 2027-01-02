@@ -97,7 +97,63 @@ now accepts `U32`. `put_SymbolRate` is rejected as an output by both typed
 and scalar projections. The final-direction override requires a reason and
 cannot bypass type, buffer or stale-override checks.
 
-## Runtime checks
+### Grouped selections (2027-01-02, baseline `22666c1`)
+
+The grouped audit compares inferred and explicit contracts on the same SDK
+slots. Of 9,530 explicit matches, 9,443 also matched after choosing the
+success and ownership policy but omitting the return type:
+
+| Contract | Explicit | Inferred |
+| --- | ---: | ---: |
+| Status | 4,922 | 4,922 |
+| U32 | 864 | 827 |
+| Bool | 377 | 375 |
+| Bstr | 1,045 | 1,045 |
+| Interface | 2,321 | 2,273 |
+| InOutBoolU32 | 1 | 1 |
+
+The remaining 87 matches had unspecified pointer direction. They need an
+explicit contract, not a guess based on pointer mutability. The scan checks
+signature shapes, not which methods actually guarantee `S_OK` or transfer
+ownership. The pinned WinMD interface attributes do not identify the SDK
+header, and multiple MinGW headers can declare the same interface. Header
+selection stays explicit for the C layout checks.
+
+The grouped fixture and CLI template now rely on inferred interface owners
+and BSTR imports. `typed_methods` checks both declaration orders for explicit
+`IUnknown` and for mixed grouped and low-level calls. Low-level contracts
+must select their own interface dependencies.
+
+## Grouped runtime checks (2027-01-02)
+
+On Debian x86_64 with Rust/Cargo 1.101.0, MinGW GCC 14 and Wine Staging
+12.0-rc3, both `cargo-winelib` integration suites passed with `--frozen`
+and `--ignored --test-threads=2` (8 COM and 8 dual tests). The COM suite
+ran both release package formats for each row described below. In both
+apartments, `Show(true)` followed by `IsShown()` returned -1 and the false
+case returned 0 through the generated callback and forward call. The dual
+suite exercised both package formats with mixed LAA on/off, low31 and low32.
+These runs preceded the declaration-order fixes. They did not exercise
+macOS, physical ARM64 hardware or Windows.
+
+After the fixes, a fresh `cargo winelib new --template com` project with
+both dependencies pointed at the checkout ran as a Win64 release package
+on Wine Staging 12.0-rc3. It reported `written=4 description-units=4` and
+`clean-exit`. This does not test the published 0.5.0 dependencies.
+
+The post-fix single-file COM fixture was built once per ABI (`--release
+--frozen`) and replayed under WineHQ stable 10.0 and 11.0 and Staging
+12.0-rc3 using the isolated runner. All nine launches reported `COM PASS`
+(two apartments, 32 nested calls, eight bytes written, two destructions,
+BSTR checks passed) and `clean-exit`. SHA-256 was unchanged after each set:
+
+| ABI and memory | Single-file SHA-256 |
+| --- | --- |
+| Win32 native | `f3f9fb210906558aee379a4be80fc26de3edf663a8289935c8ba122b20f08ef9` |
+| Win64 native | `53674ab4c9ab827b962e50aa4bc539777f1e072fcefab9a570abaff36b5f1170` |
+| WoW64 mixed, LAA on | `dde08da341beb8c824df456adec5810c3d48397fe08f8c644f91f8b7d8a5c5ac` |
+
+## Earlier runtime checks
 
 The [CLI tests](../cargo-winelib/tests/com.rs) run the same [application](../cargo-winelib/tests/com/)
 in conventional and single-ELF packages. Run all rows with one suitably equipped

@@ -596,24 +596,24 @@ ambiguous: select the declaring base table instead when possible. Unselected
 hidden slots still contribute to layout. Complete reverse tables cannot contain
 ambiguous slots.
 
+Group each interface's calls and callbacks in `build.rs`. Supply the SDK header
+explicitly: the Win32 metadata identifies the interface but not its MinGW header.
+
 ```rust,ignore
 let mut b = winelib_bindgen::builder();
-b.filter("CoCreateInstance")
-    .com_interface("unknwn.h", "IUnknown", &["QueryInterface", "AddRef", "Release"], false)
-    .com_interface("objectarray.h", "IObjectArray", &["GetCount"], false)
-    .com_projection(&[("IObjectArray", "GetCount")]);
+b.com("objectarray.h", "IObjectArray", |i| {
+    i.s_ok(&["GetCount"]).raw(&["GetAt"]).implement()
+});
 winelib_bindgen::app().bindings("w", &b).write();
 ```
 
-In `src/lib.rs`, import `win64::w` for Win64 or `win32::w` for WoW64.
-The last flag on `com_interface` selects a complete reverse table for a Rust
-implementation. The optional `com_projection` adds a `com` module. With
-`use w::com::{Interface, IObjectArray}`, `obj.cast::<IObjectArray>()?` returns
-an owner; `unsafe { array.GetCount()? }` reads one explicitly declared `[out]
-u32`. The builder checks the ABI and rejects conflicting WinMD directions. Only request
-this projection for a single scalar output valid on S_OK; all nonzero statuses
-are returned unchanged in `Err(i32)`. Raw methods remain available for all
-other contracts, including buffers and multiple outputs.
+Import `win64::w` for Win64, `win32::w` for WoW64 or `api::w` inside
+`#[winelib::for_abi(...)]`. With `use w::com::{Interface, IObjectArray}`,
+`obj.cast::<IObjectArray>()?` returns an owner and `unsafe { array.GetCount()? }`
+reads a `u32`. `GetAt` keeps its raw IID-dependent output. Omit `.implement()`
+if Rust only calls the interface. The generator supplies the `IUnknown` ABI and
+its three methods without importing `CoCreateInstance`. Select that function
+separately if needed. Applications still initialize their own COM apartment.
 
 `from_raw` adopts a reference, `from_borrowed` acquires one, `Clone` retains
 and `Drop` releases. These are host-side, thread-bound owners, not ABI fields.
@@ -622,21 +622,35 @@ all owners are dropped. This is not windows-core or a cross-apartment marshaler.
 
 ### Typed calls and callbacks
 
-Use `com_projection(&[])` for owners without the original scalar shortcuts.
-Opt into `com_typed` for specific selected calls and/or implemented slots:
+Select only the methods your application uses. Both typed groups retain raw
+calls. Neither group guesses what counts as success or who owns a result.
 
 ```rust,ignore
-use winelib_bindgen::ComReturn::{Status, U32};
 let mut b = winelib_bindgen::builder();
-b.filter("CoCreateInstance")
-    .com_interface("unknwn.h", "IUnknown", &["QueryInterface", "AddRef", "Release"], false)
-    .com_interface("objectarray.h", "IObjectArray", &["GetCount"], false)
-    .com_interface("objectarray.h", "IObjectCollection", &["AddFromArray", "GetCount"], true)
-    .com_projection(&[])
-    .com_implement(&["IObjectCollection"])
-    .com_typed("IObjectArray", &[("GetCount", U32)])
-    .com_typed("IObjectCollection", &[("GetCount", U32), ("AddFromArray", Status)]);
+b.com("objectarray.h", "IObjectCollection", |i| {
+    i.s_ok(&["GetCount", "AddFromArray"]).implement()
+})
+.com("oaidl.h", "IErrorInfo", |i| {
+    i.s_ok_owned(&["GetDescription", "GetSource", "GetHelpFile"])
+})
+.com("objidl.h", "IStream", |i| i);
 ```
+
+- `s_ok` asserts S_OK-only success. The generator infers status, one `u32`
+  or `BOOL` output, or an in/out `BOOL` followed by a `DWORD` output.
+- `s_ok_owned` additionally asserts transfer of one BSTR or interface reference
+  on S_OK, with nothing to release on any other result.
+- `|i| i` requests only an owner. Interface arguments and results such as
+  `IObjectArray` in `AddFromArray` get owners automatically, but no additional
+  forward methods. Select their calls explicitly if needed.
+- `raw` keeps the ABI for buffers, IID-dependent results or other contracts.
+  If WinMD omits pointer direction, use e.g. `i.typed(&[("ValidateDevice",
+  winelib_bindgen::ComReturn::U32)])` after checking the SDK contract.
+
+The lower-level `com_interface`, `com_projection`, `com_implement` and
+`com_typed` remain available, including for callback-only typed slots.
+Select interface dependencies of `com_typed` explicitly, even if a grouped
+method also infers an owner for the same interface.
 
 The binding checks the WinMD method **and** its vtable slot. An explicit
 contract can supply an unspecified direction, but cannot silently turn an input
@@ -645,8 +659,8 @@ not require a retval marker. Buffer, incomplete and reserved annotations are
 not supported by these typed contracts. Use raw calls for those methods.
 
 For an independently verified error in the final parameter's WinMD direction,
-use `com_typed_output_override(interface, method, kind, reason)` instead of
-`com_typed` for that slot. Provide a nonempty explanation in the build script.
+use `i.typed_output_override(method, kind, reason)` instead of `i.typed`
+for that slot. Provide a nonempty explanation in the build script.
 This only corrects a conflicting final direction to output; it does not waive
 ABI, ownership or buffer requirements. A redundant override fails generation.
 The caller must still verify ownership and that exactly S_OK delivers a value. `Status` returns `Result<()>`,
@@ -661,18 +675,20 @@ to retain it. `Interface` returns one owned reference. A null interface on
 S_OK is an error. `Bstr` returns an owning `com::BSTR`, not a target slot
 or a NUL-terminated string. `as_wide()` borrows the exact
 counted units, including interior zeroes. Null and allocated empty strings both
-read as empty. Select `SysStringLen` and `SysFreeString` for this projection;
-`SysAllocStringLen` additionally enables `unsafe { com::BSTR::from_wide(units)? }`.
+read as empty. Grouped BSTR calls add `SysStringLen` and `SysFreeString`;
+implementations also add `SysAllocStringLen` to enable
+`unsafe { com::BSTR::from_wide(units)? }`. The lower-level `com_typed` API
+requires explicit filters for these functions.
 Successful callbacks transfer the owner without an extra retain or free.
-A WinMD `Param<Self>` input or `Self` result requires a projection
-of the declaring interface, even when selected on a derived table. Failures
+An input or result referring to the declaring interface keeps that identity
+even when selected on a derived table. Failures
 clear pure outputs; returning `Err(0)` produces E_UNEXPECTED. `InOutBoolU32`
 requires distinct aligned slots: aliasing is rejected before either write.
 
 ### Implementing an interface
 
-Enable `com_implement(&["IObjectArray"])` on the first (scalar) builder and
-change the `IObjectArray` reverse-table flag to `true`. For a binding named `w`:
+For the first `IObjectArray` example, `.implement()` generates this trait
+contract for the application to implement:
 
 ```rust,ignore
 use w::com::{self, Implement};
@@ -685,10 +701,8 @@ type Slot = *mut core::ffi::c_void;
 struct Empty;
 
 impl com::IObjectArray_Impl for Empty {
-    unsafe fn GetCount(&self, out: *mut u32) -> i32 {
-        if out.is_null() { return 0x80004003u32 as i32; }
-        unsafe { *out = 0 };
-        0
+    fn GetCount(&self) -> com::Result<u32> {
+        Ok(0)
     }
     unsafe fn GetAt(&self, _: u32, _: *const w::GUID, out: *mut Slot) -> i32 {
         if out.is_null() { return 0x80004003u32 as i32; }
@@ -703,7 +717,7 @@ let array = object.cast::<com::IObjectArray>()?;
 
 The attribute lists one or more interfaces for a concrete struct. Qualify the
 first interface with the projection module. Implement every method, including
-inherited ones, on the struct itself. Only slots selected with `com_typed`
+inherited ones, on the struct itself. Only typed slots
 get safe trait signatures and generated output handling. All other methods
 use raw unsafe signatures; the implementation is responsible for validation,
 output initialization and SDK-specific status codes. For a conditional interface set,
